@@ -60,6 +60,8 @@ class ScraperConfig:
     max_new_per_run: Optional[int] = None
     # 스크래퍼 시작 뒤 이 시간(초)이 지나면 남은 상세를 다음 실행으로 미룬다(ECS 일일 상한 170분 보호).
     time_budget_seconds: Optional[int] = None
+    # 값이 있으면 위 상한·시간 예산은 이 칸이 있는 목록 항목에만 건다. 나머지 항목은 제한 없이 받는다.
+    limit_item_key: Optional[str] = None
 
     @property
     def list_module(self) -> str:
@@ -108,6 +110,10 @@ SCRAPERS = {
         list_page_url='https://www.law.go.kr/DRF/lawSearch.do?target=prec',  # 참조 법령(JO)별 Open API
         retry_filter=METADATA_ONLY_FILTER,
         retry_save_incomplete=True,
+        # 키워드 보강분(#61)만 제한한다. 참조 법령 목록의 판례는 제한하지 않는다.
+        max_new_per_run=300,
+        time_budget_seconds=40 * 60,
+        limit_item_key='acquisition_query',
     ),
     'decision': ScraperConfig(
         name='decision',

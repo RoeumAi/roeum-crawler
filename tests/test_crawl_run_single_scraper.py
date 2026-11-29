@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import crawl
+from scripts.core import run_report
 from scripts.report import batch_result
 
 
@@ -204,6 +205,59 @@ class NewCollectorOptionsTest(unittest.TestCase):
         self.assertEqual(scraped, [])
         self.assertEqual((result["status"], result["deferred"], result["total_failed"]), ("success", 3, 0))
         self.assertEqual(result["failed_targets"], [])
+
+
+class CaseKeywordLimitTest(unittest.TestCase):
+    """판례: 상한·시간 예산은 키워드 항목에만 걸리고 참조 법령 항목은 그대로 받는다."""
+
+    LAW = [{"url": f"https://x/prec?precSeq={i}"} for i in (1, 2, 3)]
+    KEYWORD = [{"url": f"https://x/prec?precSeq={i}", "acquisition_query": "prec:query=임금"} for i in (4, 5, 6)]
+
+    def run_case(self, **config_changes):
+        config = dataclasses.replace(crawl.get_scraper_config("case"), **config_changes)
+        scraped, seen_deadline = [], []
+
+        async def fetch_urls(start_url, max_pages_arg):
+            seen_deadline.append(run_report.time_budget_exhausted())
+            return self.LAW + self.KEYWORD
+
+        async def scrape(url, **kwargs):
+            scraped.append(url["url"][-1])
+            return {"status": "success", "doc_id": url["url"][-1], "action": "insert"}
+
+        with patch.object(crawl, "get_scraper_config", lambda name: config):
+            result = run(fetch_urls, scrape)
+        return result, sorted(scraped), seen_deadline
+
+    def test_case_config_limits_only_keyword_items(self):
+        config = crawl.get_scraper_config("case")
+        self.assertEqual((config.max_new_per_run, config.time_budget_seconds, config.limit_item_key),
+                         (300, 40 * 60, "acquisition_query"))
+        for name in ("nlrc_decision", "committee_decision"):
+            self.assertIsNone(crawl.get_scraper_config(name).limit_item_key)
+
+    def test_cap_counts_keyword_items_only(self):
+        result, scraped, _ = self.run_case(max_new_per_run=1)
+        self.assertEqual(scraped, ["1", "2", "3", "4"])
+        self.assertEqual((result["deferred"], result["total_failed"]), (2, 0))
+
+    def test_spent_time_budget_defers_keyword_items_only_and_is_visible_to_the_listing(self):
+        with patch.dict("os.environ", {crawl.RUN_STARTED_AT_ENV: str(time.time() - 41 * 60)}):
+            result, scraped, seen = self.run_case()
+        self.assertEqual((scraped, result["deferred"], seen), (["1", "2", "3"], 3, [True]))
+        with patch.dict("os.environ", {crawl.RUN_STARTED_AT_ENV: str(time.time() - 39 * 60)}):
+            result, scraped, seen = self.run_case()
+        self.assertEqual((len(scraped), seen), (6, [False]))
+
+
+class ListingErrorRedactionTest(unittest.TestCase):
+    def test_listing_exception_result_has_no_oc_parameter(self):
+        async def fetch_urls(start_url, max_pages_arg):
+            raise ConnectionError("403 for url: https://x/DRF/lawSearch.do?OC=secretvalue&target=nlrc")
+
+        result = run(fetch_urls, None)
+        self.assertNotIn("secretvalue", result["error"])
+        self.assertIn("lawSearch.do?target=nlrc", result["error"])
 
 
 if __name__ == "__main__":

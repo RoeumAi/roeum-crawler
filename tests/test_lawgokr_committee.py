@@ -247,6 +247,82 @@ class ScrapeSaveTest(unittest.TestCase):
         self.scrape("nlrc", "1", body)
         self.assertIs(self.db["nlrc_decision"].docs[0]["metadata"].get("is_searchable"), True)
 
+    def test_partial_save_keeps_the_search_exclusion_until_every_chunk_is_saved(self):
+        body = load("iaciac_decision")
+        self.scrape("iaciac", "1", dict(body, 이유="짧은 이유"))
+        rows = self.db["committee_decision"].docs
+        self.assertTrue(all(r["metadata"]["body_missing"] for r in rows))
+        old = len(rows)
+
+        def split(content):
+            if content == com.clean_field(body["주문"]):
+                raise RuntimeError("tokenizer")
+            return [(content, 1)]
+
+        with patch("scripts.core.database.section_chunks.split_section", split):
+            result = self.scrape("iaciac", "1", dict(body, 이유="가" * 600))
+        self.assertEqual(result["status"], "failed")
+        kept = [r for r in self.db["committee_decision"].docs if r["doc_type"] == "주문"]
+        self.assertEqual([(r["metadata"]["body_missing"], r["metadata"]["is_searchable"]) for r in kept],
+                         [(True, False)])
+        self.assertEqual(len(self.db["committee_decision"].docs), old)
+
+        self.scrape("iaciac", "1", dict(body, 이유="가" * 600))
+        for row in self.db["committee_decision"].docs:
+            self.assertNotIn("body_missing", row["metadata"])
+            self.assertNotIn("save_incomplete", row["metadata"])
+
+    def test_failed_exclusion_clear_is_a_failure_that_is_collected_again(self):
+        body = load("nlrc_decision")
+        self.scrape("nlrc", "1", dict(body, 판정요지="짧은 요지"))
+        collection = self.db["nlrc_decision"]
+        original = collection.update_many
+
+        def update_many(query, update):
+            if "$unset" in update:
+                raise RuntimeError("write failed")
+            return original(query, update)
+
+        with patch.object(collection, "update_many", update_many):
+            result = self.scrape("nlrc", "1", body)
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(all(r["metadata"]["save_incomplete"] for r in collection.docs))
+
+    def test_detail_json_retries_only_transient_errors_within_the_run_budget(self):
+        class HttpError(Exception):
+            def __init__(self, status):
+                super().__init__(str(status))
+                self.response = type("R", (), {"status_code": status})()
+
+        for error, expected in ((HttpError(404), 1), (ValueError("parse"), 1), (HttpError(503), 3),
+                                (ConnectionError("reset"), 3)):
+            calls = []
+
+            def get(url, params=None, timeout=None, **_):
+                calls.append(1)
+                raise error
+
+            report = start_run_report("committee_decision")
+            with patch("scripts.core.run_report.time.sleep"), self.assertRaises(type(error)):
+                com.fetch_detail("eiac", "1", get)
+            self.assertEqual(len(calls), expected, error)
+            self.assertEqual(report.retry_seconds_used >= 15, expected == 3, error)
+
+        report.retry_seconds_used = 900.0  # 실행당 재시도 총량을 다 쓰면 한 번만 요청한다
+        calls.clear()
+        with self.assertRaises(ConnectionError):
+            com.fetch_detail("eiac", "1", get)
+        self.assertEqual(len(calls), 1)
+        start_run_report("committee_decision")
+
+    def test_empty_api_key_does_not_garble_the_error(self):
+        def get(url, params=None, timeout=None, **_):
+            raise ValueError("boom 404")
+
+        with patch.object(com, "LAWGO_OC", ""):
+            result = com.scrape_one({"target": "eiac", "seq": "1", "doc_id": "eiac_1"}, get=get)
+        self.assertEqual(result["error"], "ValueError: boom 404")
+
     def test_skipped_material_saves_no_row_and_is_remembered(self):
         store = Store()
         result = self.scrape("nlrc", "77", load("nlrc_mediation_case"), store=store)

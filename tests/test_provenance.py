@@ -3,6 +3,7 @@ import unittest
 from datetime import datetime, timezone
 
 from scripts.core import provenance as prov
+from scripts.core.run_report import record_failure, start_run_report, strip_oc
 
 
 class ProvenanceTest(unittest.TestCase):
@@ -35,6 +36,24 @@ class ProvenanceTest(unittest.TestCase):
     def test_exclusion_meta(self):
         self.assertEqual(prov.search_exclusion_meta(True), {"body_missing": True, "is_searchable": False})
         self.assertEqual(prov.search_exclusion_meta(False), {})
+
+
+class StripOcTest(unittest.TestCase):
+    def test_oc_parameter_is_removed_from_text_wherever_it_sits(self):
+        cases = {
+            "url: https://x/a.do?OC=key&target=prec": "url: https://x/a.do?target=prec",
+            "url: https://x/a.do?target=prec&OC=key&ID=1 end": "url: https://x/a.do?target=prec&ID=1 end",
+            "Max retries exceeded with url: /DRF/a.do?oc=key (Caused": "Max retries exceeded with url: /DRF/a.do? (Caused",
+            "https://x/a.do?OC=&page=2": "https://x/a.do?page=2",
+            "DOC=1 그대로 OC=2": "DOC=1 그대로 OC=2",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(strip_oc(text), expected)
+
+    def test_recorded_listing_failure_has_no_oc_parameter(self):
+        report = start_run_report("case")
+        record_failure("list-page:2", "404 for url: https://x/a.do?OC=secretvalue&page=2")
+        self.assertEqual(report.reasons, ["list-page:2: 404 for url: https://x/a.do?page=2"])
 
 
 if __name__ == "__main__":

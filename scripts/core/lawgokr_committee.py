@@ -22,7 +22,7 @@ from scripts.core import provenance as prov
 from scripts.core.config import LAWGO_OC
 from scripts.core.database.section_chunks import save_section_chunks
 from scripts.core.lawgokr_openapi import SERVICE_URL, OpenApiError, ScopeCheckStore, request_json, search
-from scripts.core.run_report import call_with_retry, record_failure, retry_detail_fetch
+from scripts.core.run_report import record_failure, retry_detail_fetch, strip_oc
 
 logger = logging.getLogger(__name__)
 
@@ -335,8 +335,7 @@ def fetch_public_url(target: str, seq: str, get: Callable) -> str:
 
 def fetch_detail(target: str, seq: str, get: Callable) -> dict:
     """상세 JSON 의 본문. nlrc 는 본문이 비었는지로 저장하지 않기를 정하므로(기록이 남는다) 정상 응답인지 먼저 본다."""
-    data = call_with_retry(lambda: request_json(SERVICE_URL, {"target": target, "ID": seq}, get),
-                           retry_if=lambda exc: not isinstance(exc, OpenApiError))
+    data = retry_detail_fetch(lambda: request_json(SERVICE_URL, {"target": target, "ID": seq}, get))
     if target != "nlrc":
         return next(iter(data.values()))
     root = TARGETS[target].detail_root
@@ -389,7 +388,10 @@ def scrape_one(item: dict, *, save_to_db: bool = True, get: Optional[Callable] =
         return {"doc_id": doc_id, "status": "success", "action": "insert"}
     except Exception as exc:  # noqa: BLE001 - 문서 하나의 실패는 결과로 돌려준다
         logger.error("%s 수집 실패: %s", doc_id, type(exc).__name__)
-        return {"doc_id": doc_id, "status": "failed", "error": f"{type(exc).__name__}: {exc}".replace(LAWGO_OC, "***")}
+        error = strip_oc(f"{type(exc).__name__}: {exc}")
+        if LAWGO_OC:  # 빈 값을 치환하면 글자 사이마다 *** 가 끼어든다
+            error = error.replace(LAWGO_OC, "***")
+        return {"doc_id": doc_id, "status": "failed", "error": error}
 
 
 async def scrape_and_save(url, save_to_db: bool = True, **_ignored) -> dict:

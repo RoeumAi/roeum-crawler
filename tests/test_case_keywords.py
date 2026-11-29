@@ -1,5 +1,6 @@
 """판례 키워드 보강(#61): 제공처·비노동 제외, 참조 법령 목록과 중복 제거, 보강분의 출처·검색 제외 표시."""
 import asyncio
+import time
 import unittest
 from unittest.mock import patch
 
@@ -47,9 +48,11 @@ class RuleTest(unittest.TestCase):
 
     def test_searches_cover_case_names_and_body_terms(self):
         searches = keywords.keyword_searches()
-        self.assertIn(("부당해고", keywords.SEARCH_BY_NAME), searches)
+        self.assertIn(("해고", keywords.SEARCH_BY_NAME), searches)
         self.assertIn(("근로복지공단", keywords.SEARCH_BY_BODY), searches)
         self.assertEqual(len(searches), len(set(searches)))
+        names = keywords.CASE_NAME_KEYWORDS
+        self.assertEqual([(a, b) for a in names for b in names if a != b and a in b], [])
         self.assertEqual(keywords.search_label("임금", 1), "prec:query=임금")
         self.assertEqual(keywords.search_label("근로복지공단", 2), "prec:body=근로복지공단")
 
@@ -57,15 +60,15 @@ class RuleTest(unittest.TestCase):
 class KeywordListTest(unittest.TestCase):
     def test_new_court_judgments_only_with_first_matching_query(self):
         get = fake_get({
-            ("부당해고", 1): [row("1"), row("2"), row("3", provider="국세법령정보시스템")],
-            ("해고", 1): [row("2"), row("4", "대여금"), row("5", "해고무효확인")],
+            ("해고", 1): [row("1"), row("2"), row("3", provider="국세법령정보시스템")],
+            ("임금", 1): [row("2"), row("4", "대여금"), row("5", "임금")],
             ("근로복지공단", 2): [row("6", "구상금", "근로복지공단산재판례"), row("7", "구상금")],
         })
         known = {list_scraper.DETAIL_URL.format(seq="1")}
         items = list_scraper.collect_keyword_items(known, get=get, pause_seconds=0)
         got = {i["url"].rsplit("=", 1)[1]: (i["acquisition_query"], i["data_provider"]) for i in items}
-        self.assertEqual(got, {"2": ("prec:query=부당해고", "대법원"),
-                               "5": ("prec:query=해고", "대법원"),
+        self.assertEqual(got, {"2": ("prec:query=해고", "대법원"),
+                               "5": ("prec:query=임금", "대법원"),
                                "7": ("prec:body=근로복지공단", "대법원")})
 
     def test_searches_run_one_at_a_time_with_a_pause_between(self):
@@ -87,6 +90,37 @@ class KeywordListTest(unittest.TestCase):
             items = list_scraper.collect_keyword_items(set(), get=get, pause_seconds=0)
         self.assertEqual(len(items), 1)
         self.assertEqual(report.failed_targets, ["case:list-keyword:1:해고"])
+
+    def test_listing_stops_between_searches_when_the_time_budget_is_spent(self):
+        calls, slept = [], []
+        items = list_scraper.collect_keyword_items(
+            set(), get=fake_get({("해고", 1): [row("1")]}, calls), sleep=slept.append,
+            should_stop=lambda: len(calls) >= 2)
+        self.assertEqual((len(calls), len(slept), len(items)), (2, 1, 1))
+
+    def test_listing_stops_between_pages_even_when_pages_keep_failing(self):
+        report = start_run_report("case")
+        pages = []
+
+        def get(url, params=None, timeout=None, **_):
+            pages.append(params["page"])
+            if params["page"] == 1:
+                return Response({"PrecSearch": {"totalCnt": "5000", "prec": [row("1")]}})
+            raise ConnectionError("reset")
+
+        with patch("scripts.core.run_report.time.sleep"):
+            items = list_scraper.collect_keyword_items(
+                set(), get=get, pause_seconds=0, should_stop=lambda: 3 in pages)
+        self.assertEqual(sorted(set(pages)), [1, 2, 3])
+        self.assertEqual((len(items), len(report.failed_targets)), (1, 2))
+
+    def test_listing_reads_the_deadline_of_the_current_run(self):
+        calls = []
+        start_run_report("case").deadline = time.time() - 1
+        self.assertEqual(asyncio.run(asyncio.to_thread(
+            list_scraper.collect_keyword_items, set(), None, fake_get({}, calls), 0)), [])
+        self.assertEqual(calls, [])
+        start_run_report("case")
 
     def test_empty_law_listing_is_not_hidden_by_keyword_results(self):
         with patch.object(list_scraper, "collect_items", return_value=[]), \

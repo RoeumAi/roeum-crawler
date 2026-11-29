@@ -23,7 +23,7 @@ sys.path.append(project_root)
 from scripts.utils.logger_config import get_logger
 from scripts.case.logic import keywords
 from scripts.core.lawgokr_openapi import MAX_WORKERS, jurisdiction_laws, search
-from scripts.core.run_report import record_failure
+from scripts.core.run_report import record_failure, time_budget_exhausted
 
 logger = get_logger(__name__, scraper_type='case')
 
@@ -66,11 +66,17 @@ def collect_items(max_pages_arg: int | None = None, get=None, laws: dict | None 
 
 
 def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get=None,
-                          pause_seconds: float = KEYWORD_PAUSE_SECONDS, sleep=time.sleep) -> list:
-    """참조 법령 목록(known_urls)에 없는 노동 법원 판결. 항목에 잡은 검색 조건·원 제공처를 싣는다."""
+                          pause_seconds: float = KEYWORD_PAUSE_SECONDS, sleep=time.sleep,
+                          should_stop=time_budget_exhausted) -> list:
+    """참조 법령 목록(known_urls)에 없는 노동 법원 판결. 항목에 잡은 검색 조건·원 제공처를 싣는다.
+
+    시간 예산(should_stop)을 넘기면 다음 쪽을 받지 않고 그때까지 모은 것만 돌려준다.
+    """
     items, seen = [], set(known_urls)
     rejected = {"provider": set(), "non_labor": set()}
     for index, (word, mode) in enumerate(keywords.keyword_searches()):
+        if should_stop():
+            break
         if index and pause_seconds:
             sleep(pause_seconds)
 
@@ -79,7 +85,7 @@ def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get
 
         try:
             for row in search("prec", {"query": word, "search": mode}, max_pages=max_pages_arg, get=get,
-                              on_page_error=page_error, pause_seconds=pause_seconds):
+                              on_page_error=page_error, pause_seconds=pause_seconds, should_stop=should_stop):
                 item = _item(row)
                 if not item or item["url"] in seen:
                     continue
@@ -94,6 +100,8 @@ def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get
         except Exception as e:  # noqa: BLE001 - 검색어 하나 실패는 기록하고 나머지를 모은다
             logger.warning(f"판례 키워드 목록 실패({word}): {e}")
             record_failure(f"list-keyword:{mode}:{word}", e)
+    if should_stop():
+        logger.warning("판례 키워드 목록: 시간 예산을 넘겨 남은 검색·쪽은 이번 목록에서 뺍니다")
     logger.info(f"판례 키워드 보강 {len(items)}건 (제외: 원 제공처 {len(rejected['provider'])} · "
                 f"비노동 사건명 {len(rejected['non_labor'])})")
     return items

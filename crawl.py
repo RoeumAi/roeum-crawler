@@ -34,7 +34,7 @@ sys.path.insert(0, project_root)
 from scripts.core.config import (
     ENV, SCRAPERS, UPDATE_BY_DOC_ID, UPDATE_BY_EFFECTIVE_DATE, get_scraper_config, get_scraper_list,
 )
-from scripts.core.run_report import OTHER, classify_failure, note_reason, start_run_report
+from scripts.core.run_report import OTHER, classify_failure, note_reason, start_run_report, strip_oc
 from scripts.report.batch_result import is_listing_failure
 
 
@@ -76,7 +76,7 @@ def unexpected_error_result(scraper_type: str, error, total_urls: int = 0, reaso
     """목록 수집 밖에서 난 예상 밖 오류의 결과. 목록 실패(재시도 대상)와 구분되도록 error_kind 를 단다."""
     result = {
         "status": "failed",
-        "error": str(error),
+        "error": strip_oc(error),
         "error_kind": ERROR_KIND_UNEXPECTED,
         "total_urls": total_urls,
         "total_success": 0,
@@ -393,6 +393,12 @@ async def run_single_scraper(
 
     total_discovered = 0
     deadline = detail_deadline(config.time_budget_seconds, time.time())
+    run_report.deadline = deadline  # 목록 수집기가 예산 안에서 멈출 때 읽는다
+
+    def is_limited(item) -> bool:
+        """상한·시간 예산을 받는 항목인가. limit_item_key 가 없으면 전부."""
+        return not config.limit_item_key or bool(isinstance(item, dict) and item.get(config.limit_item_key))
+
     try:
         list_scraper_module = import_module(config.list_module)
         scraper_module = import_module(config.scraper_module)
@@ -416,7 +422,7 @@ async def run_single_scraper(
             traceback.print_exc()
             return {
                 "status": "failed",
-                "error": f"목록 수집 실패: {e}",
+                "error": strip_oc(f"목록 수집 실패: {e}"),
                 "total_urls": 0,
                 "total_success": 0,
                 "total_failed": 0,
@@ -474,9 +480,11 @@ async def run_single_scraper(
                 }
 
         deferred_count = 0
-        if config.max_new_per_run and len(urls) > config.max_new_per_run:
-            deferred_count = len(urls) - config.max_new_per_run
-            urls = urls[:config.max_new_per_run]
+        limited = [item for item in urls if is_limited(item)]
+        if config.max_new_per_run and len(limited) > config.max_new_per_run:
+            deferred_count = len(limited) - config.max_new_per_run
+            over = {id(item) for item in limited[config.max_new_per_run:]}
+            urls = [item for item in urls if id(item) not in over]
             print(f"ℹ️  한 번 실행 상한 {config.max_new_per_run}건 — {deferred_count}건은 다음 실행에서 받습니다.")
 
         # Step 2: 병렬 스크래핑
@@ -490,7 +498,7 @@ async def run_single_scraper(
 
         async def scrape_with_semaphore(url_item):
             async with semaphore:
-                if deadline is not None and time.time() > deadline:
+                if deadline is not None and time.time() > deadline and is_limited(url_item):
                     return {"status": "deferred"}
                 try:
                     # url_item을 그대로 전달 — scraper가 dict/str 모두 처리

@@ -45,7 +45,8 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(d.doc_id, "nlrc_405855")
         self.assertEqual(d.title, "교섭단위 분리 결정 신청")
         self.assertEqual(d.sub_title, "전북지방노동위원회 2025-03-27 등록 · 단체협약의시정명령의결 · 기각")
-        self.assertEqual([name for name, _ in d.sections], ["판정요지", "판정결과"])
+        self.assertEqual([name for name, _ in d.sections], ["판정요지"])  # 판정결과는 섹션이 아니다
+        self.assertEqual(d.metadata["result"], "기각")
         self.assertEqual(d.metadata["masked_case_number"], "2025단위OOO")
         self.assertNotIn("case_number", d.metadata)
         self.assertNotIn("effective", d.metadata)
@@ -94,6 +95,16 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(d.metadata["category"], "수급자격에 관한 사례")
         self.assertEqual(d.sub_title, "고용보험심사위원회 2019재결 제117호, 2019-10-23 의결")
 
+    def test_hidden_elements_are_removed_with_nested_children(self):
+        text = ('앞.<span style="display:none">A<span>B</span>C</span>'
+                '<div style="color:red; DISPLAY : none"><p>D</p><span style="display:none">E</span>F</div>뒤.')
+        self.assertEqual(com.clean_field(text), "앞.뒤.")
+
+    def test_removing_hidden_elements_keeps_the_rest_of_the_text(self):
+        text = ('<근로계약서 발췌></별지> 1 < 2 &amp; &lt;표&gt;<각주>3</각주><br/>다음 줄</p>'
+                '<span style="display:none">숨김</span>')
+        self.assertEqual(com.clean_field(text), "<근로계약서 발췌></별지> 1 < 2 & <표>[주3]\n다음 줄")
+
     def test_parse_date(self):
         self.assertEqual(com.parse_date("2017.12.4."), "2017-12-04")
         self.assertEqual(com.parse_date("2019.10.23"), "2019-10-23")
@@ -137,7 +148,24 @@ def list_get(pages):
 
 
 class CollectItemsTest(unittest.TestCase):
-    def test_items_are_newest_first_without_api_key_and_skip_known_non_decisions(self):
+    def test_targets_are_merged_newest_date_first_and_undated_last(self):
+        get = list_get({
+            "iaciac": [{"결정문일련번호": "12699", "사건": "가", "의결일자": "2022.08.10"},
+                       {"결정문일련번호": "7", "사건": "나", "의결일자": "2018.09.07"},
+                       {"결정문일련번호": "99999", "사건": "날짜 없음"}],
+            "eiac": [{"결정문일련번호": "11165", "사건명": "다", "의결일자": "2021.08.04"},
+                     {"결정문일련번호": "5", "사건명": "라", "의결일자": "2023.01.02"}]})
+        items = com.collect_items(("iaciac", "eiac"), get=get, store=Store())
+        self.assertEqual([i["doc_id"] for i in items],
+                         ["eiac_5", "iaciac_12699", "eiac_11165", "iaciac_7", "iaciac_99999"])
+
+    def test_nlrc_is_ordered_by_registration_date(self):
+        get = list_get({"nlrc": [{"결정문일련번호": "900", "제목": "가", "등록일": "2017.12.04"},
+                                 {"결정문일련번호": "77", "제목": "나", "등록일": "2024.05.31"}]})
+        items = com.collect_items(("nlrc",), get=get, store=Store())
+        self.assertEqual([i["doc_id"] for i in items], ["nlrc_77", "nlrc_900"])
+
+    def test_items_without_dates_are_newest_number_first_without_api_key_and_skip_known_non_decisions(self):
         get = list_get({"nlrc": [{"결정문일련번호": "77", "제목": "가"}, {"결정문일련번호": "405855", "제목": "나"},
                                  {"결정문일련번호": "", "제목": "번호 없음"}]})
         items = com.collect_items(("nlrc",), get=get, store=Store({"nlrc_77": False}))
@@ -209,6 +237,7 @@ class ScrapeSaveTest(unittest.TestCase):
         self.scrape("nlrc", "1", body)
         for row in self.db["nlrc_decision"].docs:
             self.assertNotIn("body_missing", row["metadata"])
+            self.assertNotIn("is_searchable", row["metadata"])
             self.assertEqual(row["metadata"]["acquired_at"], "first")
 
     def test_skipped_material_saves_no_row_and_is_remembered(self):
@@ -227,9 +256,62 @@ class ScrapeSaveTest(unittest.TestCase):
         self.assertEqual((result["status"], result["doc_id"]), ("failed", "eiac_1"))
         self.assertNotIn(com.LAWGO_OC, result["error"])
 
-    def test_empty_decision_without_sections_fails(self):
-        result = self.scrape("eiac", "1", {"사건명": "제목만"})
+    def test_empty_decision_without_sections_fails_once_and_is_remembered(self):
+        com.reset_permanent_failure_count("committee_decision")
+        store = Store()
+        result = self.scrape("eiac", "1", {"사건명": "제목만"}, store=store)
+        self.assertEqual((result["status"], result["error"]), ("failed", "No sections parsed (다음 실행부터 건너뜀)"))
+        self.assertEqual(store.saved, {"eiac_1": False})
+        items = com.collect_items(("eiac",), get=list_get({"eiac": [{"결정문일련번호": "1", "사건명": "가"}]}),
+                                  store=Store(store.saved))
+        self.assertEqual(items, [])
+
+    def test_missing_public_page_is_remembered(self):
+        com.reset_permanent_failure_count("committee_decision")
+        store = Store()
+        body = load("iaciac_decision")
+
+        def get(url, params=None, timeout=None, **_):
+            if params.get("type") == "HTML":
+                return Response(text="<html>화면 주소 없음</html>")
+            return Response({"IaciacService": body})
+
+        result = com.scrape_one({"target": "iaciac", "seq": "9", "doc_id": "iaciac_9"}, get=get, store=store)
         self.assertEqual(result["status"], "failed")
+        self.assertIn("공개 화면 주소가 없음", result["error"])
+        self.assertEqual(store.saved, {"iaciac_9": False})
+        self.assertEqual(self.db["committee_decision"].docs, [])
+
+    def test_temporary_failures_are_not_remembered(self):
+        store = Store()
+        body = load("iaciac_decision")
+
+        def get(url, params=None, timeout=None, **_):
+            if params.get("type") == "HTML":
+                raise ConnectionError("reset")
+            return Response({"IaciacService": body})
+
+        with patch("scripts.core.run_report.time.sleep"):
+            result = com.scrape_one({"target": "iaciac", "seq": "9", "doc_id": "iaciac_9"}, get=get, store=store)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(store.saved, {})
+
+    def test_many_permanent_failures_in_one_run_stop_being_remembered(self):
+        com.reset_permanent_failure_count("committee_decision")
+        store = Store()
+        for seq in range(com.PERMANENT_FAILURE_LIMIT + 3):
+            result = self.scrape("eiac", str(seq), {"사건명": "제목만"}, store=store)
+        self.assertEqual(len(store.saved), com.PERMANENT_FAILURE_LIMIT)
+        self.assertEqual(result["error"], "No sections parsed")
+        com.collect_items(("iaciac",), get=list_get({"iaciac": []}), store=Store())  # 다음 실행은 다시 센다
+        self.scrape("eiac", "999", {"사건명": "제목만"}, store=store)
+        self.assertIn("eiac_999", store.saved)
+
+    def test_dry_run_does_not_remember_failures(self):
+        store = Store()
+        com.scrape_one({"target": "eiac", "seq": "1", "doc_id": "eiac_1"}, save_to_db=False,
+                       get=detail_get({"eiac": {"사건명": "제목만"}}), store=store)
+        self.assertEqual(store.saved, {})
 
     def test_async_entry_requires_list_item(self):
         result = asyncio.run(com.scrape_and_save("https://x", output_dir="", output_name=""))

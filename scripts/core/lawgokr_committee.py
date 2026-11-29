@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional
 
 import requests
+from bs4 import BeautifulSoup
 
 from scripts.core import provenance as prov
 from scripts.core.config import LAWGO_OC
@@ -32,6 +33,13 @@ SKIP_RULE_VERSION = "committee-skip-v1"
 # 산재재심사에서 이유 본문이 이보다 짧으면(이미지로만 제공) 본문이 없는 것으로 본다.
 MIN_REASON_CHARS = 200
 NLRC_NON_DECISION_TYPES = {"조정사례"}
+# 문서 자체 때문에 늘 실패하는 결정(섹션 없음·공개 화면 주소 없음)을 한 번 실행에서 기록하는 상한. 이보다 많으면
+# law.go.kr 화면·응답 모양이 바뀐 것일 수 있어 더 기록하지 않는다(대량으로 영구 제외되지 않게).
+PERMANENT_FAILURE_LIMIT = 20
+
+
+class MissingPublicPage(OpenApiError):
+    """상세 HTML 응답에 공개 화면 주소가 없다(같은 문서는 다시 받아도 같다)."""
 
 
 @dataclass(frozen=True)
@@ -49,7 +57,7 @@ class CommitteeTarget:
 TARGETS = {
     "nlrc": CommitteeTarget(
         target="nlrc", collection="nlrc_decision", detail_root="NlrcService", title_key="제목",
-        sections=("판정사항", "판정요지", "판정결과"),
+        sections=("판정사항", "판정요지"),   # 판정결과(한두 낱말)는 부제·metadata.result 에만 둔다
         source_name="국가법령정보센터 Open API (노동위원회 결정문)",
         public_page=PUBLIC_BASE + "nlrcInfoP.do?nlrcSeq={seq}&mode=6"),
     "iaciac": CommitteeTarget(
@@ -96,18 +104,30 @@ def paced_get(*args, **kwargs):
 # 순수 파싱
 # ---------------------------------------------------------------------------
 
-_HIDDEN_SPAN = re.compile(r"<span[^>]*display\s*:\s*none[^>]*>.*?</span>", re.IGNORECASE | re.DOTALL)
+_HIDDEN_STYLE = re.compile(r"display\s*:\s*none", re.IGNORECASE)
+# HTML 태그·주석의 시작이 아닌 '<'. 본문의 '<근로계약서 발췌>'·'</별지>' 를 파서가 태그나 주석으로 읽지 않게 한다.
+_TEXT_ANGLE = re.compile(r"<(?!/?[A-Za-z]|!)")
 _BR = re.compile(r"<br\s*/?>|</p>", re.IGNORECASE)
 # 영문으로 시작하는 것만 태그로 본다. 본문의 '<근로계약서 발췌>' 같은 한글 꺾쇠는 남긴다.
 _TAG = re.compile(r"</?[A-Za-z][^<>]*>")
 _FOOTNOTE_MARK = re.compile(r"<각주>\s*(\d+)\s*</각주>")
 
 
+def remove_hidden(text: str) -> str:
+    """display:none 요소를 안쪽 요소까지 지운다. 숨긴 요소가 없으면 그대로 돌려준다."""
+    if not _HIDDEN_STYLE.search(text):
+        return text
+    soup = BeautifulSoup(_TEXT_ANGLE.sub("&lt;", text), "html.parser")
+    for tag in soup.find_all(style=_HIDDEN_STYLE):
+        if not tag.decomposed:
+            tag.decompose()
+    return soup.decode(formatter="minimal")
+
+
 def clean_field(value) -> str:
-    """상세 칸의 HTML 흔적을 지운다(숨긴 span 은 내용까지)."""
-    text = str(value or "")
-    text = _HIDDEN_SPAN.sub("", text)
-    text = _FOOTNOTE_MARK.sub(r"[주\1]", text)
+    """상세 칸의 HTML 흔적을 지운다(숨긴 요소는 내용까지)."""
+    text = _FOOTNOTE_MARK.sub(r"[주\1]", str(value or ""))
+    text = remove_hidden(text)
     text = _BR.sub("\n", text)
     text = html.unescape(_TAG.sub("", text)).replace("\xa0", " ")
     text = re.sub(r"[ \t]+", " ", text)
@@ -224,6 +244,33 @@ def parse_public_page(target: str, detail_html: str) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
+# 늘 실패하는 결정
+# ---------------------------------------------------------------------------
+
+_permanent_failures: dict = {}
+_permanent_lock = threading.Lock()
+
+
+def reset_permanent_failure_count(collection: str) -> None:
+    with _permanent_lock:
+        _permanent_failures[collection] = 0
+
+
+def remember_permanent_failure(collection: str, doc_id: str, store=None) -> bool:
+    """다음 실행부터 목록에서 빼도록 남긴다. 이번 실행의 상한을 넘으면 남기지 않고 False.
+
+    이번 실행에는 실패로 보고한다. 다시 받으려면 SKIP_RULE_VERSION 을 올린다.
+    """
+    with _permanent_lock:
+        count = _permanent_failures.get(collection, 0)
+        if count >= PERMANENT_FAILURE_LIMIT:
+            return False
+        _permanent_failures[collection] = count + 1
+    (store or skip_store(collection)).save({doc_id: False})
+    return True
+
+
+# ---------------------------------------------------------------------------
 # 목록
 # ---------------------------------------------------------------------------
 
@@ -238,7 +285,9 @@ def parse_list_row(target: str, row: dict) -> Optional[dict]:
         return None
     name = clean_field(row.get(TARGETS[target].title_key)) or f"{target}_{seq}"
     return {"name": name, "url": item_url(target, seq), "doc_id": doc_id_for(target, seq),
-            "target": target, "seq": seq}
+            "target": target, "seq": seq,
+            # 정렬용. nlrc 목록은 등록일, 재심사 목록은 의결일자를 준다.
+            "date": parse_date(row.get("의결일자") or row.get("등록일"))}
 
 
 def skip_store(collection: str) -> ScopeCheckStore:
@@ -247,8 +296,12 @@ def skip_store(collection: str) -> ScopeCheckStore:
 
 def collect_items(targets: tuple, *, max_pages: Optional[int] = None, get: Optional[Callable] = None,
                   store: Optional[ScopeCheckStore] = None) -> List[dict]:
-    """대상들의 목록을 합쳐 새 번호부터 돌려준다. 저장하지 않기로 한 문서는 뺀다."""
+    """대상들의 목록을 합쳐 날짜(의결일·등록일) 최신순으로 돌려준다. 날짜가 없으면 뒤로, 같으면 번호가 큰 것부터.
+
+    저장하지 않기로 한 문서는 뺀다.
+    """
     get = get or paced_get
+    reset_permanent_failure_count(TARGETS[targets[0]].collection)
     items: dict = {}
     errors = []
     for target in targets:
@@ -274,7 +327,7 @@ def collect_items(targets: tuple, *, max_pages: Optional[int] = None, get: Optio
         if skipped:
             logger.info("저장하지 않기로 한 문서 %d건 건너뜀", len(skipped))
         items = {k: v for k, v in items.items() if k not in skipped}
-    return sorted(items.values(), key=lambda it: (it["target"], -int(it["seq"])))
+    return sorted(items.values(), key=lambda it: (it["date"] or "", int(it["seq"])), reverse=True)
 
 
 # ---------------------------------------------------------------------------
@@ -311,7 +364,7 @@ def fetch_public_url(target: str, seq: str, get: Callable) -> str:
 
     url = parse_public_page(target, retry_detail_fetch(fetch))
     if not url:
-        raise OpenApiError(f"law.go.kr Open API 상세에 공개 화면 주소가 없음({target})")
+        raise MissingPublicPage(f"law.go.kr Open API 상세에 공개 화면 주소가 없음({target})")
     return url
 
 
@@ -329,7 +382,7 @@ def save_decision(decision: Decision, source_url: str, target: str, now=None) ->
         spec.collection, decision.doc_id, decision.title, decision.sub_title, always["source_url"], chunks,
         extra_chunk_meta={**decision.metadata, **always, **excluded},
         insert_only_meta=insert_only,
-        unset_meta=() if excluded else (prov.BODY_MISSING_FIELD,),
+        unset_meta=() if excluded else prov.SEARCH_EXCLUSION_FIELDS,
     )
 
 
@@ -339,6 +392,12 @@ def scrape_one(item: dict, *, save_to_db: bool = True, get: Optional[Callable] =
     get = get or paced_get
     target, seq, doc_id = item["target"], item["seq"], item["doc_id"]
     spec = TARGETS[target]
+
+    def permanent_failure(error: str, **extra) -> dict:
+        if save_to_db and remember_permanent_failure(spec.collection, doc_id, store):
+            error = f"{error} (다음 실행부터 건너뜀)"
+        return {"doc_id": doc_id, "status": "failed", "error": error, **extra}
+
     try:
         body = service(target, get=get, ID=seq)
         reason = skip_reason(target, body)
@@ -349,10 +408,12 @@ def scrape_one(item: dict, *, save_to_db: bool = True, get: Optional[Callable] =
             return {"doc_id": doc_id, "status": "success", "action": "no_change"}
         decision = parse_decision(target, body, seq)
         if not decision.sections:
-            return {"doc_id": doc_id, "status": "failed", "error": "No sections parsed",
-                    "title": decision.title}
+            return permanent_failure("No sections parsed", title=decision.title)
         if save_to_db:
-            source_url = fetch_public_url(target, seq, get)
+            try:
+                source_url = fetch_public_url(target, seq, get)
+            except MissingPublicPage as exc:
+                return permanent_failure(f"{type(exc).__name__}: {exc}", title=decision.title)
             if not save_decision(decision, source_url, target):
                 return {"doc_id": doc_id, "status": "failed", "error": "MongoDB save failed",
                         "title": decision.title}

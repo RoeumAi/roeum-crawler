@@ -294,6 +294,24 @@ def filter_new_urls(url_items: List, crawled_urls: Set[str],
 # 단일 스크래퍼 실행
 # ============================================================================
 
+# run_daily.sh 가 일일 실행 시작 시각(epoch 초)을 넘긴다. 재시도로 crawl.py 를 다시 띄워도 시간 예산은 이 시각부터 센다.
+RUN_STARTED_AT_ENV = "CRAWLER_RUN_STARTED_AT"
+
+
+def detail_deadline(budget_seconds: Optional[int], scraper_started_at: float) -> Optional[float]:
+    """상세 수집을 새로 시작할 수 있는 마지막 시각(epoch 초). 예산이 없으면 None.
+
+    일일 실행 시작 시각이 없으면(수동 실행) 스크래퍼 시작 시각부터 센다.
+    """
+    if not budget_seconds:
+        return None
+    try:
+        started_at = float(os.getenv(RUN_STARTED_AT_ENV, ""))
+    except ValueError:
+        started_at = scraper_started_at
+    return started_at + budget_seconds
+
+
 def summarize_scrape_results(results) -> tuple[int, int, int]:
     """scrape_with_semaphore 결과 목록을 (성공, 변경없음, 실패) 건수로 집계한다.
 
@@ -363,6 +381,8 @@ async def run_single_scraper(
         mode: "full" (전체) 또는 "update" (증분)
     """
     config = get_scraper_config(scraper_type)
+    # 설정의 동시 수는 상한이다(위원회 수집기는 1건씩). CLI --concurrent 는 그 안에서만 늘린다.
+    max_concurrent = min(max_concurrent, config.max_concurrent)
     run_report = start_run_report(scraper_type)
 
     print(f"\n{'='*80}")
@@ -370,7 +390,7 @@ async def run_single_scraper(
     print(f"{'='*80}\n")
 
     total_discovered = 0
-    started = time.monotonic()
+    deadline = detail_deadline(config.time_budget_seconds, time.time())
     try:
         list_scraper_module = import_module(config.list_module)
         scraper_module = import_module(config.scraper_module)
@@ -468,7 +488,7 @@ async def run_single_scraper(
 
         async def scrape_with_semaphore(url_item):
             async with semaphore:
-                if config.time_budget_seconds and time.monotonic() - started > config.time_budget_seconds:
+                if deadline is not None and time.time() > deadline:
                     return {"status": "deferred"}
                 try:
                     # url_item을 그대로 전달 — scraper가 dict/str 모두 처리

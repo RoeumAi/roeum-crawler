@@ -26,6 +26,8 @@ FAKE_CRAWL = textwrap.dedent('''
     log = Path(os.environ["FAKE_CALLS"])
     log.write_text(log.read_text() + " ".join(scrapers) + "\\n" if log.exists() else " ".join(scrapers) + "\\n")
     attempt = len(log.read_text().splitlines())
+    with open(str(log) + ".started", "a") as f:
+        f.write(os.environ.get("CRAWLER_RUN_STARTED_AT", "-") + "\\n")
     plan = json.loads(os.environ["FAKE_PLAN"])[attempt - 1]
     if plan == "crash":
         sys.exit(1)
@@ -91,6 +93,20 @@ class RunDailyTest(unittest.TestCase):
         self.assertEqual(calls, ["law case", "law"])
         self.assertEqual(result["processed"], 2)
         self.assertIn("시도 2회", result["summary"])
+        # 재시도도 같은 일일 실행 시작 시각을 받는다(수집기의 시간 예산 기준).
+        started = (self.dir / "calls.started").read_text().split()
+        self.assertEqual(len(started), 2)
+        self.assertEqual(len(set(started)), 1)
+        self.assertTrue(started[0].isdigit())
+
+    def test_no_retry_when_it_would_start_after_the_cutoff(self):
+        code, result, calls, stdout = self.run_daily([{"law": LISTING_FAIL, "case": OK}], log_stdout="1",
+                                                     RETRY_CUTOFF_SECONDS="0")
+
+        self.assertEqual(code, 2)
+        self.assertEqual(calls, ["law case"])
+        self.assertEqual(result["failedTargets"], ["law:listing"])
+        self.assertIn("재시도하지 않고", stdout)
 
     def test_listing_failure_after_all_attempts_exits_2(self):
         plan = [{"law": LISTING_FAIL, "case": OK}] + [{"law": LISTING_FAIL}] * 2

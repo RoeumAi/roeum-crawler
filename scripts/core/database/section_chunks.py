@@ -52,7 +52,7 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
                         url: str, chunks: list, *, hash_skip: bool = False,
                         extra_chunk_meta: dict | None = None,
                         include_unflagged_rows: bool = False, insert_only_meta: dict | None = None,
-                        unset_meta: tuple = ()) -> bool:
+                        unset_meta: tuple = (), refresh_meta: dict | None = None) -> bool:
     """섹션별로 upsert 한다. 옵션을 주지 않으면 헌재·법제처·행정심판이 쓰던 동작 그대로다.
 
     hash_skip: 저장된 행의 content_hash 가 같으면 본문은 다시 쓰지 않고 제목·부제·last_check_at 만 갱신한다(판례).
@@ -60,6 +60,8 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
     include_unflagged_rows: 비활성화 대상을 찾을 때 is_active 필드가 아예 없는 옛 행도 포함한다(판례).
     insert_only_meta: 행을 처음 넣을 때만 쓰는 metadata 값(출처의 acquired_at).
     unset_meta: 다시 저장할 때 지우는 metadata 칸(이번에는 해당 없는 검색 제외 표시).
+    refresh_meta: hash_skip 으로 본문을 다시 쓰지 않는 행에도 갱신할 metadata 값(출처·검색 제외 칸).
+        unset_meta 와 함께 적용해 한 문서 안에서 행마다 표시가 달라지지 않게 한다.
     """
     try:
         from scripts.core.database.mongo_client import get_mongo_db
@@ -100,8 +102,10 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
                                     "article_title": chunk_title,
                                     "metadata.last_check_at": datetime.now().isoformat(),
                                     "metadata.is_active": True,
+                                    **{f"metadata.{k}": v for k, v in (refresh_meta or {}).items()},
                                 },
-                                "$unset": {"metadata.save_incomplete": ""},
+                                "$unset": {"metadata.save_incomplete": "",
+                                           **{f"metadata.{k}": "" for k in unset_meta}},
                             })
                             unchanged += 1
                             current_keys.add((chunk_title, seq))

@@ -288,9 +288,11 @@ def keyword_case_meta(url: str, chunks: list, keyword_hit: dict) -> tuple[dict, 
     excluded = prov.search_exclusion_meta(prov.is_body_too_short(
         c.get("text", "") for c in chunks
         if c.get("title") not in NON_BODY_SECTIONS and not (c.get("metadata") or {}).get("is_metadata_only")))
-    return {**always, **excluded}, {
+    meta = {**always, **excluded}
+    return meta, {
         "insert_only_meta": insert_only,
-        "unset_meta": () if excluded else (prov.BODY_MISSING_FIELD,),
+        "unset_meta": () if excluded else prov.SEARCH_EXCLUSION_FIELDS,
+        "refresh_meta": meta,
     }
 
 

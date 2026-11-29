@@ -67,12 +67,16 @@ trap 'rm -f "$LOCKFILE"; rm -rf "$RESULT_DIR"' EXIT
 cd "$CRAWLER_DIR"
 
 START_TIME=$(date +%s)
+# 수집기의 시간 예산(config.time_budget_seconds)은 재시도까지 합쳐 이 시각부터 센다.
+export CRAWLER_RUN_STARTED_AT="$START_TIME"
 
 # ── 외부 수집원(law.go.kr 등) 일시 장애 대비 재시도 설정 ──
 # crawl.py 는 URL 목록조차 못 모은 스크래퍼가 있으면 종료코드 2를 반환한다(목록 밖의 예상 밖 오류는 해당 안 됨: 0, 결과의 failed 로 보고).
 # 2회차부터는 그 스크래퍼만 다시 돈다(판례 목록 20분을 다시 돌지 않게).
 MAX_ATTEMPTS=3            # 총 시도 횟수 (최초 1 + 재시도 2)
 RETRY_WAIT_SECONDS="${RETRY_WAIT_SECONDS:-900}"   # 재시도 전 대기 (15분) — law.go.kr 새벽 점검 창을 넘기기 위함
+# 시작 후 이 시간(135분)을 넘겨 시작할 재시도는 하지 않는다. ECS 상한(170분) 안에 재계산·요약·BATCH_RESULT 를 남기기 위함.
+RETRY_CUTOFF_SECONDS="${RETRY_CUTOFF_SECONDS:-8100}"
 
 {
     echo "======================================"
@@ -107,6 +111,10 @@ while true; do
 
     RETRY=$("$PYTHON" scripts/report/batch_result.py retry-scrapers "$RESULT_JSON")
     if [ -z "$RETRY" ]; then
+        break
+    fi
+    if [ $(( $(date +%s) - START_TIME + RETRY_WAIT_SECONDS )) -ge "$RETRY_CUTOFF_SECONDS" ]; then
+        echo "⚠️ URL 목록 수집 실패(${RETRY}) — 실행 시간이 얼마 남지 않아 재시도하지 않고 마무리합니다" | log
         break
     fi
     # shellcheck disable=SC2206 # 스크래퍼 이름은 공백 없는 키

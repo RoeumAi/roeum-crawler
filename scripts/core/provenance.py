@@ -17,6 +17,8 @@ LICENSE_NOTE = "저작권법 제7조 비보호 저작물(판결·결정). 국가
 # 본문(섹션 글자 합)이 이보다 짧으면 AI 검색에 쓰지 않는다.
 MIN_BODY_CHARS = 500
 BODY_MISSING_FIELD = "body_missing"
+# 검색 제외 때 함께 쓰는 칸. 본문이 다시 길어지면 둘 다 지운다(is_searchable=false 가 남으면 계속 검색에서 빠진다).
+SEARCH_EXCLUSION_FIELDS = (BODY_MISSING_FIELD, "is_searchable")
 
 
 def public_url(url: str) -> str:

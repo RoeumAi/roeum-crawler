@@ -1,6 +1,7 @@
 """crawl.run_single_scraper 결과 모양: 정상 / 목록 실패 / 예상 밖 예외. 가짜 스크래퍼 모듈만 쓴다."""
 import asyncio
 import dataclasses
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -158,6 +159,45 @@ class NewCollectorOptionsTest(unittest.TestCase):
         result, scraped = self.run_committee(self.ITEMS, crawled={"nlrc_3"}, max_new_per_run=1)
         self.assertEqual(scraped, ["nlrc_2"])
         self.assertEqual((result["skipped"], result["deferred"], result["total_failed"]), (1, 1, 0))
+
+    def test_time_budget_counts_from_the_daily_run_start_so_retries_get_only_what_is_left(self):
+        with patch.dict("os.environ", {crawl.RUN_STARTED_AT_ENV: str(time.time() - 120 * 60)}):
+            result, scraped = self.run_committee(self.ITEMS, time_budget_seconds=110 * 60)
+        self.assertEqual((scraped, result["deferred"]), ([], 3))
+        with patch.dict("os.environ", {crawl.RUN_STARTED_AT_ENV: str(time.time() - 60 * 60)}):
+            result, scraped = self.run_committee(self.ITEMS, time_budget_seconds=110 * 60)
+        self.assertEqual(len(scraped), 3)
+
+    def test_deadline_falls_back_to_scraper_start_without_a_usable_run_start(self):
+        for value in ("", "abc"):
+            with patch.dict("os.environ", {crawl.RUN_STARTED_AT_ENV: value}):
+                self.assertEqual(crawl.detail_deadline(10, 100.0), 110.0)
+        with patch.dict("os.environ", {crawl.RUN_STARTED_AT_ENV: "50"}):
+            self.assertEqual(crawl.detail_deadline(10, 100.0), 60.0)
+            self.assertIsNone(crawl.detail_deadline(None, 100.0))
+
+    def test_config_max_concurrent_caps_the_cli_value(self):
+        for limit, expected in ((1, 1), (3, 3)):
+            running, peak = [], []
+
+            async def fetch_urls(start_url, max_pages_arg):
+                return [{"url": f"https://x/{i}", "doc_id": f"nlrc_{i}"} for i in range(6)]
+
+            async def scrape(url, **kwargs):
+                running.append(url)
+                peak.append(len(running))
+                await asyncio.sleep(0.01)
+                running.pop()
+                return {"status": "success", "doc_id": url["doc_id"], "action": "insert"}
+
+            config = dataclasses.replace(crawl.get_scraper_config("nlrc_decision"), max_concurrent=limit)
+            modules = {"scripts.nlrc_decision.logic.list_scraper": types.SimpleNamespace(fetch_urls=fetch_urls),
+                       "scripts.nlrc_decision.logic.scraper": types.SimpleNamespace(scrape_and_save=scrape)}
+            with patch.object(crawl, "import_module", lambda name: modules[name]), \
+                 patch.object(crawl, "get_scraper_config", lambda name: config), \
+                 patch("os.getcwd", return_value="/tmp"):
+                asyncio.run(crawl.run_single_scraper("nlrc_decision", 5 if limit == 3 else 3, None, "full"))
+            self.assertEqual(max(peak), expected)
 
     def test_items_past_the_time_budget_are_deferred_not_failed(self):
         result, scraped = self.run_committee(self.ITEMS, time_budget_seconds=-1)

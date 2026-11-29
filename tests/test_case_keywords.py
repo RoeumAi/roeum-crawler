@@ -129,6 +129,38 @@ class KeywordSaveTest(unittest.TestCase):
         run(page(body=LONG.replace("가", "나")), db=db, url=HIT)
         self.assertEqual(db["case"].docs[0]["metadata"]["acquired_at"], "first")
 
+    def test_unchanged_rows_follow_the_document_when_body_grows_or_shrinks(self):
+        short = "<h4>【판시사항】</h4><p>" + "가" * 100 + "</p>"
+        grown = short + "<h4>【판결요지】</h4><p>" + "나" * 600 + "</p>"
+        _, db = run(page(body=short), url=HIT)
+        first = db["case"].docs[0]["metadata"]
+        self.assertEqual((first["body_missing"], first["is_searchable"]), (True, False))
+        first.update(acquired_at="first", acquisition_query="old")
+
+        run(page(body=grown), db=db, url=HIT)  # 첫 섹션은 내용이 같아 본문을 다시 쓰지 않는다
+        self.assertEqual(len(db["case"].docs), 2)
+        for doc in db["case"].docs:
+            self.assertNotIn("body_missing", doc["metadata"])
+            self.assertNotIn("is_searchable", doc["metadata"])
+            self.assertEqual((doc["metadata"]["source_id"], doc["metadata"]["acquisition_query"]),
+                             ("lawgokr-prec", "prec:query=임금"))
+        self.assertEqual(db["case"].docs[0]["metadata"]["acquired_at"], "first")
+
+        run(page(body=short), db=db, url=HIT)  # 다시 짧아지면 남은 행에도 표시가 붙는다
+        active = [d for d in db["case"].docs if d["metadata"]["is_active"]]
+        self.assertEqual(len(active), 1)
+        self.assertEqual((active[0]["metadata"]["body_missing"], active[0]["metadata"]["is_searchable"]),
+                         (True, False))
+
+    def test_unchanged_law_reference_rows_are_not_given_new_fields(self):
+        item = {"url": URL, "name": "x"}
+        _, db = run(page(), url=item)
+        db["case"].docs[0]["metadata"].update(dept_name="그대로", is_searchable=True)
+        run(page(), db=db, url=item)
+        meta = db["case"].docs[0]["metadata"]
+        self.assertEqual((meta["dept_name"], meta["is_searchable"]), ("그대로", True))
+        self.assertNotIn("source_id", meta)
+
     def test_law_reference_items_are_saved_as_before(self):
         _, db = run(page(), url={"url": URL, "name": "x"})
         for doc in db["case"].docs:

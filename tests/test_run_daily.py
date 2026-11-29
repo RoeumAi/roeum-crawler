@@ -29,6 +29,9 @@ FAKE_CRAWL = textwrap.dedent('''
     with open(str(log) + ".started", "a") as f:
         f.write(os.environ.get("CRAWLER_RUN_STARTED_AT", "-") + "\\n")
     plan = json.loads(os.environ["FAKE_PLAN"])[attempt - 1]
+    if plan == "hang":
+        import time
+        time.sleep(30)
     if plan == "crash":
         sys.exit(1)
     results = {name: plan[name] for name in scrapers}
@@ -36,6 +39,16 @@ FAKE_CRAWL = textwrap.dedent('''
     Path(out).write_text(json.dumps({"exit_code": code, "scrapers": results}))
     print("fake crawl", scrapers)
     sys.exit(code)
+''')
+
+# macOS 에는 timeout 명령이 없다. 없을 때만 같은 호출 모양(--kill-after=.. 초 명령...)의 대역을 PATH 에 둔다.
+FAKE_TIMEOUT = textwrap.dedent('''
+    import subprocess, sys
+    seconds, command = float(sys.argv[2]), sys.argv[3:]
+    try:
+        sys.exit(subprocess.run(command, timeout=seconds).returncode)
+    except subprocess.TimeoutExpired:
+        sys.exit(124)
 ''')
 
 OK = {"status": "success", "total_urls": 10, "total_success": 1}
@@ -61,6 +74,11 @@ class RunDailyTest(unittest.TestCase):
         (self.dir / "crawl.py").write_text(FAKE_CRAWL)
         self.refresh = self.dir / "scripts/core/flows/refresh_current_status_flow.py"
         self.refresh.write_text("print('refresh ok')\n")
+        (self.dir / "bin").mkdir()
+        if not (shutil.which("timeout") or shutil.which("gtimeout")):
+            shim = self.dir / "bin/timeout"
+            shim.write_text(f"#!{sys.executable}\n{FAKE_TIMEOUT}")
+            shim.chmod(0o755)
 
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -68,6 +86,7 @@ class RunDailyTest(unittest.TestCase):
     def run_daily(self, plan, log_stdout="0", **extra_env):
         extra_env.setdefault("CRAWLER_DISCORD_SUMMARY", "0")
         env = dict(os.environ, **extra_env, PYTHON=sys.executable, CRAWLER_DIR=str(self.dir),
+                   PATH=f"{self.dir / 'bin'}{os.pathsep}{os.environ['PATH']}",
                    CRAWLER_LOCKFILE=str(self.dir / "lock"),
                    CRAWLER_LOG_STDOUT=log_stdout, RETRY_WAIT_SECONDS="0",
                    FAKE_PLAN=json.dumps(plan), FAKE_CALLS=str(self.dir / "calls"))
@@ -99,14 +118,26 @@ class RunDailyTest(unittest.TestCase):
         self.assertEqual(len(set(started)), 1)
         self.assertTrue(started[0].isdigit())
 
-    def test_no_retry_when_it_would_start_after_the_cutoff(self):
+    def test_no_retry_when_too_little_time_would_be_left(self):
         code, result, calls, stdout = self.run_daily([{"law": LISTING_FAIL, "case": OK}], log_stdout="1",
-                                                     RETRY_CUTOFF_SECONDS="0")
+                                                     RUN_LIMIT_SECONDS="1499")  # 1499 − 600 < 900
 
         self.assertEqual(code, 2)
         self.assertEqual(calls, ["law case"])
         self.assertEqual(result["failedTargets"], ["law:listing"])
         self.assertIn("재시도하지 않고", stdout)
+
+    def test_retry_cut_by_its_time_limit_still_reports_summary_and_batch_result(self):
+        code, result, calls, stdout = self.run_daily(
+            [{"law": LISTING_FAIL, "case": OK}, "hang"], log_stdout="1",
+            RUN_LIMIT_SECONDS="4", FINISH_MARGIN_SECONDS="0", MIN_RETRY_SECONDS="1")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, ["law case", "law"])
+        self.assertEqual(result["processed"], 1)  # 1회차에 끝난 결과는 남는다
+        self.assertEqual(result["failedTargets"], ["law:listing", "crawl:run"])
+        self.assertIn("refresh ok", stdout)
+        self.assertIn("종료:", stdout)
 
     def test_listing_failure_after_all_attempts_exits_2(self):
         plan = [{"law": LISTING_FAIL, "case": OK}] + [{"law": LISTING_FAIL}] * 2

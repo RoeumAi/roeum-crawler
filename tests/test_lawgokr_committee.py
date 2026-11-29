@@ -256,62 +256,34 @@ class ScrapeSaveTest(unittest.TestCase):
         self.assertEqual((result["status"], result["doc_id"]), ("failed", "eiac_1"))
         self.assertNotIn(com.LAWGO_OC, result["error"])
 
-    def test_empty_decision_without_sections_fails_once_and_is_remembered(self):
-        com.reset_permanent_failure_count("committee_decision")
+    def test_nlrc_detail_without_normal_root_fails_and_is_not_excluded(self):
+        notice = {"Law": "일치하는 결정문이 없습니다."}
+        for response in ({"NlrcService": {}}, {"NlrcService": "점검 중"}, {"OtherService": {"안내": "점검 중"}},
+                         notice, {}):
+            store = Store()
+            result = com.scrape_one({"target": "nlrc", "seq": "1", "doc_id": "nlrc_1"},
+                                    get=lambda url, params=None, timeout=None, _r=response, **_: Response(_r),
+                                    store=store)
+            self.assertEqual(result["status"], "failed", response)
+            self.assertIn("OpenApiError", result["error"], response)
+            self.assertEqual(store.saved, {}, response)
+        self.assertEqual(self.db["nlrc_decision"].docs, [])
+
+    def test_document_without_sections_or_public_page_fails_and_stays_listed(self):
         store = Store()
         result = self.scrape("eiac", "1", {"사건명": "제목만"}, store=store)
-        self.assertEqual((result["status"], result["error"]), ("failed", "No sections parsed (다음 실행부터 건너뜀)"))
-        self.assertEqual(store.saved, {"eiac_1": False})
-        items = com.collect_items(("eiac",), get=list_get({"eiac": [{"결정문일련번호": "1", "사건명": "가"}]}),
-                                  store=Store(store.saved))
-        self.assertEqual(items, [])
-
-    def test_missing_public_page_is_remembered(self):
-        com.reset_permanent_failure_count("committee_decision")
-        store = Store()
-        body = load("iaciac_decision")
+        self.assertEqual((result["status"], result["error"]), ("failed", "No sections parsed"))
 
         def get(url, params=None, timeout=None, **_):
             if params.get("type") == "HTML":
                 return Response(text="<html>화면 주소 없음</html>")
-            return Response({"IaciacService": body})
+            return Response({"IaciacService": load("iaciac_decision")})
 
         result = com.scrape_one({"target": "iaciac", "seq": "9", "doc_id": "iaciac_9"}, get=get, store=store)
         self.assertEqual(result["status"], "failed")
         self.assertIn("공개 화면 주소가 없음", result["error"])
-        self.assertEqual(store.saved, {"iaciac_9": False})
+        self.assertEqual(store.saved, {})
         self.assertEqual(self.db["committee_decision"].docs, [])
-
-    def test_temporary_failures_are_not_remembered(self):
-        store = Store()
-        body = load("iaciac_decision")
-
-        def get(url, params=None, timeout=None, **_):
-            if params.get("type") == "HTML":
-                raise ConnectionError("reset")
-            return Response({"IaciacService": body})
-
-        with patch("scripts.core.run_report.time.sleep"):
-            result = com.scrape_one({"target": "iaciac", "seq": "9", "doc_id": "iaciac_9"}, get=get, store=store)
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(store.saved, {})
-
-    def test_many_permanent_failures_in_one_run_stop_being_remembered(self):
-        com.reset_permanent_failure_count("committee_decision")
-        store = Store()
-        for seq in range(com.PERMANENT_FAILURE_LIMIT + 3):
-            result = self.scrape("eiac", str(seq), {"사건명": "제목만"}, store=store)
-        self.assertEqual(len(store.saved), com.PERMANENT_FAILURE_LIMIT)
-        self.assertEqual(result["error"], "No sections parsed")
-        com.collect_items(("iaciac",), get=list_get({"iaciac": []}), store=Store())  # 다음 실행은 다시 센다
-        self.scrape("eiac", "999", {"사건명": "제목만"}, store=store)
-        self.assertIn("eiac_999", store.saved)
-
-    def test_dry_run_does_not_remember_failures(self):
-        store = Store()
-        com.scrape_one({"target": "eiac", "seq": "1", "doc_id": "eiac_1"}, save_to_db=False,
-                       get=detail_get({"eiac": {"사건명": "제목만"}}), store=store)
-        self.assertEqual(store.saved, {})
 
     def test_async_entry_requires_list_item(self):
         result = asyncio.run(com.scrape_and_save("https://x", output_dir="", output_name=""))

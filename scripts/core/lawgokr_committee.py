@@ -21,8 +21,8 @@ from bs4 import BeautifulSoup
 from scripts.core import provenance as prov
 from scripts.core.config import LAWGO_OC
 from scripts.core.database.section_chunks import save_section_chunks
-from scripts.core.lawgokr_openapi import SERVICE_URL, OpenApiError, ScopeCheckStore, search, service
-from scripts.core.run_report import record_failure, retry_detail_fetch
+from scripts.core.lawgokr_openapi import SERVICE_URL, OpenApiError, ScopeCheckStore, request_json, search
+from scripts.core.run_report import call_with_retry, record_failure, retry_detail_fetch
 
 logger = logging.getLogger(__name__)
 
@@ -33,13 +33,6 @@ SKIP_RULE_VERSION = "committee-skip-v1"
 # 산재재심사에서 이유 본문이 이보다 짧으면(이미지로만 제공) 본문이 없는 것으로 본다.
 MIN_REASON_CHARS = 200
 NLRC_NON_DECISION_TYPES = {"조정사례"}
-# 문서 자체 때문에 늘 실패하는 결정(섹션 없음·공개 화면 주소 없음)을 한 번 실행에서 기록하는 상한. 이보다 많으면
-# law.go.kr 화면·응답 모양이 바뀐 것일 수 있어 더 기록하지 않는다(대량으로 영구 제외되지 않게).
-PERMANENT_FAILURE_LIMIT = 20
-
-
-class MissingPublicPage(OpenApiError):
-    """상세 HTML 응답에 공개 화면 주소가 없다(같은 문서는 다시 받아도 같다)."""
 
 
 @dataclass(frozen=True)
@@ -244,33 +237,6 @@ def parse_public_page(target: str, detail_html: str) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
-# 늘 실패하는 결정
-# ---------------------------------------------------------------------------
-
-_permanent_failures: dict = {}
-_permanent_lock = threading.Lock()
-
-
-def reset_permanent_failure_count(collection: str) -> None:
-    with _permanent_lock:
-        _permanent_failures[collection] = 0
-
-
-def remember_permanent_failure(collection: str, doc_id: str, store=None) -> bool:
-    """다음 실행부터 목록에서 빼도록 남긴다. 이번 실행의 상한을 넘으면 남기지 않고 False.
-
-    이번 실행에는 실패로 보고한다. 다시 받으려면 SKIP_RULE_VERSION 을 올린다.
-    """
-    with _permanent_lock:
-        count = _permanent_failures.get(collection, 0)
-        if count >= PERMANENT_FAILURE_LIMIT:
-            return False
-        _permanent_failures[collection] = count + 1
-    (store or skip_store(collection)).save({doc_id: False})
-    return True
-
-
-# ---------------------------------------------------------------------------
 # 목록
 # ---------------------------------------------------------------------------
 
@@ -301,7 +267,6 @@ def collect_items(targets: tuple, *, max_pages: Optional[int] = None, get: Optio
     저장하지 않기로 한 문서는 뺀다.
     """
     get = get or paced_get
-    reset_permanent_failure_count(TARGETS[targets[0]].collection)
     items: dict = {}
     errors = []
     for target in targets:
@@ -364,8 +329,21 @@ def fetch_public_url(target: str, seq: str, get: Callable) -> str:
 
     url = parse_public_page(target, retry_detail_fetch(fetch))
     if not url:
-        raise MissingPublicPage(f"law.go.kr Open API 상세에 공개 화면 주소가 없음({target})")
+        raise OpenApiError(f"law.go.kr Open API 상세에 공개 화면 주소가 없음({target})")
     return url
+
+
+def fetch_detail(target: str, seq: str, get: Callable) -> dict:
+    """상세 JSON 의 본문. nlrc 는 본문이 비었는지로 저장하지 않기를 정하므로(기록이 남는다) 정상 응답인지 먼저 본다."""
+    data = call_with_retry(lambda: request_json(SERVICE_URL, {"target": target, "ID": seq}, get),
+                           retry_if=lambda exc: not isinstance(exc, OpenApiError))
+    if target != "nlrc":
+        return next(iter(data.values()))
+    root = TARGETS[target].detail_root
+    body = data.get(root)
+    if not isinstance(body, dict) or not body:
+        raise OpenApiError(f"law.go.kr Open API 상세에 {root} 가 없거나 비어 있음({target})")
+    return body
 
 
 def save_decision(decision: Decision, source_url: str, target: str, now=None) -> bool:
@@ -392,14 +370,8 @@ def scrape_one(item: dict, *, save_to_db: bool = True, get: Optional[Callable] =
     get = get or paced_get
     target, seq, doc_id = item["target"], item["seq"], item["doc_id"]
     spec = TARGETS[target]
-
-    def permanent_failure(error: str, **extra) -> dict:
-        if save_to_db and remember_permanent_failure(spec.collection, doc_id, store):
-            error = f"{error} (다음 실행부터 건너뜀)"
-        return {"doc_id": doc_id, "status": "failed", "error": error, **extra}
-
     try:
-        body = service(target, get=get, ID=seq)
+        body = fetch_detail(target, seq, get)
         reason = skip_reason(target, body)
         if reason:
             logger.info("%s 저장하지 않음: %s", doc_id, reason)
@@ -408,12 +380,9 @@ def scrape_one(item: dict, *, save_to_db: bool = True, get: Optional[Callable] =
             return {"doc_id": doc_id, "status": "success", "action": "no_change"}
         decision = parse_decision(target, body, seq)
         if not decision.sections:
-            return permanent_failure("No sections parsed", title=decision.title)
+            return {"doc_id": doc_id, "status": "failed", "error": "No sections parsed", "title": decision.title}
         if save_to_db:
-            try:
-                source_url = fetch_public_url(target, seq, get)
-            except MissingPublicPage as exc:
-                return permanent_failure(f"{type(exc).__name__}: {exc}", title=decision.title)
+            source_url = fetch_public_url(target, seq, get)
             if not save_decision(decision, source_url, target):
                 return {"doc_id": doc_id, "status": "failed", "error": "MongoDB save failed",
                         "title": decision.title}

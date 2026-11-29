@@ -9,7 +9,7 @@
     python3 crawl.py --scraper law              # law만 전체 실행
     python3 crawl.py --mode update --scraper case  # case 증분 업데이트
     python3 crawl.py --list                     # 사용 가능한 scraper 목록
-    python3 crawl.py --concurrent 5             # 동시 수 변경
+    python3 crawl.py --concurrent 1             # 동시 수 줄이기(수집기 설정값이 상한)
 
 --mode 옵션:
     full   (기본): 전체 URL을 처음부터 끝까지 크롤링합니다.
@@ -382,7 +382,9 @@ async def run_single_scraper(
     """
     config = get_scraper_config(scraper_type)
     # 설정의 동시 수는 상한이다(위원회 수집기는 1건씩). CLI --concurrent 는 그 안에서만 늘린다.
-    max_concurrent = min(max_concurrent, config.max_concurrent)
+    if max_concurrent > config.max_concurrent:
+        print(f"ℹ️  {config.display_name}: 동시 처리 {max_concurrent} → {config.max_concurrent} (수집기 설정 상한)")
+        max_concurrent = config.max_concurrent
     run_report = start_run_report(scraper_type)
 
     print(f"\n{'='*80}")
@@ -649,8 +651,8 @@ def parse_args():
   # 증분 업데이트 (DB에 있는 문서는 건너뜀)
   python3 crawl.py --mode update --scraper case
 
-  # 동시 수 변경 / 테스트 (1페이지만)
-  python3 crawl.py --concurrent 5
+  # 동시 수 변경(수집기 설정값 이하) / 테스트 (1페이지만)
+  python3 crawl.py --concurrent 3
   python3 crawl.py --pages 1
 
   # 사용 가능한 scraper 목록

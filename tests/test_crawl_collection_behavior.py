@@ -16,9 +16,12 @@ from scripts.core.config import get_scraper_list
 ALL_SCRAPERS = [
     "law", "adrule", "case", "decision", "interpretation", "mediation_case",
     "judgment", "constitutional_decc", "legislation_expc", "admin_decc",
+    "nlrc_decision", "committee_decision",
 ]
 
 EXPECTED_START_URLS = {
+    "nlrc_decision": "https://www.law.go.kr/DRF/lawSearch.do?target=nlrc",
+    "committee_decision": "https://www.law.go.kr/DRF/lawSearch.do?target=iaciac",
     "law": "https://www.law.go.kr/DRF/lawSearch.do?target=eflaw&org=1492000",
     "adrule": "https://www.law.go.kr/LSW/admRulAstSc.do?menuId=391&subMenuId=397&tabMenuId=441&cptOfiCd=1492000",
     "case": "https://www.law.go.kr/DRF/lawSearch.do?target=prec",

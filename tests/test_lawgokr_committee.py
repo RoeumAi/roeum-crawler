@@ -1,0 +1,240 @@
+"""위원회 결정문 수집(#61) — tests/fixtures/committee/ 는 실제 Open API 응답 표본(2026-11-29, 긴 본문은 줄임)."""
+import asyncio
+import json
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts.core import lawgokr_committee as com
+from scripts.core.run_report import start_run_report
+from tests.fakes import FakeDB
+
+FIXTURES = Path(__file__).parent / "fixtures" / "committee"
+
+
+def load(name):
+    return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+
+
+class Response:
+    def __init__(self, data=None, text=""):
+        self._data, self.text = data, text
+
+    def json(self):
+        return self._data
+
+    def raise_for_status(self):
+        pass
+
+
+class Store:
+    def __init__(self, known=None):
+        self.known, self.saved = known or {}, {}
+
+    def load(self, ids):
+        return {i: self.known[i] for i in ids if i in self.known}
+
+    def save(self, decisions):
+        self.saved.update(decisions)
+
+
+class ParseTest(unittest.TestCase):
+    def test_nlrc_keeps_masked_number_out_of_titles_and_uses_registration_date(self):
+        body = load("nlrc_decision")
+        d = com.parse_decision("nlrc", body, "405855")
+        self.assertEqual(d.doc_id, "nlrc_405855")
+        self.assertEqual(d.title, "교섭단위 분리 결정 신청")
+        self.assertEqual(d.sub_title, "전북지방노동위원회 2025-03-27 등록 · 단체협약의시정명령의결 · 기각")
+        self.assertEqual([name for name, _ in d.sections], ["판정요지", "판정결과"])
+        self.assertEqual(d.metadata["masked_case_number"], "2025단위OOO")
+        self.assertNotIn("case_number", d.metadata)
+        self.assertNotIn("effective", d.metadata)
+        self.assertNotIn("decided_at", d.metadata)
+        self.assertEqual((d.metadata["registered_at"], d.metadata["dept_name"]), ("2025-03-27", "전북지방노동위원회"))
+        self.assertNotIn("OOO", d.title + d.sub_title)
+
+    def test_nlrc_length_rule_follows_total_section_text(self):
+        body = load("nlrc_decision")
+        self.assertFalse(com.parse_decision("nlrc", body, "1").body_excluded)  # 표본 요지는 500자를 넘는다
+        short = dict(body, 판정요지=body["판정요지"][:300])
+        self.assertTrue(com.parse_decision("nlrc", short, "1").body_excluded)
+
+    def test_nlrc_mediation_cases_and_empty_decisions_are_skipped(self):
+        self.assertEqual(com.skip_reason("nlrc", load("nlrc_mediation_case")), "조정사례")
+        self.assertIsNotNone(com.skip_reason("nlrc", {"자료구분": "부당해고", "판정사항": " ", "판정요지": ""}))
+        self.assertIsNone(com.skip_reason("nlrc", load("nlrc_decision")))
+        self.assertIsNone(com.skip_reason("iaciac", {}))
+
+    def test_iaciac_fields_and_no_party_information(self):
+        d = com.parse_decision("iaciac", load("iaciac_decision"), "12699")
+        self.assertEqual(d.sub_title, "산업재해보상보험재심사위원회 2010-2071호, 2010-08-27 의결")
+        self.assertEqual([name for name, _ in d.sections], ["쟁점", "청구취지", "주문", "이유"])
+        self.assertEqual((d.metadata["effective"], d.metadata["decided_at"], d.metadata["case_number"]),
+                         ("2010-08-27", "2010-08-27", "2010-2071호"))
+        self.assertEqual(d.metadata["category"], "업무상 재해 여부 관련 > 업무상 사고 > 작업시간 중 사고")
+        self.assertFalse(d.body_excluded)
+        stored = json.dumps([d.metadata, d.sections, d.title, d.sub_title], ensure_ascii=False)
+        self.assertNotIn("(표본에서 지움)", stored)
+
+    def test_iaciac_image_only_reason_is_excluded_even_when_other_sections_are_long(self):
+        body = dict(load("iaciac_decision"), 문서제공구분="이유 하단 이미지 개방",
+                    이유='<img src="http://www.law.go.kr/flDownload.do?flSeq=1">', 쟁점="쟁점 " * 300)
+        self.assertTrue(com.parse_decision("iaciac", body, "1").body_excluded)
+
+    def test_eiac_removes_hidden_span_keeps_korean_brackets_and_footnotes(self):
+        d = com.parse_decision("eiac", load("eiac_decision"), "11327")
+        sections = dict(d.sections)
+        self.assertEqual(sections["청구취지"], "주문과 같다.")
+        self.assertIn("<근로계약서 발췌>", sections["이유"])
+        self.assertNotIn("<img", sections["이유"])
+        self.assertNotIn("<각주>", sections["이유"])
+        self.assertIn("[주1]", sections["이유"])
+        self.assertIn("[주1] 청구인의 소정급여 일수는", sections["이유"])
+        self.assertEqual(list(sections), ["개요", "청구취지", "주문", "이유"])
+        self.assertEqual(d.metadata["category"], "수급자격에 관한 사례")
+        self.assertEqual(d.sub_title, "고용보험심사위원회 2019재결 제117호, 2019-10-23 의결")
+
+    def test_parse_date(self):
+        self.assertEqual(com.parse_date("2017.12.4."), "2017-12-04")
+        self.assertEqual(com.parse_date("2019.10.23"), "2019-10-23")
+        for bad in ("", None, "0001.00.00", "날짜"):
+            self.assertIsNone(com.parse_date(bad))
+
+    def test_public_page_link_from_detail_html(self):
+        html = '<iframe src="https://www.law.go.kr/LSW/eiacInfoP.do?decsnDocDatSeq=11647&amp;mode=6&amp;cmtClsCd=460107">'
+        self.assertEqual(com.parse_public_page("eiac", html),
+                         "https://www.law.go.kr/LSW/eiacInfoP.do?decsnDocDatSeq=11647&mode=6&cmtClsCd=460107")
+        self.assertIsNone(com.parse_public_page("eiac", "<html>인증 실패</html>"))
+
+
+class PacerTest(unittest.TestCase):
+    def test_requests_are_spaced(self):
+        now, slept = [100.0], []
+
+        def sleep(seconds):
+            slept.append(seconds)
+            now[0] += seconds
+
+        pacer = com.Pacer(2.5, clock=lambda: now[0], sleep=sleep)
+        pacer.wait()
+        pacer.wait()
+        now[0] += 1.0
+        pacer.wait()
+        now[0] += 10.0
+        pacer.wait()
+        self.assertEqual(slept, [2.5, 1.5])
+
+
+def list_get(pages):
+    """target → 행 목록. 없는 target 은 연결 오류."""
+    def get(url, params=None, timeout=None, **_):
+        target = params["target"]
+        if target not in pages:
+            raise ConnectionError("down")
+        rows = pages[target]
+        return Response({target.capitalize(): {"totalCnt": str(len(rows)), target: rows}})
+    return get
+
+
+class CollectItemsTest(unittest.TestCase):
+    def test_items_are_newest_first_without_api_key_and_skip_known_non_decisions(self):
+        get = list_get({"nlrc": [{"결정문일련번호": "77", "제목": "가"}, {"결정문일련번호": "405855", "제목": "나"},
+                                 {"결정문일련번호": "", "제목": "번호 없음"}]})
+        items = com.collect_items(("nlrc",), get=get, store=Store({"nlrc_77": False}))
+        self.assertEqual([i["doc_id"] for i in items], ["nlrc_405855"])
+        self.assertEqual(items[0]["url"], "https://www.law.go.kr/DRF/lawService.do?target=nlrc&ID=405855&type=HTML")
+        self.assertNotIn("OC=", items[0]["url"])
+
+    def test_one_target_failing_is_recorded_and_the_other_kept(self):
+        report = start_run_report("committee_decision")
+        get = list_get({"eiac": [{"결정문일련번호": "5", "사건명": "가"}]})
+        with patch("scripts.core.run_report.time.sleep"):
+            items = com.collect_items(("iaciac", "eiac"), get=get, store=Store())
+        self.assertEqual([i["doc_id"] for i in items], ["eiac_5"])
+        self.assertEqual(report.failed_targets, ["committee_decision:list:iaciac"])
+
+    def test_everything_failing_raises(self):
+        with patch("scripts.core.run_report.time.sleep"), self.assertRaises(ConnectionError):
+            com.collect_items(("nlrc",), get=list_get({}), store=Store())
+
+
+def detail_get(bodies):
+    def get(url, params=None, timeout=None, **_):
+        target = params["target"]
+        if params.get("type") == "HTML":
+            return Response(text=f"/LSW/{target}InfoP.do?decsnDocDatSeq=555&mode=6")
+        return Response({f"{target.capitalize()}Service": bodies[target]})
+    return get
+
+
+class ScrapeSaveTest(unittest.TestCase):
+    def setUp(self):
+        self.db = FakeDB()
+        patcher = patch("scripts.core.database.mongo_client.get_mongo_db", return_value=self.db)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        com._indexed.clear()
+
+    def scrape(self, target, seq, body, store=None):
+        item = {"target": target, "seq": seq, "doc_id": f"{target}_{seq}"}
+        return com.scrape_one(item, get=detail_get({target: body}), store=store or Store())
+
+    def test_rows_carry_provenance_and_public_page_url(self):
+        result = self.scrape("iaciac", "12699", load("iaciac_decision"))
+        self.assertEqual(result, {"doc_id": "iaciac_12699", "status": "success", "action": "insert"})
+        rows = self.db["committee_decision"].docs
+        self.assertEqual([r["doc_type"] for r in rows], ["쟁점", "청구취지", "주문", "이유"])
+        for row in rows:
+            meta = row["metadata"]
+            self.assertEqual(meta["source_url"], "https://www.law.go.kr/LSW/iaciacInfoP.do?decsnDocDatSeq=555&mode=6")
+            self.assertEqual((meta["source_id"], meta["source_type"], meta["acquisition_method"]),
+                             ("lawgokr-iaciac", "web", "openapi"))
+            self.assertTrue(meta["acquired_at"].endswith("+09:00") and meta["license_note"] and meta["source_name"])
+            self.assertNotIn("body_missing", meta)
+            self.assertNotIn("is_searchable", meta)
+        self.assertEqual(self.db["committee_decision"].index_calls, 1)
+
+    def test_nlrc_uses_seq_as_public_page_without_extra_request(self):
+        self.scrape("nlrc", "405855", load("nlrc_decision"))
+        self.assertEqual(self.db["nlrc_decision"].docs[0]["metadata"]["source_url"],
+                         "https://www.law.go.kr/LSW/nlrcInfoP.do?nlrcSeq=405855&mode=6")
+
+    def test_short_body_is_marked_and_mark_is_cleared_when_body_grows_keeping_acquired_at(self):
+        body = load("nlrc_decision")
+        self.scrape("nlrc", "1", dict(body, 판정요지="짧은 요지"))
+        rows = self.db["nlrc_decision"].docs
+        self.assertTrue(all(r["metadata"]["body_missing"] and r["metadata"]["is_searchable"] is False for r in rows))
+        for row in rows:
+            row["metadata"]["acquired_at"] = "first"
+        self.scrape("nlrc", "1", body)
+        for row in self.db["nlrc_decision"].docs:
+            self.assertNotIn("body_missing", row["metadata"])
+            self.assertEqual(row["metadata"]["acquired_at"], "first")
+
+    def test_skipped_material_saves_no_row_and_is_remembered(self):
+        store = Store()
+        result = self.scrape("nlrc", "77", load("nlrc_mediation_case"), store=store)
+        self.assertEqual((result["status"], result["action"]), ("success", "no_change"))
+        self.assertEqual(self.db["nlrc_decision"].docs, [])
+        self.assertEqual(store.saved, {"nlrc_77": False})
+
+    def test_failures_are_reported_without_the_api_key(self):
+        def get(url, params=None, timeout=None, **_):
+            raise ValueError(f"boom OC={com.LAWGO_OC}")
+
+        with patch("scripts.core.run_report.time.sleep"):
+            result = com.scrape_one({"target": "eiac", "seq": "1", "doc_id": "eiac_1"}, get=get)
+        self.assertEqual((result["status"], result["doc_id"]), ("failed", "eiac_1"))
+        self.assertNotIn(com.LAWGO_OC, result["error"])
+
+    def test_empty_decision_without_sections_fails(self):
+        result = self.scrape("eiac", "1", {"사건명": "제목만"})
+        self.assertEqual(result["status"], "failed")
+
+    def test_async_entry_requires_list_item(self):
+        result = asyncio.run(com.scrape_and_save("https://x", output_dir="", output_name=""))
+        self.assertEqual(result["status"], "failed")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -63,10 +63,12 @@ def describe_scraper(name: str, result: dict | None, under_maintenance: bool = F
         return f"⚠️ {name}: 수집원 일시 오류 (목록을 못 받음)", "listing"
     success, no_change = _n(result, "total_success"), _n(result, "total_no_change")
     skipped, failed = _n(result, "skipped"), _n(result, "total_failed")
+    deferred = _n(result, "deferred")
+    later = f" · 다음 실행 {deferred:,}" if deferred else ""
     if failed:
-        return f"❌ {name}: 실패 {failed:,}건 (업데이트 {success:,} · 변경없음 {no_change:,})", "partial"
+        return f"❌ {name}: 실패 {failed:,}건 (업데이트 {success:,} · 변경없음 {no_change:,}{later})", "partial"
     if success:
-        return f"✅ {name}: {success:,}건 업데이트 (변경없음 {no_change:,} · 건너뜀 {skipped:,})", "updated"
+        return f"✅ {name}: {success:,}건 업데이트 (변경없음 {no_change:,} · 건너뜀 {skipped:,}{later})", "updated"
     if no_change:
         return f"✅ {name}: 변경 없음 (재확인 {no_change:,} · 건너뜀 {skipped:,})", "unchanged"
     return f"✅ {name}: 변경 없음 (건너뜀 {skipped:,})", "unchanged"

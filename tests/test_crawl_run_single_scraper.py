@@ -1,5 +1,6 @@
 """crawl.run_single_scraper 결과 모양: 정상 / 목록 실패 / 예상 밖 예외. 가짜 스크래퍼 모듈만 쓴다."""
 import asyncio
+import dataclasses
 import types
 import unittest
 from unittest.mock import patch
@@ -111,6 +112,59 @@ class RunSingleScraperResultTest(unittest.TestCase):
         result = run(fetch_urls, scrape)
         self.assertEqual(result["total_failed"], 3)
         self.assertEqual(result["failure_reasons"], {"응답 시간 초과": 1, "문서 추출 서버 연결 실패": 1})
+
+class NewCollectorOptionsTest(unittest.TestCase):
+    """#61: 목록 항목의 doc_id 로 거르기, 한 번 실행 상한·시간 예산."""
+
+    def run_committee(self, items, *, crawled=(), **config_changes):
+        config = dataclasses.replace(crawl.get_scraper_config("nlrc_decision"), **config_changes)
+        scraped = []
+
+        async def fetch_urls(start_url, max_pages_arg):
+            return items
+
+        async def scrape(url, **kwargs):
+            scraped.append(url["doc_id"])
+            return {"status": "success", "doc_id": url["doc_id"], "action": "insert"}
+
+        modules = {"scripts.nlrc_decision.logic.list_scraper": types.SimpleNamespace(fetch_urls=fetch_urls),
+                   "scripts.nlrc_decision.logic.scraper": types.SimpleNamespace(scrape_and_save=scrape)}
+        with patch.object(crawl, "import_module", lambda name: modules[name]), \
+             patch.object(crawl, "get_scraper_config", lambda name: config), \
+             patch.object(crawl, "get_all_crawled_urls", lambda *a, **k: set(crawled)), \
+             patch("os.getcwd", return_value="/tmp"):
+            result = asyncio.run(crawl.run_single_scraper("nlrc_decision", 1, None, "update"))
+        return result, scraped
+
+    ITEMS = [{"url": f"https://x/lawService.do?target=nlrc&ID={i}", "doc_id": f"nlrc_{i}"} for i in (3, 2, 1)]
+
+    def test_new_collectors_are_registered_with_caps(self):
+        for name in ("nlrc_decision", "committee_decision"):
+            config = crawl.get_scraper_config(name)
+            self.assertEqual((config.collection_name, config.update_strategy), (name, "doc_id"))
+            self.assertTrue(config.max_new_per_run and config.time_budget_seconds < 170 * 60)
+            self.assertIn(name, batch_result.NAMES)
+
+    def test_stored_doc_id_is_skipped(self):
+        result, scraped = self.run_committee(self.ITEMS, crawled={"nlrc_2"})
+        self.assertEqual(scraped, ["nlrc_3", "nlrc_1"])
+        self.assertEqual(result["skipped"], 1)
+        self.assertNotIn("deferred", result)
+
+    def test_doc_id_is_looked_up_in_the_database_candidates(self):
+        self.assertIn("nlrc_3", crawl.candidate_doc_ids(self.ITEMS))
+
+    def test_cap_defers_the_rest_after_skipping_stored_ones(self):
+        result, scraped = self.run_committee(self.ITEMS, crawled={"nlrc_3"}, max_new_per_run=1)
+        self.assertEqual(scraped, ["nlrc_2"])
+        self.assertEqual((result["skipped"], result["deferred"], result["total_failed"]), (1, 1, 0))
+
+    def test_items_past_the_time_budget_are_deferred_not_failed(self):
+        result, scraped = self.run_committee(self.ITEMS, time_budget_seconds=-1)
+        self.assertEqual(scraped, [])
+        self.assertEqual((result["status"], result["deferred"], result["total_failed"]), ("success", 3, 0))
+        self.assertEqual(result["failed_targets"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

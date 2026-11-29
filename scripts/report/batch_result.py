@@ -27,6 +27,7 @@ NAMES = {
     'decision': '심의결정례', 'interpretation': '해석례',
     'mediation_case': '조정사건례', 'judgment': '주요판정사례',
     'constitutional_decc': '헌재결정례', 'legislation_expc': '법제처해석례', 'admin_decc': '행정심판재결례',
+    'nlrc_decision': '노동위원회 결정문', 'committee_decision': '산재·고용보험 재심사 결정',
 }
 
 

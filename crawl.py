@@ -129,6 +129,8 @@ def candidate_doc_ids(url_items: List) -> Set[str]:
     """목록 항목에서 filter_new_urls 가 맞춰 볼 값(URL 그대로, URL의 Seq·Sn 번호)을 모은다."""
     candidates: Set[str] = set()
     for item in url_items:
+        if isinstance(item, dict) and item.get("doc_id"):
+            candidates.add(str(item["doc_id"]))
         url_str = item.get("url") or item.get("doc_seq") if isinstance(item, dict) else item
         if not url_str:
             continue
@@ -273,7 +275,8 @@ def filter_new_urls(url_items: List, crawled_urls: Set[str],
         else:
             # URL 직접 매칭 또는 URL 쿼리 파라미터에서 doc_id 추출 후 매칭
             # (precSeq, detcSeq, expcSeq, deccSeq, jgmtSn 등 → distinct doc_id와 비교)
-            if url_str in crawled_urls:
+            item_doc_id = item.get("doc_id") if isinstance(item, dict) else None
+            if url_str in crawled_urls or (item_doc_id and str(item_doc_id) in crawled_urls):
                 skipped += 1
             else:
                 m = re.search(r'(?:Seq|Sn)=(\d+)', url_str or '')
@@ -367,6 +370,7 @@ async def run_single_scraper(
     print(f"{'='*80}\n")
 
     total_discovered = 0
+    started = time.monotonic()
     try:
         list_scraper_module = import_module(config.list_module)
         scraper_module = import_module(config.scraper_module)
@@ -447,6 +451,12 @@ async def run_single_scraper(
                     "failure_reasons": dict(run_report.reason_counts),
                 }
 
+        deferred_count = 0
+        if config.max_new_per_run and len(urls) > config.max_new_per_run:
+            deferred_count = len(urls) - config.max_new_per_run
+            urls = urls[:config.max_new_per_run]
+            print(f"ℹ️  한 번 실행 상한 {config.max_new_per_run}건 — {deferred_count}건은 다음 실행에서 받습니다.")
+
         # Step 2: 병렬 스크래핑
         print(f"📍 Step 2: {len(urls)}개 URL 병렬 스크래핑 시작 (동시 수: {max_concurrent})")
 
@@ -458,6 +468,8 @@ async def run_single_scraper(
 
         async def scrape_with_semaphore(url_item):
             async with semaphore:
+                if config.time_budget_seconds and time.monotonic() - started > config.time_budget_seconds:
+                    return {"status": "deferred"}
                 try:
                     # url_item을 그대로 전달 — scraper가 dict/str 모두 처리
                     result = await scrape_and_save(
@@ -486,6 +498,12 @@ async def run_single_scraper(
         tasks = [scrape_with_semaphore(url) for url in urls]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
+        out_of_time = [r for r in results if isinstance(r, dict) and r.get("status") == "deferred"]
+        if out_of_time:
+            deferred_count += len(out_of_time)
+            results = [r for r in results if r not in out_of_time]
+            print(f"ℹ️  시간 예산을 넘겨 {len(out_of_time)}건은 다음 실행으로 미룹니다.")
+
         success_count, no_change_count, failed_count = summarize_scrape_results(results)
         doc_failed_targets = [
             f"{scraper_type}:{r['target']}" if isinstance(r, dict) and r.get("target")
@@ -496,12 +514,13 @@ async def run_single_scraper(
         print(f"\n✅ Step 2 완료: {success_count}개 성공, {no_change_count}개 변경없음, {failed_count}개 실패\n")
 
         return {
-            "status": "success" if success_count + no_change_count > 0 else "failed",
+            "status": "success" if success_count + no_change_count > 0 or not results else "failed",
             "total_urls": total_discovered,
             "total_success": success_count,
             "total_no_change": no_change_count,
             "total_failed": failed_count + len(listing_failed_targets),
             "skipped": skipped_count,
+            **({"deferred": deferred_count} if deferred_count else {}),
             "failed_targets": listing_failed_targets + doc_failed_targets,
             "failure_reasons": dict(run_report.reason_counts),
             "failed_documents": failed_documents(scraper_type, results, run_report),

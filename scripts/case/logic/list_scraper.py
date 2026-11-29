@@ -7,23 +7,29 @@ Open API 로 바꿨다. Open API 에는 '소관부처 분류'가 없어 참조 �
 (11-15 실측: 옛 분류로 받은 판례 17,580건 중 99%, 2025년 이후는 100% 포함)
 
 상세 수집은 그대로 화면(precInfoP.do?precSeq=…)을 읽으므로 URL 모양은 바꾸지 않는다.
+
+참조 법령 목록에 없는 노동 판결은 사건명·본문 키워드 검색으로 더 받는다(#61, 규칙은 keywords.py).
 """
 import asyncio
 import concurrent.futures as cf
 import os
 import re
 import sys
+import time
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 sys.path.append(project_root)
 
 from scripts.utils.logger_config import get_logger
+from scripts.case.logic import keywords
 from scripts.core.lawgokr_openapi import MAX_WORKERS, jurisdiction_laws, search
 from scripts.core.run_report import record_failure
 
 logger = get_logger(__name__, scraper_type='case')
 
 DETAIL_URL = "https://www.law.go.kr/LSW/precInfoP.do?mode=0&precSeq={seq}"
+# 키워드 검색은 쪽·검색어 사이를 띄워 하나씩 받는다.
+KEYWORD_PAUSE_SECONDS = 2.5
 
 
 def _item(row: dict) -> dict | None:
@@ -59,9 +65,46 @@ def collect_items(max_pages_arg: int | None = None, get=None, laws: dict | None 
     return items
 
 
+def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get=None,
+                          pause_seconds: float = KEYWORD_PAUSE_SECONDS, sleep=time.sleep) -> list:
+    """참조 법령 목록(known_urls)에 없는 노동 법원 판결. 항목에 잡은 검색 조건·원 제공처를 싣는다."""
+    items, seen = [], set(known_urls)
+    rejected = {"provider": set(), "non_labor": set()}
+    for index, (word, mode) in enumerate(keywords.keyword_searches()):
+        if index and pause_seconds:
+            sleep(pause_seconds)
+
+        def page_error(page, exc, word=word, mode=mode):
+            record_failure(f"list-keyword:{mode}:{word}:{page}", exc)
+
+        try:
+            for row in search("prec", {"query": word, "search": mode}, max_pages=max_pages_arg, get=get,
+                              on_page_error=page_error, pause_seconds=pause_seconds):
+                item = _item(row)
+                if not item or item["url"] in seen:
+                    continue
+                reason = keywords.rejection_reason(row)
+                if reason:
+                    rejected[reason].add(item["url"])
+                    continue
+                seen.add(item["url"])
+                item["acquisition_query"] = keywords.search_label(word, mode)
+                item["data_provider"] = str(row.get("데이터출처명") or "").strip()
+                items.append(item)
+        except Exception as e:  # noqa: BLE001 - 검색어 하나 실패는 기록하고 나머지를 모은다
+            logger.warning(f"판례 키워드 목록 실패({word}): {e}")
+            record_failure(f"list-keyword:{mode}:{word}", e)
+    logger.info(f"판례 키워드 보강 {len(items)}건 (제외: 원 제공처 {len(rejected['provider'])} · "
+                f"비노동 사건명 {len(rejected['non_labor'])})")
+    return items
+
+
 async def fetch_urls(start_url: str, max_pages_arg: int | None):
     """소관 법령을 참조한 판례 상세 URL 목록. start_url 은 쓰지 않는다(호출 계약 유지용)."""
     logger.info("판례 목록 수집 시작 (Open API prec, 참조 법령 조건)")
     items = await asyncio.to_thread(collect_items, max_pages_arg)
+    if not items:
+        return items  # 참조 법령 목록이 통째로 비면 목록 실패다. 키워드 결과로 가리지 않는다.
+    items += await asyncio.to_thread(collect_keyword_items, {i["url"] for i in items}, max_pages_arg)
     logger.info(f"URL 수집 완료: {len(items)}건 unique")
     return items

@@ -56,6 +56,10 @@ class ScraperConfig:
     retry_filter: Optional[dict] = None
     # 일부 섹션만 저장된 문서(metadata.save_incomplete)도 다시 수집하는가. 법령·행정규칙은 시행일자 방식 안에서 같은 표시를 쓴다.
     retry_save_incomplete: bool = False
+    # 한 번 실행에서 새로 받는 문서 수 상한(첫 대량 적재를 며칠에 나눈다). 남은 것은 다음 실행에서 받는다.
+    max_new_per_run: Optional[int] = None
+    # 스크래퍼 시작 뒤 이 시간(초)이 지나면 남은 상세를 다음 실행으로 미룬다(ECS 일일 상한 170분 보호).
+    time_budget_seconds: Optional[int] = None
 
     @property
     def list_module(self) -> str:
@@ -176,6 +180,28 @@ SCRAPERS = {
         list_page_url='https://www.law.go.kr/LSW/deccAstScListR.do',
         retry_filter=METADATA_ONLY_FILTER,
         retry_save_incomplete=True,
+    ),
+    'nlrc_decision': ScraperConfig(
+        name='nlrc_decision',
+        display_name='노동위원회 결정문',
+        dept_code='1492000',
+        collection_name='nlrc_decision',
+        max_concurrent=1,
+        list_page_url='https://www.law.go.kr/DRF/lawSearch.do?target=nlrc',
+        retry_save_incomplete=True,
+        max_new_per_run=1500,
+        time_budget_seconds=110 * 60,
+    ),
+    'committee_decision': ScraperConfig(
+        name='committee_decision',
+        display_name='산재·고용보험 재심사 결정',
+        dept_code='1492000',
+        collection_name='committee_decision',
+        max_concurrent=1,
+        list_page_url='https://www.law.go.kr/DRF/lawSearch.do?target=iaciac',
+        retry_save_incomplete=True,
+        max_new_per_run=500,
+        time_budget_seconds=110 * 60,
     ),
 }
 

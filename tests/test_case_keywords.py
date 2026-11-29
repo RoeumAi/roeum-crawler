@@ -1,0 +1,140 @@
+"""판례 키워드 보강(#61): 제공처·비노동 제외, 참조 법령 목록과 중복 제거, 보강분의 출처·검색 제외 표시."""
+import asyncio
+import unittest
+from unittest.mock import patch
+
+from scripts.case.logic import keywords, list_scraper
+from scripts.core.run_report import start_run_report
+from tests.test_case_save_characterization import URL, page, run
+
+
+def row(seq, name="부당해고구제재심판정취소", provider="대법원"):
+    return {"판례일련번호": seq, "사건명": name, "데이터출처명": provider}
+
+
+class Response:
+    def __init__(self, data):
+        self._data = data
+
+    def json(self):
+        return self._data
+
+    def raise_for_status(self):
+        pass
+
+
+def fake_get(by_query, calls=None):
+    def get(url, params=None, timeout=None, **_):
+        if calls is not None:
+            calls.append((params["query"], params["search"]))
+        rows = by_query.get((params["query"], params["search"]), [])
+        return Response({"PrecSearch": {"totalCnt": str(len(rows)), "prec": rows}})
+    return get
+
+
+class RuleTest(unittest.TestCase):
+    def test_only_court_judgments_are_accepted(self):
+        self.assertIsNone(keywords.rejection_reason(row("1")))
+        for provider in ("근로복지공단산재판례", "국세법령정보시스템", "지방세법령정보시스템", ""):
+            self.assertEqual(keywords.rejection_reason(row("1", provider=provider)), "provider", provider)
+
+    def test_non_labor_case_names_are_rejected(self):
+        for name in ("요양급여비용환수처분취소", "국민건강보험 부당이득", "사실혼파기 손해배상(산)", "변호사징계취소",
+                     "법인세부과처분취소", "임대차보증금", "대여금"):
+            self.assertEqual(keywords.rejection_reason(row("1", name)), "non_labor", name)
+        for name in ("요양급여불승인처분취소", "임금", "손해배상(산)", "퇴직금", "해고무효확인", "영업양도 고용승계"):
+            self.assertIsNone(keywords.rejection_reason(row("1", name)), name)
+
+    def test_searches_cover_case_names_and_body_terms(self):
+        searches = keywords.keyword_searches()
+        self.assertIn(("부당해고", keywords.SEARCH_BY_NAME), searches)
+        self.assertIn(("근로복지공단", keywords.SEARCH_BY_BODY), searches)
+        self.assertEqual(len(searches), len(set(searches)))
+        self.assertEqual(keywords.search_label("임금", 1), "prec:query=임금")
+        self.assertEqual(keywords.search_label("근로복지공단", 2), "prec:body=근로복지공단")
+
+
+class KeywordListTest(unittest.TestCase):
+    def test_new_court_judgments_only_with_first_matching_query(self):
+        get = fake_get({
+            ("부당해고", 1): [row("1"), row("2"), row("3", provider="국세법령정보시스템")],
+            ("해고", 1): [row("2"), row("4", "대여금"), row("5", "해고무효확인")],
+            ("근로복지공단", 2): [row("6", "구상금", "근로복지공단산재판례"), row("7", "구상금")],
+        })
+        known = {list_scraper.DETAIL_URL.format(seq="1")}
+        items = list_scraper.collect_keyword_items(known, get=get, pause_seconds=0)
+        got = {i["url"].rsplit("=", 1)[1]: (i["acquisition_query"], i["data_provider"]) for i in items}
+        self.assertEqual(got, {"2": ("prec:query=부당해고", "대법원"),
+                               "5": ("prec:query=해고", "대법원"),
+                               "7": ("prec:body=근로복지공단", "대법원")})
+
+    def test_searches_run_one_at_a_time_with_a_pause_between(self):
+        calls, slept = [], []
+        list_scraper.collect_keyword_items(set(), get=fake_get({}, calls), sleep=slept.append)
+        self.assertEqual(calls, keywords.keyword_searches())
+        self.assertEqual(slept, [list_scraper.KEYWORD_PAUSE_SECONDS] * (len(calls) - 1))
+
+    def test_one_failing_query_is_recorded_and_others_continue(self):
+        report = start_run_report("case")
+        base = fake_get({("임금", 1): [row("8", "임금")]})
+
+        def get(url, params=None, timeout=None, **kw):
+            if params["query"] == "해고":
+                raise ConnectionError("reset")
+            return base(url, params=params, timeout=timeout)
+
+        with patch("scripts.core.run_report.time.sleep"):
+            items = list_scraper.collect_keyword_items(set(), get=get, pause_seconds=0)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(report.failed_targets, ["case:list-keyword:1:해고"])
+
+    def test_empty_law_listing_is_not_hidden_by_keyword_results(self):
+        with patch.object(list_scraper, "collect_items", return_value=[]), \
+             patch.object(list_scraper, "collect_keyword_items") as kw:
+            self.assertEqual(asyncio.run(list_scraper.fetch_urls("", None)), [])
+        kw.assert_not_called()
+
+    def test_fetch_urls_appends_keyword_items(self):
+        with patch.object(list_scraper, "collect_items", return_value=[{"url": "a"}]), \
+             patch.object(list_scraper, "collect_keyword_items", return_value=[{"url": "b"}]) as kw:
+            self.assertEqual(asyncio.run(list_scraper.fetch_urls("", 1)), [{"url": "a"}, {"url": "b"}])
+        kw.assert_called_once_with({"a"}, 1)
+
+
+HIT = {"url": URL, "name": "임금", "acquisition_query": "prec:query=임금", "data_provider": "대법원"}
+LONG = "<h4>【판시사항】</h4><p>" + "가" * 600 + "</p>"
+
+
+class KeywordSaveTest(unittest.TestCase):
+    def test_keyword_hit_rows_carry_provenance(self):
+        _, db = run(page(body=LONG), url=HIT)
+        meta = db["case"].docs[0]["metadata"]
+        self.assertEqual((meta["source_id"], meta["acquisition_method"], meta["acquisition_query"],
+                          meta["data_provider"], meta["source_url"]),
+                         ("lawgokr-prec", "openapi-list+html-detail", "prec:query=임금", "대법원", URL))
+        self.assertTrue(meta["acquired_at"].endswith("+09:00") and meta["license_note"])
+        self.assertEqual(meta["dept_name"], "고용노동부")
+        self.assertNotIn("body_missing", meta)
+        self.assertNotIn("is_searchable", meta)
+
+    def test_reference_lines_do_not_count_as_body(self):
+        body = "<h4>【연관판결】</h4><p>" + "서울고등법원 2020누1 " * 80 + "</p><h4>【주문】</h4><p>기각</p>"
+        _, db = run(page(body=body), url=HIT)
+        self.assertTrue(all(d["metadata"]["body_missing"] and d["metadata"]["is_searchable"] is False
+                            for d in db["case"].docs))
+
+    def test_rewrite_keeps_first_acquired_at(self):
+        _, db = run(page(body=LONG), url=HIT)
+        db["case"].docs[0]["metadata"]["acquired_at"] = "first"
+        run(page(body=LONG.replace("가", "나")), db=db, url=HIT)
+        self.assertEqual(db["case"].docs[0]["metadata"]["acquired_at"], "first")
+
+    def test_law_reference_items_are_saved_as_before(self):
+        _, db = run(page(), url={"url": URL, "name": "x"})
+        for doc in db["case"].docs:
+            for field in ("source_id", "acquired_at", "license_note", "body_missing", "is_searchable"):
+                self.assertNotIn(field, doc["metadata"], field)
+
+
+if __name__ == "__main__":
+    unittest.main()

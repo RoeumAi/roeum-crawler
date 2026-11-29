@@ -34,7 +34,7 @@ DESCRIPTION_LIMIT = 4000  # Discord embed description 4096자 제한 여유
 OTHER_REASON = "기타 저장 실패"
 
 # 줄 정렬 순서: 실패 → 수집원 오류 → 업데이트 → 변경 없음 → 미실행
-_ORDER = {"partial": 0, "listing": 1, "updated": 2, "unchanged": 3, "missing": 4}
+_ORDER = {"partial": 0, "listing": 1, "stalled": 2, "updated": 3, "unchanged": 4, "missing": 5}
 
 
 def _n(result: dict, key: str) -> int:
@@ -54,7 +54,10 @@ def lawgokr_listing_failed(scrapers: dict) -> bool:
 
 
 def describe_scraper(name: str, result: dict | None, under_maintenance: bool = False) -> tuple[str, str]:
-    """스크래퍼 한 줄과 상태(partial·listing·updated·unchanged·missing)."""
+    """스크래퍼 한 줄과 상태(partial·listing·stalled·updated·unchanged·missing).
+
+    stalled: 받을 문서가 남았는데(다음 실행으로 미룸) 이번에 한 건도 처리하지 못했다.
+    """
     if result is None:
         return f"⬜ {name}: 미실행", "missing"
     if is_listing_failure(result):
@@ -63,12 +66,16 @@ def describe_scraper(name: str, result: dict | None, under_maintenance: bool = F
         return f"⚠️ {name}: 수집원 일시 오류 (목록을 못 받음)", "listing"
     success, no_change = _n(result, "total_success"), _n(result, "total_no_change")
     skipped, failed = _n(result, "skipped"), _n(result, "total_failed")
+    deferred = _n(result, "deferred")
+    later = f" · 다음 실행 {deferred:,}" if deferred else ""
     if failed:
-        return f"❌ {name}: 실패 {failed:,}건 (업데이트 {success:,} · 변경없음 {no_change:,})", "partial"
+        return f"❌ {name}: 실패 {failed:,}건 (업데이트 {success:,} · 변경없음 {no_change:,}{later})", "partial"
     if success:
-        return f"✅ {name}: {success:,}건 업데이트 (변경없음 {no_change:,} · 건너뜀 {skipped:,})", "updated"
+        return f"✅ {name}: {success:,}건 업데이트 (변경없음 {no_change:,} · 건너뜀 {skipped:,}{later})", "updated"
     if no_change:
-        return f"✅ {name}: 변경 없음 (재확인 {no_change:,} · 건너뜀 {skipped:,})", "unchanged"
+        return f"✅ {name}: 변경 없음 (재확인 {no_change:,} · 건너뜀 {skipped:,}{later})", "unchanged"
+    if deferred:
+        return f"⚠️ {name}: 처리 0건 (건너뜀 {skipped:,}{later})", "stalled"
     return f"✅ {name}: 변경 없음 (건너뜀 {skipped:,})", "unchanged"
 
 
@@ -125,7 +132,8 @@ def build_message(
 ) -> dict:
     """Discord 웹훅 payload(embed 한 장).
 
-    심각도: 크롤러·재계산 비정상 종료나 문서 실패 → ERROR, 외부 수집원 목록 실패만 → WARN, 그 외 INFO.
+    심각도: 크롤러·재계산 비정상 종료나 문서 실패 → ERROR, 외부 수집원 목록 실패나 남은 문서를 한 건도 처리 못 함 → WARN,
+    그 외 INFO.
     lawgokr_maintenance: law.go.kr 점검 시간(점검 중일 때만). law.go.kr 자료의 목록 실패를 점검으로 적는다.
     """
     hours, mins = divmod(duration_min, 60)
@@ -144,6 +152,7 @@ def build_message(
     rows.sort()
     partial = [name for *_, state, name in rows if state == "partial"]
     listing = [name for *_, state, name in rows if state == "listing"]
+    stalled = any(state == "stalled" for *_, state, _name in rows)
     listing_maintenance = [name for name in listing if name in maintenance_names]
     listing_other = [name for name in listing if name not in maintenance_names]
 
@@ -160,6 +169,8 @@ def build_message(
     elif listing:
         severity, icon = "WARN", "⚠️"
         status = "법제처 점검" if listing_maintenance else "수집원 일시 오류"
+    elif stalled:
+        severity, status, icon = "WARN", "처리 못 한 자료 있음", "⚠️"
     else:
         severity, status, icon = "INFO", "성공", "✅"
 

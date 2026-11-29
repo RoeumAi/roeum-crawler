@@ -13,6 +13,7 @@ from scripts.core.database.source_versioning import (
     sha256_content,
 )
 from scripts.core.identifiers import section_chunk_id
+from scripts.core.provenance import BODY_MISSING_FIELD, SEARCH_EXCLUSION_FIELDS
 from scripts.utils.logger_config import get_logger
 
 logger = get_logger(__name__)
@@ -51,12 +52,18 @@ def _chunk_key_filter(doc_id: str, chunk_title: str, seq: int) -> dict:
 def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_subtitle: str,
                         url: str, chunks: list, *, hash_skip: bool = False,
                         extra_chunk_meta: dict | None = None,
-                        include_unflagged_rows: bool = False) -> bool:
+                        include_unflagged_rows: bool = False, insert_only_meta: dict | None = None,
+                        clear_search_exclusion: bool = False, refresh_meta: dict | None = None) -> bool:
     """섹션별로 upsert 한다. 옵션을 주지 않으면 헌재·법제처·행정심판이 쓰던 동작 그대로다.
 
     hash_skip: 저장된 행의 content_hash 가 같으면 본문은 다시 쓰지 않고 제목·부제·last_check_at 만 갱신한다(판례).
     extra_chunk_meta: 모든 행의 metadata 에 더할 값(판례의 선고일 effective). 섹션 자체 metadata 가 우선한다.
     include_unflagged_rows: 비활성화 대상을 찾을 때 is_active 필드가 아예 없는 옛 행도 포함한다(판례).
+    insert_only_meta: 행을 처음 넣을 때만 쓰는 metadata 값(출처의 acquired_at).
+    clear_search_exclusion: 이번 본문이 충분하면 True. 모든 조각이 저장된 뒤에, 크롤러가 제외 표시(body_missing=true)를 붙인 행에서만
+        body_missing·is_searchable 을 지운다. 표시가 없는 행의 is_searchable 은 임베딩 작업이 쓴 값이라 두고 본다.
+    refresh_meta: hash_skip 으로 본문을 다시 쓰지 않는 행에도 갱신할 metadata 값(출처·검색 제외 칸).
+        한 문서 안에서 행마다 출처·제외 표시가 달라지지 않게 한다.
     """
     try:
         from scripts.core.database.mongo_client import get_mongo_db
@@ -68,7 +75,6 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
         # 같은 제목의 섹션(【이유】 두 개 등)이 같은 키로 덮어쓰지 않도록 제목별로 chunk_seq 를 이어서 매긴다.
         # 제목이 겹치지 않는 문서는 예전과 같이 1부터 시작한다.
         seq_used: dict[str, int] = {}
-
         for chunk_idx, chunk in enumerate(chunks, 1):
             chunk_title = chunk.get('title', '')
             try:
@@ -97,6 +103,7 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
                                     "article_title": chunk_title,
                                     "metadata.last_check_at": datetime.now().isoformat(),
                                     "metadata.is_active": True,
+                                    **{f"metadata.{k}": v for k, v in (refresh_meta or {}).items()},
                                 },
                                 "$unset": {"metadata.save_incomplete": ""},
                             })
@@ -134,7 +141,8 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
                         key_filter,
                         {
                             "$set": set_fields,
-                            "$setOnInsert": {"metadata.created_at": datetime.now().isoformat()},
+                            "$setOnInsert": {"metadata.created_at": datetime.now().isoformat(),
+                                             **{f"metadata.{k}": v for k, v in (insert_only_meta or {}).items()}},
                             "$unset": {"metadata.save_incomplete": ""},
                         },
                         upsert=True,
@@ -149,6 +157,14 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
             logger.info(f"✅ {doc_id}: {saved}개 저장, {unchanged}개 변경없음 (실패: {failed})")
         else:
             logger.info(f"✅ {doc_id}: {saved}개 저장 (실패: {failed})")
+        if failed == 0 and current_keys and clear_search_exclusion:
+            # 일부라도 못 쓰면 옛 짧은 행이 남으므로, 전부 저장된 뒤에만 제외 표시를 푼다.
+            try:
+                collection.update_many({"doc_id": doc_id, f"metadata.{BODY_MISSING_FIELD}": True},
+                                       {"$unset": {f"metadata.{k}": "" for k in SEARCH_EXCLUSION_FIELDS}})
+            except Exception as e:  # noqa: BLE001 - 해제 못 하면 실패로 돌려 다음 실행에서 다시 저장한다
+                logger.error(f"{doc_id}: 검색 제외 해제 실패: {e}")
+                failed += 1
         if failed:
             mark_doc_save_incomplete(collection, doc_id)
         if failed == 0 and current_keys:

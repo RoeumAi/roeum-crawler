@@ -18,6 +18,7 @@ from scripts.core.lawgokr_markup import TITLE_SELECTOR, content_html as lawgokr_
 from scripts.utils.html_text import block_text
 from scripts.utils.logger_config import get_logger
 from scripts.core.database.section_chunks import save_section_chunks
+from scripts.core import provenance as prov
 logger = get_logger(__name__, scraper_type='case')
 
 def clean_spaces(text: str) -> str:
@@ -157,7 +158,9 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
     requests로 판례 페이지를 가져와 청크로 분리 후 MongoDB에 저장합니다.
     law.go.kr 판례는 JS 렌더링 불필요 — requests + BeautifulSoup으로 처리합니다.
     """
+    keyword_hit = None
     if isinstance(url, dict):
+        keyword_hit = url if url.get("acquisition_query") else None
         url = url.get("url", "")
     try:
         logger.info(f"페이지 요청 중: {url}")
@@ -208,7 +211,8 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
                 doc_title=doc_title,
                 doc_subtitle=doc_subtitle,
                 url=url,
-                chunks=chunks
+                chunks=chunks,
+                keyword_hit=keyword_hit
             )
             if success:
                 logger.info(f"✅ {doc_id}: MongoDB 저장 성공")
@@ -246,20 +250,53 @@ def save_case_chunks_to_mongodb(
     doc_title: str,
     doc_subtitle: str,
     url: str,
-    chunks: list
+    chunks: list,
+    keyword_hit: dict | None = None
 ) -> bool:
     """판례 청크를 공용 섹션 저장으로 저장한다(동기 함수).
 
     판례만의 규칙: 본문 해시가 같으면 건너뛰고, effective 에 부제의 선고일을 넣고,
     is_active 필드가 없는 옛 행도 비활성화 대상으로 본다.
     """
+    # dept_name: 고용노동부 소관 법령을 참조한 판례(목록 범위)라는 표시 — 기존 판례 행과 같은 값.
+    # 키워드 보강분도 같은 값을 쓰고(공개 페이지 필터), 범위 근거는 acquisition_query 로 구분한다.
+    extra_meta = {"effective": extract_judgment_date(doc_subtitle), "dept_name": "고용노동부"}
+    # 제외 표시 해제는 수집 경로와 상관없이 본문 길이로 정한다. 표시를 붙이는 것은 키워드 보강분만이다
+    # (참조 법령 경로의 짧은 기존 판례는 지금 검색되는 대로 둔다).
+    too_short = is_case_body_too_short(chunks)
+    options = {"clear_search_exclusion": not too_short}
+    if keyword_hit:
+        source_meta, keyword_options = keyword_case_meta(url, too_short, keyword_hit)
+        options.update(keyword_options)
+        extra_meta.update(source_meta)
     return save_section_chunks(
         "case", base_doc_id, doc_title, doc_subtitle, url, chunks,
         hash_skip=True,
-        # dept_name: 고용노동부 소관 법령을 참조한 판례(목록 범위)라는 표시 — 기존 판례 행과 같은 값
-        extra_chunk_meta={"effective": extract_judgment_date(doc_subtitle), "dept_name": "고용노동부"},
+        extra_chunk_meta=extra_meta,
         include_unflagged_rows=True,
+        **options,
     )
+
+
+# 참조 목록 섹션은 판결 본문이 아니다. 연관판결 줄만 있는 문서를 본문 있는 것으로 세지 않는다.
+NON_BODY_SECTIONS = {"참조조문", "참조판례", "연관판결", "메타데이터"}
+
+
+def is_case_body_too_short(chunks: list) -> bool:
+    return prov.is_body_too_short(
+        c.get("text", "") for c in chunks
+        if c.get("title") not in NON_BODY_SECTIONS and not (c.get("metadata") or {}).get("is_metadata_only"))
+
+
+def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict) -> tuple[dict, dict]:
+    """키워드 보강분의 (모든 행 metadata, save_section_chunks 추가 인자): 출처 칸과 500자 미만 검색 제외."""
+    source = prov.provenance(
+        source_id="lawgokr-prec", source_name="국가법령정보센터 (판례)", source_url=url,
+        method=prov.OPENAPI_LIST_HTML_DETAIL, query=keyword_hit.get("acquisition_query"),
+        data_provider=keyword_hit.get("data_provider"))
+    always, insert_only = prov.split_insert_only(source)
+    meta = {**always, **prov.search_exclusion_meta(too_short)}
+    return meta, {"insert_only_meta": insert_only, "refresh_meta": meta}
 
 
 async def save_case_chunks_to_mongodb_async(
@@ -268,7 +305,8 @@ async def save_case_chunks_to_mongodb_async(
     doc_subtitle: str,
     url: str,
     chunks: list,
-    executor=None
+    executor=None,
+    keyword_hit: dict | None = None
 ) -> bool:
     """MongoDB 청크 저장을 async로 처리"""
     loop = asyncio.get_running_loop()
@@ -281,7 +319,8 @@ async def save_case_chunks_to_mongodb_async(
             doc_title,
             doc_subtitle,
             url,
-            chunks
+            chunks,
+            keyword_hit
         )
     except Exception as e:
         logger.error(f"MongoDB 비동기 청크 저장 실패: {e}")

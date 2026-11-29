@@ -67,12 +67,24 @@ trap 'rm -f "$LOCKFILE"; rm -rf "$RESULT_DIR"' EXIT
 cd "$CRAWLER_DIR"
 
 START_TIME=$(date +%s)
+# 수집기의 시간 예산(config.time_budget_seconds)은 재시도까지 합쳐 이 시각부터 센다.
+export CRAWLER_RUN_STARTED_AT="$START_TIME"
 
 # ── 외부 수집원(law.go.kr 등) 일시 장애 대비 재시도 설정 ──
 # crawl.py 는 URL 목록조차 못 모은 스크래퍼가 있으면 종료코드 2를 반환한다(목록 밖의 예상 밖 오류는 해당 안 됨: 0, 결과의 failed 로 보고).
 # 2회차부터는 그 스크래퍼만 다시 돈다(판례 목록 20분을 다시 돌지 않게).
 MAX_ATTEMPTS=3            # 총 시도 횟수 (최초 1 + 재시도 2)
 RETRY_WAIT_SECONDS="${RETRY_WAIT_SECONDS:-900}"   # 재시도 전 대기 (15분) — law.go.kr 새벽 점검 창을 넘기기 위함
+# 재시도는 ECS 상한(170분)에서 지난 시간과 마무리 여유(재계산·요약·BATCH_RESULT 10분)를 뺀 만큼만 돌린다.
+RUN_LIMIT_SECONDS="${RUN_LIMIT_SECONDS:-10200}"
+FINISH_MARGIN_SECONDS="${FINISH_MARGIN_SECONDS:-600}"
+MIN_RETRY_SECONDS="${MIN_RETRY_SECONDS:-900}"     # 남은 시간이 이보다 짧으면 재시도하지 않는다
+TIMEOUT_BIN="$(command -v timeout || command -v gtimeout)"
+
+# 지금부터 $1 초 뒤에 재시도를 시작하면 쓸 수 있는 시간(초)
+retry_seconds_left() {
+    echo $(( RUN_LIMIT_SECONDS - FINISH_MARGIN_SECONDS - ($(date +%s) - START_TIME) - $1 ))
+}
 
 {
     echo "======================================"
@@ -90,6 +102,7 @@ fi
 ATTEMPT=1
 SCRAPER_ARGS=()
 RESULT_ARGS=()
+LIMIT_CMD=()    # 재시도에만 붙는 실행 시간 상한
 while true; do
     RESULT_JSON="$RESULT_DIR/attempt_${ATTEMPT}.json"
     RESULT_ARGS+=(--attempt-json "$RESULT_JSON")
@@ -97,7 +110,7 @@ while true; do
         echo ""
         echo "▶ 크롤링 시도 ${ATTEMPT}/${MAX_ATTEMPTS}: $(date) ${SCRAPER_ARGS[*]}"
     } | log
-    "${TIME_CMD[@]}" "$PYTHON" -u crawl.py --mode update --concurrent 3 --result-json "$RESULT_JSON" "${SCRAPER_ARGS[@]}" 2>&1 | log
+    "${LIMIT_CMD[@]}" "${TIME_CMD[@]}" "$PYTHON" -u crawl.py --mode update --concurrent 3 --result-json "$RESULT_JSON" "${SCRAPER_ARGS[@]}" 2>&1 | log
     EXIT_CODE=${PIPESTATUS[0]}
 
     # 종료코드 2(=URL 목록 수집 실패)일 때만 재시도. 그 외(정상/치명)면 종료.
@@ -109,11 +122,16 @@ while true; do
     if [ -z "$RETRY" ]; then
         break
     fi
+    if [ -z "$TIMEOUT_BIN" ] || [ "$(retry_seconds_left "$RETRY_WAIT_SECONDS")" -lt "$MIN_RETRY_SECONDS" ]; then
+        echo "⚠️ URL 목록 수집 실패(${RETRY}) — 실행 시간이 얼마 남지 않아 재시도하지 않고 마무리합니다" | log
+        break
+    fi
     # shellcheck disable=SC2206 # 스크래퍼 이름은 공백 없는 키
     SCRAPER_ARGS=(--scraper $RETRY)
     echo "⚠️ 외부 수집원 오류로 URL 목록 수집 실패(${RETRY}) — ${RETRY_WAIT_SECONDS}초 후 재시도" | log
     ATTEMPT=$((ATTEMPT + 1))
     sleep "$RETRY_WAIT_SECONDS"
+    LIMIT_CMD=("$TIMEOUT_BIN" --kill-after=60s "$(retry_seconds_left 0)")
 done
 
 {

@@ -54,6 +54,20 @@ class BuildMessageTest(unittest.TestCase):
         self.assertNotIn("실패 원인", embed["description"])
         self.assertEqual(embed["footer"]["text"], "[INFO] 데이터 수집 · roeum-crawler(daily) · 환경 prod")
 
+    def test_deferred_count_is_shown_on_unchanged_lines(self):
+        scrapers = {"nlrc_decision": dict(ok(no_change=20, skipped=5), deferred=1500)}
+        embed = message(scrapers)
+        self.assertIn("✅ 노동위원회 결정문: 변경 없음 (재확인 20 · 건너뜀 5 · 다음 실행 1,500)", embed["description"])
+        self.assertEqual(embed["title"], "✅ 법률 자료 일일 수집 — 성공")
+
+    def test_nothing_processed_with_deferred_documents_is_a_warning(self):
+        scrapers = dict(SUCCESS, nlrc_decision=dict(ok(skipped=5), deferred=1500))
+        embed = message(scrapers)
+        self.assertEqual(embed["title"], "⚠️ 법률 자료 일일 수집 — 처리 못 한 자료 있음")
+        self.assertEqual(embed["description"].split("\n")[2], "⚠️ 노동위원회 결정문: 처리 0건 (건너뜀 5 · 다음 실행 1,500)")
+        self.assertTrue(embed["footer"]["text"].startswith("[WARN]"))
+        self.assertNotIn("실패 원인", embed["description"])
+
     def test_failures_come_first_with_reasons_and_log_location(self):
         embed = message(OCT29, duration_min=22, log_location="CloudWatch /ecs/roeum-crawler")
         self.assertEqual(embed["title"], "❌ 법률 자료 일일 수집 — 일부 실패")

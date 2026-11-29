@@ -11,6 +11,7 @@
 import asyncio
 import contextvars
 import logging
+import re
 import threading
 import time
 from collections import Counter
@@ -25,6 +26,14 @@ _current: contextvars.ContextVar[Optional["RunReport"]] = contextvars.ContextVar
 )
 
 
+_OC_PARAM = re.compile(r"(?<=[?&])OC=[^&\s'\")]*&?", re.IGNORECASE)
+
+
+def strip_oc(text) -> str:
+    """오류 문구처럼 주소가 섞인 글에서 OC 파라미터를 뺀다."""
+    return _OC_PARAM.sub("", str(text))
+
+
 class RunReport:
     def __init__(self, scraper_type: str):
         self.scraper_type = scraper_type
@@ -36,9 +45,12 @@ class RunReport:
         self.document_details: Dict[str, dict] = {}
         # 상세 페이지 재시도에 쓴 시간(초) — 스크래퍼 한 번 실행의 재시도 총량을 묶는 데 쓴다(call_with_retry 의 budgeted).
         self.retry_seconds_used = 0.0
+        # 시간 예산의 마지막 시각(epoch 초). crawl.py 가 설정(time_budget_seconds)에 따라 넣는다.
+        self.deadline: Optional[float] = None
         self._retry_lock = threading.Lock()
 
     def fail(self, target: str, reason: str) -> None:
+        reason = strip_oc(reason)
         self.failed_targets.append(f"{self.scraper_type}:{target}")
         self.reasons.append(f"{target}: {reason}"[:300])
         self.reason_counts[classify_failure(reason)] += 1
@@ -57,6 +69,12 @@ def start_run_report(scraper_type: str) -> RunReport:
     report = RunReport(scraper_type)
     _current.set(report)
     return report
+
+
+def time_budget_exhausted() -> bool:
+    """현재 스크래퍼 실행이 시간 예산을 넘겼는지. 예산이나 보고가 없으면 False."""
+    report = _current.get()
+    return report is not None and report.deadline is not None and time.time() > report.deadline
 
 
 def record_failure(target: str, reason) -> None:

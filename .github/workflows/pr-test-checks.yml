@@ -20,6 +20,8 @@ concurrency:
 jobs:
   test:
     name: pytest
+    # 초안에서는 돌리지 않고 준비됨(ready_for_review) 전환 때 1회 돈다(CI 비용 — manage·b2c와 같은 규칙).
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

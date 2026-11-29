@@ -360,7 +360,7 @@ def save_decision(decision: Decision, source_url: str, target: str, now=None) ->
         spec.collection, decision.doc_id, decision.title, decision.sub_title, always["source_url"], chunks,
         extra_chunk_meta={**decision.metadata, **always, **excluded},
         insert_only_meta=insert_only,
-        unset_meta=() if excluded else prov.SEARCH_EXCLUSION_FIELDS,
+        clear_search_exclusion=not excluded,
     )
 
 

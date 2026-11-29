@@ -261,9 +261,13 @@ def save_case_chunks_to_mongodb(
     # dept_name: 고용노동부 소관 법령을 참조한 판례(목록 범위)라는 표시 — 기존 판례 행과 같은 값.
     # 키워드 보강분도 같은 값을 쓰고(공개 페이지 필터), 범위 근거는 acquisition_query 로 구분한다.
     extra_meta = {"effective": extract_judgment_date(doc_subtitle), "dept_name": "고용노동부"}
-    options = {}
+    # 제외 표시 해제는 수집 경로와 상관없이 본문 길이로 정한다. 표시를 붙이는 것은 키워드 보강분만이다
+    # (참조 법령 경로의 짧은 기존 판례는 지금 검색되는 대로 둔다).
+    too_short = is_case_body_too_short(chunks)
+    options = {"clear_search_exclusion": not too_short}
     if keyword_hit:
-        source_meta, options = keyword_case_meta(url, chunks, keyword_hit)
+        source_meta, keyword_options = keyword_case_meta(url, too_short, keyword_hit)
+        options.update(keyword_options)
         extra_meta.update(source_meta)
     return save_section_chunks(
         "case", base_doc_id, doc_title, doc_subtitle, url, chunks,
@@ -278,22 +282,21 @@ def save_case_chunks_to_mongodb(
 NON_BODY_SECTIONS = {"참조조문", "참조판례", "연관판결", "메타데이터"}
 
 
-def keyword_case_meta(url: str, chunks: list, keyword_hit: dict) -> tuple[dict, dict]:
+def is_case_body_too_short(chunks: list) -> bool:
+    return prov.is_body_too_short(
+        c.get("text", "") for c in chunks
+        if c.get("title") not in NON_BODY_SECTIONS and not (c.get("metadata") or {}).get("is_metadata_only"))
+
+
+def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict) -> tuple[dict, dict]:
     """키워드 보강분의 (모든 행 metadata, save_section_chunks 추가 인자): 출처 칸과 500자 미만 검색 제외."""
     source = prov.provenance(
         source_id="lawgokr-prec", source_name="국가법령정보센터 (판례)", source_url=url,
         method=prov.OPENAPI_LIST_HTML_DETAIL, query=keyword_hit.get("acquisition_query"),
         data_provider=keyword_hit.get("data_provider"))
     always, insert_only = prov.split_insert_only(source)
-    excluded = prov.search_exclusion_meta(prov.is_body_too_short(
-        c.get("text", "") for c in chunks
-        if c.get("title") not in NON_BODY_SECTIONS and not (c.get("metadata") or {}).get("is_metadata_only")))
-    meta = {**always, **excluded}
-    return meta, {
-        "insert_only_meta": insert_only,
-        "unset_meta": () if excluded else prov.SEARCH_EXCLUSION_FIELDS,
-        "refresh_meta": meta,
-    }
+    meta = {**always, **prov.search_exclusion_meta(too_short)}
+    return meta, {"insert_only_meta": insert_only, "refresh_meta": meta}
 
 
 async def save_case_chunks_to_mongodb_async(

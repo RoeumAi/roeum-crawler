@@ -152,6 +152,32 @@ class KeywordSaveTest(unittest.TestCase):
         self.assertEqual((active[0]["metadata"]["body_missing"], active[0]["metadata"]["is_searchable"]),
                          (True, False))
 
+    def test_law_reference_recollection_with_long_body_clears_the_keyword_exclusion(self):
+        short = "<h4>【판시사항】</h4><p>" + "가" * 100 + "</p>"
+        _, db = run(page(body=short), url=HIT)
+        self.assertTrue(db["case"].docs[0]["metadata"]["body_missing"])
+
+        run(page(body=short + "<h4>【판결요지】</h4><p>" + "나" * 600 + "</p>"), db=db, url={"url": URL, "name": "x"})
+        self.assertEqual(len(db["case"].docs), 2)
+        for doc in db["case"].docs:
+            self.assertNotIn("body_missing", doc["metadata"])
+            self.assertNotIn("is_searchable", doc["metadata"])
+
+    def test_resaving_an_embedded_case_keeps_is_searchable(self):
+        for url in ({"url": URL, "name": "x"}, HIT):
+            _, db = run(page(body=LONG), url=url)
+            db["case"].docs[0]["metadata"]["is_searchable"] = True  # 임베딩 작업이 대표 행에 쓴 값
+            for body in (LONG, LONG.replace("가", "나")):  # 내용이 같은 행과 바뀐 행
+                run(page(body=body), db=db, url=url)
+                self.assertIs(db["case"].docs[0]["metadata"].get("is_searchable"), True, (url, body[-20:]))
+
+    def test_short_law_reference_case_is_not_excluded(self):
+        _, db = run(page(), url={"url": URL, "name": "x"})
+        db["case"].docs[0]["metadata"]["is_searchable"] = True
+        run(page(), db=db, url={"url": URL, "name": "x"})
+        self.assertIs(db["case"].docs[0]["metadata"]["is_searchable"], True)
+        self.assertTrue(all("body_missing" not in d["metadata"] for d in db["case"].docs))
+
     def test_unchanged_law_reference_rows_are_not_given_new_fields(self):
         item = {"url": URL, "name": "x"}
         _, db = run(page(), url=item)

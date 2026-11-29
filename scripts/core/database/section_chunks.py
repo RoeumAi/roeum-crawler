@@ -13,6 +13,7 @@ from scripts.core.database.source_versioning import (
     sha256_content,
 )
 from scripts.core.identifiers import section_chunk_id
+from scripts.core.provenance import BODY_MISSING_FIELD, SEARCH_EXCLUSION_FIELDS
 from scripts.utils.logger_config import get_logger
 
 logger = get_logger(__name__)
@@ -52,16 +53,17 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
                         url: str, chunks: list, *, hash_skip: bool = False,
                         extra_chunk_meta: dict | None = None,
                         include_unflagged_rows: bool = False, insert_only_meta: dict | None = None,
-                        unset_meta: tuple = (), refresh_meta: dict | None = None) -> bool:
+                        clear_search_exclusion: bool = False, refresh_meta: dict | None = None) -> bool:
     """섹션별로 upsert 한다. 옵션을 주지 않으면 헌재·법제처·행정심판이 쓰던 동작 그대로다.
 
     hash_skip: 저장된 행의 content_hash 가 같으면 본문은 다시 쓰지 않고 제목·부제·last_check_at 만 갱신한다(판례).
     extra_chunk_meta: 모든 행의 metadata 에 더할 값(판례의 선고일 effective). 섹션 자체 metadata 가 우선한다.
     include_unflagged_rows: 비활성화 대상을 찾을 때 is_active 필드가 아예 없는 옛 행도 포함한다(판례).
     insert_only_meta: 행을 처음 넣을 때만 쓰는 metadata 값(출처의 acquired_at).
-    unset_meta: 다시 저장할 때 지우는 metadata 칸(이번에는 해당 없는 검색 제외 표시).
+    clear_search_exclusion: 이번 본문이 충분하면 True. 크롤러가 제외 표시(body_missing=true)를 붙인 행에서만
+        body_missing·is_searchable 을 지운다. 표시가 없는 행의 is_searchable 은 임베딩 작업이 쓴 값이라 두고 본다.
     refresh_meta: hash_skip 으로 본문을 다시 쓰지 않는 행에도 갱신할 metadata 값(출처·검색 제외 칸).
-        unset_meta 와 함께 적용해 한 문서 안에서 행마다 표시가 달라지지 않게 한다.
+        한 문서 안에서 행마다 출처·제외 표시가 달라지지 않게 한다.
     """
     try:
         from scripts.core.database.mongo_client import get_mongo_db
@@ -73,6 +75,9 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
         # 같은 제목의 섹션(【이유】 두 개 등)이 같은 키로 덮어쓰지 않도록 제목별로 chunk_seq 를 이어서 매긴다.
         # 제목이 겹치지 않는 문서는 예전과 같이 1부터 시작한다.
         seq_used: dict[str, int] = {}
+        if clear_search_exclusion:
+            collection.update_many({"doc_id": doc_id, f"metadata.{BODY_MISSING_FIELD}": True},
+                                   {"$unset": {f"metadata.{k}": "" for k in SEARCH_EXCLUSION_FIELDS}})
 
         for chunk_idx, chunk in enumerate(chunks, 1):
             chunk_title = chunk.get('title', '')
@@ -104,8 +109,7 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
                                     "metadata.is_active": True,
                                     **{f"metadata.{k}": v for k, v in (refresh_meta or {}).items()},
                                 },
-                                "$unset": {"metadata.save_incomplete": "",
-                                           **{f"metadata.{k}": "" for k in unset_meta}},
+                                "$unset": {"metadata.save_incomplete": ""},
                             })
                             unchanged += 1
                             current_keys.add((chunk_title, seq))
@@ -143,8 +147,7 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
                             "$set": set_fields,
                             "$setOnInsert": {"metadata.created_at": datetime.now().isoformat(),
                                              **{f"metadata.{k}": v for k, v in (insert_only_meta or {}).items()}},
-                            "$unset": {"metadata.save_incomplete": "",
-                                       **{f"metadata.{k}": "" for k in unset_meta}},
+                            "$unset": {"metadata.save_incomplete": ""},
                         },
                         upsert=True,
                     )

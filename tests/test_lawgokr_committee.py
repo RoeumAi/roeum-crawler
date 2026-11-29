@@ -240,6 +240,13 @@ class ScrapeSaveTest(unittest.TestCase):
             self.assertNotIn("is_searchable", row["metadata"])
             self.assertEqual(row["metadata"]["acquired_at"], "first")
 
+    def test_resaving_an_embedded_decision_keeps_is_searchable(self):
+        body = load("nlrc_decision")
+        self.scrape("nlrc", "1", body)
+        self.db["nlrc_decision"].docs[0]["metadata"]["is_searchable"] = True  # 임베딩 작업이 쓴 값
+        self.scrape("nlrc", "1", body)
+        self.assertIs(self.db["nlrc_decision"].docs[0]["metadata"].get("is_searchable"), True)
+
     def test_skipped_material_saves_no_row_and_is_remembered(self):
         store = Store()
         result = self.scrape("nlrc", "77", load("nlrc_mediation_case"), store=store)

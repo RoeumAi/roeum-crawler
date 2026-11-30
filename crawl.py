@@ -369,9 +369,10 @@ def failed_documents(scraper_type: str, results: list, run_report) -> list[dict]
     return rows
 
 
-async def check_skipped_annexes(config, items: list) -> None:
+async def check_skipped_annexes(config, items: list, scraper_started_at: float) -> None:
     """건너뛴 문서의 별표를 대조·채운다(scripts/core/annex_audit.py).
 
+    시간 마감은 일일 실행 시작부터, 그 시각이 없으면(수동 실행) 수집기 시작부터 센다.
     대조 자체가 실패해도 수집 결과는 남기고, 실패는 별표 건수·별표 실패 목록에 남겨 요약에 드러나게 한다.
     """
     if not config.annex_audit or not items:
@@ -379,7 +380,7 @@ async def check_skipped_annexes(config, items: list) -> None:
     from scripts.core.annex_audit import ANNEX_RUN_DEADLINE_SECONDS, audit_skipped
     try:
         await asyncio.to_thread(audit_skipped, config.collection_name, items,
-                                stop_at=detail_deadline(ANNEX_RUN_DEADLINE_SECONDS, time.time()))
+                                stop_at=detail_deadline(ANNEX_RUN_DEADLINE_SECONDS, scraper_started_at))
     except Exception as e:  # noqa: BLE001 - 대조 실패가 수집 결과를 지우지 않게
         print(f"❌ 별표 대조 오류: {type(e).__name__}: {e}")
         note_annex("check_failed")
@@ -421,7 +422,8 @@ async def run_single_scraper(
     print(f"{'='*80}\n")
 
     total_discovered = 0
-    deadline = detail_deadline(config.time_budget_seconds, time.time())
+    started_at = time.time()
+    deadline = detail_deadline(config.time_budget_seconds, started_at)
     run_report.deadline = deadline  # 목록 수집기가 예산 안에서 멈출 때 읽는다
 
     def is_limited(item) -> bool:
@@ -502,7 +504,7 @@ async def run_single_scraper(
 
             if not urls:
                 print("ℹ️  신규/변경 항목이 없습니다. 건너뜁니다.")
-                await check_skipped_annexes(config, skipped_items)
+                await check_skipped_annexes(config, skipped_items, started_at)
                 return {
                     "status": "success",
                     "total_urls": total_discovered,
@@ -581,7 +583,7 @@ async def run_single_scraper(
         print(f"\n✅ Step 2 완료: {success_count}개 성공, {no_change_count}개 변경없음, {failed_count}개 실패\n")
 
         # 새 문서를 먼저 받고 나서 건너뛴 문서의 별표를 대조한다.
-        await check_skipped_annexes(config, skipped_items)
+        await check_skipped_annexes(config, skipped_items, started_at)
 
         return {
             "status": "success" if success_count + no_change_count > 0 or not results else "failed",

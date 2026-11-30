@@ -4,8 +4,9 @@
 
 - 빠진 별표: 상세 응답에 있고 저장 행에 없는 별표만 새 행으로 넣는다(일일 대조와 같은 경로). 추출 서버가 필요하다.
 - 깨진 표: 저장된 별표 행을 제자리에서 고친다. 본문(`content`)·`content_hash`·`source_version_id`·
-  `metadata.document_blocks`·`metadata.extraction_quality` 만 바꾼다. `is_active`·`is_upcoming`·`version`·
-  `previous_version_id`·`update_summary`·`updated_at`·임베딩 칸은 그대로 둔다. 야간 임베딩 작업은 `content_hash` 가
+  `metadata.document_blocks`·`metadata.extraction_quality` 와 `metadata.updated_at`(공개 페이지·사이트맵 lastmod·
+  서버 내보내기가 바뀐 문서로 보게)을 바꾼다. `is_active`·`is_upcoming`·`version`·`previous_version_id`·
+  `update_summary`·임베딩 칸은 그대로 둔다. 야간 임베딩 작업은 `content_hash` 가
   `embedding_hash` 와 달라진 행을 다시 임베딩한다. 긴 별표의 검색 조각은 새 본문으로 다시 나눈다.
 
 기본은 미리 보기다. 표를 고치는 `--apply` 는 바꾸기 전 행을 남길 `--backup <새 파일>` 이 필요하다.
@@ -15,6 +16,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Callable, Optional
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -120,6 +122,7 @@ def restored_rows(parent: dict, result: TableRestore, collection_name: str) -> l
 def parent_update(row: dict) -> dict:
     """대표 행에 적용할 update_one 의 갱신 문서."""
     update = {key: row[key] for key in ("content", "content_hash", "source_version_id")}
+    update["metadata.updated_at"] = datetime.now().isoformat()
     for key in ("document_blocks", "extraction_quality", "search_parent", "search_recipe", "search_part_count",
                 "is_searchable"):
         if key in row["metadata"]:
@@ -144,6 +147,8 @@ def apply_restore(repo, parent: dict, result: TableRestore) -> dict:
         if existing:
             update = {key: child[key] for key in ("content", "content_hash", "source_version_id")}
             update.update({f"metadata.{k}": child["metadata"][k] for k in CHILD_METADATA if k in child["metadata"]})
+            if existing.get("content_hash") != child["content_hash"]:
+                update["metadata.updated_at"] = datetime.now().isoformat()
             repo.collection.update_one({"_id": existing["_id"]}, {"$set": update})
             counts["updated"] += 1
         else:

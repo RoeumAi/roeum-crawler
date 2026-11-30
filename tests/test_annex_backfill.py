@@ -1,5 +1,6 @@
 """fix:annex 수동 도구: 미리 보기는 쓰지 않고, 반영은 별표만 바꾸며 기존 버전·임베딩 칸을 지킨다."""
 import copy
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -8,6 +9,7 @@ import pytest
 from scripts.core import annex_box_table as box
 from scripts.core import lawgokr_annex
 from scripts.core.annex_search_chunks import search_documents
+from scripts.core.database.source_versioning import sha256_content
 from scripts.core.run_report import start_run_report
 from scripts.migrations import annex_backfill as backfill
 from scripts.utils.document_blocks import blocks_markdown
@@ -16,7 +18,7 @@ from tests.test_annex_box_table import broken_pdf
 
 LAYOUT = (Path(__file__).parent / "fixtures" / "annex" / "lsa_annex7_excerpt.txt").read_text(encoding="utf-8")
 URL = "https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq=100&efYd=20260101"
-KEPT = ("is_active", "is_upcoming", "version", "previous_version_id", "update_summary", "updated_at",
+KEPT = ("is_active", "is_upcoming", "version", "previous_version_id", "update_summary",
         "embedding_updated_at", "is_searchable", "created_at")
 
 
@@ -82,13 +84,22 @@ def test_apply_restores_in_place_and_keeps_version_and_embedding(db, tmp_path):
     assert db["law"].docs[0] == article
     assert "| 1) 보고 또는 출석을 하지 않은 경우 |  | 50 | 100 | 200 |" in after["content"]
     assert (after["_id"], after["embedding"], after["embedding_hash"]) == (2, [0.1], "old")
-    assert after["content_hash"] != before["content_hash"]  # 야간 임베딩 작업이 다시 임베딩하는 조건
+    assert after["content_hash"] == sha256_content(after["content"]) != before["content_hash"]  # 야간 임베딩 조건
+    assert datetime.fromisoformat(after["metadata"]["updated_at"]) > datetime.fromisoformat("2026-10-29")
     for key in KEPT:
         if key == "is_searchable" and after["metadata"].get("search_parent"):
             continue
         assert after["metadata"][key] == before["metadata"][key], key
     assert after["metadata"]["extraction_quality"] == {"availability": "full", "table_source": "lawgokr_box_text"}
     assert "old" in (tmp_path / "backup.jsonl").read_text(encoding="utf-8")
+
+
+def test_dry_run_and_rows_not_restored_keep_their_time(db, tmp_path):
+    db["law"].docs[0]["metadata"]["updated_at"] = "2026-10-29"
+    run(db)
+    assert {row["metadata"]["updated_at"] for row in db["law"].docs} == {"2026-10-29"}
+    run(db, only="tables", apply=True, backup=str(tmp_path / "a.jsonl"))
+    assert db["law"].docs[0]["metadata"]["updated_at"] == "2026-10-29"
 
 
 def test_second_run_finds_nothing_to_restore(db, tmp_path):
@@ -116,12 +127,30 @@ def test_long_annex_search_parts_are_rebuilt(db, tmp_path, monkeypatch):
         assert child["metadata"]["is_searchable"] is True
         body = child["content"].split("\n", 2)[-1]  # 이어지는 조각은 표 머리글 두 줄을 반복한다
         assert body.strip() in head["content"]
+        assert child["metadata"]["updated_at"] > "2026-10-30", child["chunk_id"]
         if child["_id"] < 100 and child.get("embedding"):
             assert child["metadata"]["version"] == 1 and child["content_hash"] != child["embedding_hash"]
         else:
             assert "embedding" not in child and "update_summary" not in child["metadata"]
     retired = [d for d in db["law"].docs if d["metadata"].get("search_only") and not d["metadata"].get("is_active")]
     assert all(d["metadata"]["is_searchable"] is False for d in retired)
+
+
+def test_only_search_parts_whose_text_changes_get_a_new_time(db, tmp_path, monkeypatch):
+    monkeypatch.setattr("scripts.core.annex_search_chunks.MAX_PASSAGE_CHARS", 900)
+    parent = db["law"].docs[1]
+    result = box.restore_broken_table(parent["content"], parent["metadata"]["document_blocks"], LAYOUT)
+    _, first, second, *_ = backfill.restored_rows(parent, result, "law")
+    same = {**first, "_id": 10, "metadata": {**first["metadata"], "updated_at": "2026-10-29"}}
+    changed = {**second, "_id": 11, "content": "옛 조각", "content_hash": "old",
+               "metadata": {**second["metadata"], "updated_at": "2026-10-29"}}
+    db["law"].docs += [same, changed]
+    db["law"]._next_id = 20
+    totals, _ = run(db, only="tables", apply=True, backup=str(tmp_path / "a.jsonl"))
+    assert totals["restored"] == 1
+    assert same["metadata"]["updated_at"] == "2026-10-29"
+    assert changed["metadata"]["updated_at"] > "2026-10-30"
+    assert changed["content_hash"] == sha256_content(changed["content"])
 
 
 def test_annex_that_stops_being_split_loses_the_old_part_count(db, tmp_path, monkeypatch):

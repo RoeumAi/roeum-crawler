@@ -30,6 +30,10 @@ def row_starting(grid, prefix, column=0):
     return next(row for row in grid if row[column].startswith(prefix))
 
 
+# 줄 폭이 어긋나 칸으로 읽을 수 없는 선 그림(글은 LSA7 전체)
+UNREADABLE = LSA7.replace("│", "│ ", 1)
+
+
 class TestBoxTable:
     def test_header_cells_keep_spans(self):
         grid, cells = table_rows(LSA7)
@@ -152,7 +156,16 @@ class TestRestore:
 
     def test_unreadable_drawing_with_suspicious_blocks_is_held(self):
         content, blocks = broken_pdf()
-        assert box.restore_broken_table(content, blocks, "┌────┐\n│접수 ?│\n└────┘").status == box.HELD
+        assert box.restore_broken_table(content, blocks, UNREADABLE).status == box.HELD
+
+    @pytest.mark.parametrize("layout", [UNREADABLE, "┌────┐\n│접수│\n└────┘"])
+    def test_unreadable_drawing_is_not_held_when_the_pdf_table_has_the_text(self, layout):
+        """머리글 표 뒤에 문단이 있어도 PDF 표가 선 그림 글자를 담고 있으면 깨진 것이 아니다(보류 수에 넣지 않는다)."""
+        text = box.squeeze(layout)
+        full = {"kind": "table", "source_pages": [], "cells": [
+            {"row": 0, "column": 0, "row_span": 1, "column_span": 1, "text": text}]}
+        blocks = [full, paragraph("설명 하나"), paragraph("설명 둘")]
+        assert box.restore_broken_table("본문", blocks, layout).status == box.NOT_BROKEN
 
     def test_good_pdf_table_does_not_even_parse_the_drawing(self, monkeypatch):
         layout = box.layout_blocks(LSA7)
@@ -161,9 +174,9 @@ class TestRestore:
         assert box.restore_broken_table("본문", [], "┌────┐\n└────┘").status == box.NOT_BROKEN
 
     def test_drawing_without_cells_does_not_raise(self):
-        """칸이 하나도 안 나오는 선 그림(max() of empty)."""
+        """칸이 하나도 안 나오는 선 그림(max() of empty) — 되살릴 글이 없으니 깨진 표로 세지 않는다."""
         content, blocks = broken_pdf()
-        assert box.restore_broken_table(content, blocks, "┌────┐\n└────┘").status == box.HELD
+        assert box.restore_broken_table(content, blocks, "┌────┐\n└────┘").status == box.NOT_BROKEN
 
     @pytest.mark.parametrize("error", [ValueError("empty"), IndexError("range"), KeyError("row")])
     def test_unexpected_parser_error_is_held_and_logged(self, monkeypatch, caplog, error):

@@ -551,6 +551,26 @@ def _head_line_first(layout: list, blocks: list) -> list:
     return layout
 
 
+def drawing_table_chars(layout_text: str) -> int:
+    """선 그림을 칸으로 읽지 않고 센 표 안 글자 수(여는 모서리부터 닫는 모서리까지의 줄)."""
+    total, inside = 0, False
+    for line in str(layout_text or "").splitlines():
+        first = line.strip()[:1]
+        inside = inside or bool(first and first in TOP_LEFT)
+        if inside:
+            total += len(squeeze(line))
+            inside = not (first and first in BOTTOM_LEFT)
+    return total
+
+
+def _held_if_text_is_missing(blocks: list, layout_text: str, reason: str) -> "TableRestore":
+    """선 그림을 읽지 못했을 때: PDF 표에 선 그림 표 글자가 대부분 있으면 깨진 표가 아니다(보류로 세지 않는다)."""
+    expected = drawing_table_chars(layout_text)
+    if expected == 0 or _table_chars(blocks) >= expected * BROKEN_COVERAGE:
+        return TableRestore(NOT_BROKEN)
+    return TableRestore(HELD, reason)
+
+
 # ---------------------------------------------------------------------------
 # 복원 판단
 # ---------------------------------------------------------------------------
@@ -597,14 +617,14 @@ def restore_broken_table(content: str, blocks: list, layout_text: str, reference
         return _restore_suspicious_table(content, blocks, layout_text, reference_text)
     except Exception as error:  # noqa: BLE001 - 복원 실패가 별표 수집을 실패시키지 않게
         logger.exception("깨진 표 복원 중 예상 밖 오류 — PDF 결과를 둔다")
-        return TableRestore(HELD, f"복원 중 오류: {type(error).__name__}: {error}")
+        return _held_if_text_is_missing(blocks, layout_text, f"복원 중 오류: {type(error).__name__}: {error}")
 
 
 def _restore_suspicious_table(content: str, blocks: list, layout_text: str, reference_text: str) -> TableRestore:
     try:
         layout = layout_blocks(layout_text, f"{reference_text}\n{content}")
     except BoxTableError as error:
-        return TableRestore(HELD, f"선 그림을 읽지 못함: {error}")
+        return _held_if_text_is_missing(blocks, layout_text, f"선 그림을 읽지 못함: {error}")
     if not is_broken_table(blocks, layout):
         return TableRestore(NOT_BROKEN)
     if lost_characters(layout_text, layout):

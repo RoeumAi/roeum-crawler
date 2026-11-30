@@ -90,6 +90,7 @@ def annex_lines(scrapers: dict) -> list[str]:
         parts = [f"대조 {_n(counts, 'checked'):,}건", f"누락 {_n(counts, 'missing'):,}"]
         parts += [f"{label} {_n(counts, count_key):,}" for count_key, label in (
             ("filled", "채움"), ("check_failed", "대조 실패"), ("check_skipped", "시간 부족으로 대조 건너뜀"),
+            ("upcoming_unreadable", "시행 예정본 상세 실패 문서"),
             ("list_page_failed", "목록 쪽 실패"), ("list_unknown", "목록 일부 실패로 판단 못 함 문서"),
             ("failed", "채우기 실패 문서"), ("deferred_documents", "다음 실행 문서"),
             ("deferred_annexes", "시간 부족으로 미룬 별표"), ("unmatched", "목록·상세 번호 불일치 문서"),
@@ -176,7 +177,8 @@ def build_message(
     listing = [name for *_, state, name in rows if state == "listing"]
     stalled = any(state == "stalled" for *_, state, _name in rows)
     annex_unchecked = any(_n(r.get("annex") or {}, key) for r in scrapers.values()
-                          for key in ("check_failed", "check_skipped", "list_page_failed"))
+                          for key in ("check_failed", "check_skipped", "list_page_failed", "unchecked",
+                                      "upcoming_unreadable"))
     listing_maintenance = [name for name in listing if name in maintenance_names]
     listing_other = [name for name in listing if name not in maintenance_names]
 

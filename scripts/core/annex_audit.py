@@ -10,6 +10,8 @@ update 모드는 시행일이 같은 문서를 다시 받지 않는다. 그래�
 
 채우기는 조문 행의 본문을 건드리지 않는다. 상세 응답에서 빠진 별표만 받아 별표 행(과 검색 조각)을 새로 넣고,
 공통 칸은 같은 문서의 저장된 행에서 그대로 가져온다. 넣은 뒤 그 문서의 `total_articles` 만 함께 맞춘다.
+바꾼 대표 행은 `content_hash` 를 다시 계산하고 `metadata.updated_at` 을 갱신한다(changed_row_stamp). 야간 임베딩은
+`embedding_hash` 와 `content_hash` 를 견주고, 공개 페이지·사이트맵 lastmod·서버 내보내기는 변경일시를 본다.
 
 목록의 일부 쪽을 못 받으면 받은 행으로 대조하되, 빠진 것이 확인되지 않은 문서는 '누락 없음'이 아니라
 '판단 못 함'으로 센다(그 문서의 별표 행이 못 받은 쪽에 있을 수 있다).
@@ -18,7 +20,8 @@ update 모드는 시행일이 같은 문서를 다시 받지 않는다. 그래�
 시작부터의 마감(ANNEX_RUN_DEADLINE_SECONDS) 가운데 하나라도 넘기면 새 일을 시작하지 않는다.
 
 빠진 별표의 기준은 absent_annexes 하나다(번호별 개수). 목록 API 는 후보를 고르는 데만 쓰고, 상세 응답에 빠진 것이
-없으면 실패가 아니라 '번호 불일치' 경고로 센다.
+없으면 실패가 아니라 '번호 불일치' 경고로 센다. 번호 불일치는 채우기 상한과 따로 세어(MAX_UNMATCHED_DOCUMENTS),
+계속 어긋나는 문서가 있어도 매일 부르는 상세 조회 수가 묶인다.
 
 실패는 별표 건수(annex_counts)와 별표 실패 목록(annex_failures)에만 남긴다. 문서 수집 실패로 세지 않는다.
 """
@@ -33,6 +36,7 @@ from typing import Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
 from scripts.core.annex_search_chunks import search_documents
+from scripts.core.database.source_versioning import build_source_version_id, sha256_content
 from scripts.core.identifiers import article_chunk_id
 from scripts.core.lawgokr_annex import (
     _annex_number, adrule_annexes, annex_articles, annex_metadata, law_annexes, record_reference_text,
@@ -49,6 +53,9 @@ logger = get_logger(__name__, scraper_type='annex_audit')
 
 # 한 번 실행에서 별표를 채우는 문서 수. 남은 문서는 다음 실행이 채운다(ECS 일일 상한 보호).
 MAX_REPAIR_DOCUMENTS = 30
+# 한 번 실행에서 '번호 불일치'(상세를 받았는데 빠진 별표가 없음)를 확인하는 문서 수. 결과를 DB 에 기억하지 않아
+# 상한이 없으면 그런 문서를 매일 전부 다시 받는다. 여기에 닿으면 남은 문서는 다음 실행이다(순서는 날마다 섞인다).
+MAX_UNMATCHED_DOCUMENTS = 10
 # 수집기 하나의 별표 대조·채우기에 쓰는 시간. 법령·행정규칙은 수집 시간 예산이 없어 대조 몫을 따로 둔다
 # (ECS 일일 상한 170분 보호). 시작한 별표 하나는 끝까지 처리하고, 다음 별표부터 멈춘다.
 ANNEX_TIME_LIMIT_SECONDS = 20 * 60
@@ -98,9 +105,16 @@ def listed_annexes(rows) -> dict[str, Counter]:
             seq = str(row.get(seq_field) or "")
             if not seq or (row.get("별표종류") or "별표") != "별표":
                 continue
-            number = str(row.get("별표번호") or "")
-            result.setdefault(seq, Counter())[f"별표{_annex_number(number[:4], number[4:])}"] += 1
+            result.setdefault(seq, Counter())[f"별표{list_row_number(row)}"] += 1
     return result
+
+
+def list_row_number(row: dict) -> str:
+    """목록 행의 별표 번호를 저장 행과 같은 모양으로. 2026-11-30 실제 응답(licbyl·admbyl)은 `별표번호` 6자리
+    (번호 4 + 가지번호 2) 하나다. 상세 응답처럼 `별표가지번호` 칸이 따로 오면 그 값을 먼저 쓴다."""
+    number = str(row.get("별표번호") or "")
+    main, tail = (number[:4], number[4:]) if len(number) == 6 else (number, "")
+    return _annex_number(main, str(row.get("별표가지번호") or "").strip() or tail)
 
 
 def fetch_listed_annexes(kind: Kind, get=None, pause_seconds: float = LIST_PAUSE_SECONDS,
@@ -277,11 +291,30 @@ def repair_document(repo, kind: Kind, document: StoredDocument, record: Optional
     return result
 
 
+def changed_row_stamp(collection_name: str, row: dict, now: str) -> dict:
+    """저장 행을 제자리에서 고칠 때 함께 쓰는 칸: 저장 경로와 같은 형식의 content_hash·source_version_id·변경일시.
+    본문이 비어 있으면 해시 칸은 건드리지 않는다."""
+    stamp = {"metadata.updated_at": now}
+    content_hash = sha256_content(row.get("content"))
+    version_id = build_source_version_id(collection_name, row.get("chunk_id") or row.get("doc_id"), content_hash)
+    if version_id:
+        stamp.update(content_hash=content_hash, source_version_id=version_id)
+    return stamp
+
+
 def sync_total_articles(repo, doc_id, total: int) -> None:
-    """같은 문서의 활성 행(조문·별표·검색 조각)이 같은 total_articles 를 갖게 한다. 칸이 없는 행에는 만들지 않는다."""
-    repo.collection.update_many(
-        {"doc_id": doc_id, "metadata.is_active": True, "metadata.total_articles": {"$exists": True}},
-        {"$set": {"metadata.total_articles": total}})
+    """같은 문서의 활성 행(조문·별표·검색 조각)이 같은 total_articles 를 갖게 한다. 칸이 없는 행에는 만들지 않고,
+    값이 이미 같은 행은 건드리지 않는다. 값을 바꾼 대표 행은 해시와 변경일시도 갱신한다."""
+    rows = repo.collection.find(
+        {"doc_id": doc_id, "metadata.is_active": True,
+         "metadata.total_articles": {"$exists": True, "$ne": total}},
+        {"_id": 1, "doc_id": 1, "chunk_id": 1, "content": 1, "metadata.search_only": 1})
+    now = datetime.now().isoformat()
+    for row in list(rows):
+        update = {"metadata.total_articles": total}
+        if not (row.get("metadata") or {}).get("search_only"):
+            update.update(changed_row_stamp(repo.collection_name, row, now))
+        repo.collection.update_one({"_id": row["_id"]}, {"$set": update})
 
 
 @dataclass(frozen=True)
@@ -295,7 +328,7 @@ def find_gaps(kind: Kind, documents: list, upcoming_ids: set, listed: Optional[d
               fetch: Callable[[str, str], Optional[dict]],
               should_stop: Callable[[], bool] = lambda: False,
               incomplete: str = "") -> tuple[list[Gap], int, list]:
-    """저장 문서마다 빠진 별표 수를 센다 → (빈 곳, 대조한 문서 수, 상세를 못 받은 문서 doc_id).
+    """저장 문서마다 빠진 별표 수를 센다 → (빈 곳, 대조한 문서 수, 상세를 못 받은 시행 예정본 doc_id).
 
     실제로 견준 문서만 대조로 센다. 문서 번호가 없는 URL(no_seq)·목록에 없는 문서(unlisted)·시간이 없어
     상세를 못 본 시행 예정본(unchecked)은 따로 센다.
@@ -418,17 +451,20 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
                 f"별표 {sum(g.missing for g in gaps)}개")
 
     titles = {str(d.doc_id): d.template.get("title", "") for d in documents}
-    failed += [_fail(doc_id, titles.get(str(doc_id), ""), LAWGOKR_API_ERROR, "별표 대조용 상세 조회 실패")
-               for doc_id in unreadable]
+    for doc_id in unreadable:
+        # 채우기 실패가 아니라 대조를 못 한 것이다(일일 요약 WARN).
+        note_annex("upcoming_unreadable")
+        failed.append(note_annex_failure(f"annex:doc:{doc_id}", titles.get(str(doc_id), ""), LAWGOKR_API_ERROR,
+                                         "별표 대조용 상세 조회 실패(시행 예정본)"))
     if not gaps:
         return failed
 
     from scripts.core.database.unified_repository import UnifiedDocumentRepository
     repo = UnifiedDocumentRepository(db, collection_name=kind.collection)
     ordered = repair_order(gaps, today or date.today())
-    attempted = missing = missing_documents = deferred = partly_deferred = 0
+    attempted = unmatched = missing = missing_documents = deferred = partly_deferred = 0
     for position, gap in enumerate(ordered):
-        if attempted >= max_documents or out_of_time():
+        if attempted >= max_documents or unmatched >= MAX_UNMATCHED_DOCUMENTS or out_of_time():
             rest = ordered[position:]
             deferred = len(rest)
             missing_documents += deferred
@@ -448,7 +484,8 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
             result = RepairResult(failures=[(classify_failure(f"{type(e).__name__}: {e}"),
                                              f"{type(e).__name__}: {e}")])
         if result.unmatched:
-            # 추출하지 않았으므로 한 번 실행 상한을 쓰지 않는다.
+            # 추출하지 않았으므로 채우기 상한은 쓰지 않고, 번호 불일치 상한으로 따로 센다.
+            unmatched += 1
             note_annex("unmatched")
             logger.warning(f"별표 번호 불일치: {document.doc_id} — 목록에는 있으나 상세 응답에는 빠진 별표가 없음")
             continue
@@ -470,5 +507,6 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
     note_annex("missing", missing)
     note_annex("deferred_documents", deferred + partly_deferred)
     if deferred:
-        logger.warning(f"별표 채우기 {deferred}건은 다음 실행(한 번 실행 상한 {max_documents}건·시간 제한)")
+        logger.warning(f"별표 채우기 {deferred}건은 다음 실행(한 번 실행 상한 {max_documents}건·"
+                       f"번호 불일치 상한 {MAX_UNMATCHED_DOCUMENTS}건·시간 제한)")
     return failed

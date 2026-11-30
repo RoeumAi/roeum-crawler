@@ -1,13 +1,14 @@
 """별표 대조·채우기: 건너뛴 문서의 별표 목록을 저장 행과 맞춰 보고 빠진 별표만 넣는다(가짜 DB·가짜 API)."""
 import asyncio
 import copy
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from unittest.mock import Mock, patch
 
 import pytest
 
 from scripts.adrule.logic import scraper as adrule_scraper
 from scripts.core import annex_audit, lawgokr_annex
+from scripts.core.database.source_versioning import sha256_content
 from scripts.core.run_report import start_run_report
 from scripts.law.logic import scraper as law_scraper
 from tests.fakes import FakeDB
@@ -142,8 +143,9 @@ class TestAudit:
         report, failed = self.audit(db, [item()], [("100", "000100", "별표")],
                                     fetch=lambda target, doc_id: law_record(1))
         assert failed == []
-        for row in before:
-            row["metadata"]["total_articles"] = 3  # 별표를 넣은 수에 맞추는 것 말고는 조문 행이 그대로다
+        for row, after in zip(before, db["law"].docs[:2]):
+            row["metadata"]["total_articles"] = 3  # 별표를 넣은 수에 맞추는 것(과 변경일시) 말고는 조문 행이 그대로다
+            row["metadata"]["updated_at"] = after["metadata"]["updated_at"]
         assert db["law"].docs[:2] == before
         added = rows_of(db, number="별표1")
         assert len(added) == 1 and added[0]["metadata"]["is_active"] is True
@@ -364,6 +366,127 @@ class TestAudit:
         assert len(canonical) == 1 and len(parts) == canonical[0]["metadata"]["search_part_count"]
 
 
+OLD = "2026-01-02T03:04:05"
+
+
+def stale(rows):
+    """저장 당시 변경일시를 옛 값으로 되돌린다."""
+    for row in rows:
+        row["metadata"]["updated_at"] = OLD
+
+
+def changed_now(row):
+    value = row["metadata"]["updated_at"]
+    return isinstance(value, str) and datetime.fromisoformat(value) > datetime.fromisoformat(OLD)
+
+
+class TestChangedRowsAreStamped:
+    """고친 행은 content_hash 를 다시 계산하고 metadata.updated_at(수집 저장 경로와 같은 ISO 문자열)을 갱신한다."""
+
+    def fill(self, db):
+        start_run_report("law")
+        annex_audit.audit_skipped("law", [item()], db=db, fetch=lambda target, doc_id: law_record(1, 2),
+                                  get=list_api([("100", f"000{n}00", "별표") for n in (1, 2)]))
+
+    def test_new_rows_and_total_synced_rows_get_a_new_time_and_hash(self, db, monkeypatch):
+        save_law(monkeypatch)
+        stale(rows_of(db))
+        db["law"].docs[0].update(content_hash="old", source_version_id="old")
+        self.fill(db)
+        for row in rows_of(db):
+            assert changed_now(row), row["article_number"]
+            assert row["content_hash"] == sha256_content(row["content"])
+            assert row["source_version_id"] == f"law:{row['chunk_id']}:{row['content_hash']}"
+
+    def test_rows_that_were_not_changed_keep_their_time_and_hash(self, db, monkeypatch):
+        save_law(monkeypatch)
+        stale(rows_of(db))
+        first, second = rows_of(db)
+        second["metadata"].pop("total_articles")  # 칸이 없는 행에는 만들지 않는다
+        second["content_hash"] = "old"
+        other = copy.deepcopy(first)
+        other.update(_id=900, doc_id="900", chunk_id="law:900:article:1")
+        other["metadata"].update(source_url=many_url(900), total_articles=1)
+        retired = copy.deepcopy(first)
+        retired.update(_id=901, chunk_id="law:100:article:9")
+        retired["metadata"].update(is_active=False, total_articles=1)
+        db["law"].docs += [other, retired]
+        untouched = copy.deepcopy([second, other, retired])
+        report = start_run_report("law")
+        record = law_record(1, 2)
+        annex_audit.audit_skipped("law", [item()], db=db, fetch=lambda target, doc_id: record,
+                                  get=list_api([("100", f"000{n}00", "별표") for n in (1, 2)]))
+        assert report.annex_counts["filled"] == 2
+        assert [second, other, retired] == untouched
+
+    def test_search_part_rows_get_the_total_without_a_new_time(self, db, monkeypatch):
+        save_law(monkeypatch)
+        child = copy.deepcopy(rows_of(db)[0])
+        child.update(_id=902, chunk_id="law:100:article:1:part:0001")
+        child["metadata"].update(search_only=True, updated_at=OLD, total_articles=2)
+        db["law"].docs.append(child)
+        self.fill(db)
+        assert (child["metadata"]["total_articles"], child["metadata"]["updated_at"]) == (4, OLD)
+
+    def test_nothing_filled_changes_nothing(self, db, monkeypatch):
+        save_law(monkeypatch)
+        stale(rows_of(db))
+        before = copy.deepcopy(rows_of(db))
+        monkeypatch.setattr(lawgokr_annex, "call_extract_text", Mock(side_effect=RuntimeError("broken")))
+        self.fill(db)
+        assert rows_of(db) == before
+
+
+class TestListNumberFields:
+    """2026-11-30 실제 응답: 목록(licbyl·admbyl)은 6자리 `별표번호`(4+가지 2) 하나, 상세는 `별표가지번호`가 따로다."""
+
+    @pytest.mark.parametrize("fields, expected", [
+        ({"별표번호": "000102"}, "별표1의2"),
+        ({"별표번호": "0001", "별표가지번호": "02"}, "별표1의2"),
+        ({"별표번호": "000100", "별표가지번호": "02"}, "별표1의2"),
+        ({"별표번호": "0011", "별표가지번호": "00"}, "별표11"),
+        ({"별표번호": "001104", "별표가지번호": ""}, "별표11의4"),
+    ])
+    def test_a_separate_branch_field_wins(self, fields, expected):
+        rows = [{"관련법령일련번호": "1", "별표종류": "별표", **fields}]
+        assert dict(annex_audit.listed_annexes(rows)["1"]) == {expected: 1}
+
+
+class TestUnmatchedLimit:
+    def test_unmatched_documents_have_their_own_limit(self, db, monkeypatch):
+        save_many_laws(db, monkeypatch, 25)
+        items, listed = many(25)
+        fetched = []
+
+        def fetch(target, doc_id):
+            fetched.append(doc_id)
+            return law_record()
+
+        report = start_run_report("law")
+        assert annex_audit.audit_skipped("law", items, db=db, fetch=fetch, get=list_api(listed)) == []
+        assert len(fetched) == annex_audit.MAX_UNMATCHED_DOCUMENTS == 10
+        assert (report.annex_counts["unmatched"], report.annex_counts["deferred_documents"]) == (10, 15)
+
+    def test_a_few_unmatched_documents_do_not_use_the_repair_limit(self, db, monkeypatch):
+        save_many_laws(db, monkeypatch, 6)
+        items, listed = many(6)
+        report = start_run_report("law")
+        annex_audit.audit_skipped("law", items, db=db, get=list_api(listed), max_documents=4,
+                                  fetch=lambda t, d: law_record() if d in ("100", "101", "102") else law_record(1))
+        assert (report.annex_counts["unmatched"], report.annex_counts["filled"]) == (3, 3)
+
+
+class TestCutShortIsReported:
+    def test_unreadable_upcoming_detail_is_counted_as_a_check_failure(self, db, monkeypatch):
+        save_law(monkeypatch, url=UPCOMING_URL, upcoming=True, effective="2099-12-31")
+        report = start_run_report("law")
+        failed = annex_audit.audit_skipped("law", [item(UPCOMING_URL, upcoming=True)], db=db,
+                                           fetch=lambda t, d: None, get=list_api(OTHER_LISTED))
+        assert failed == ["law:annex:doc:100-20991231"] and failed[0] in report.annex_failures
+        assert (report.annex_counts["upcoming_unreadable"], report.annex_counts["failed"],
+                report.annex_counts["checked"]) == (1, 0, 0)
+
+
 def paged_list_api(rows, broken=(), calls=None):
     """licbyl 목록 가짜: 쪽당 100행, broken 의 (부처, 쪽)은 실패한다. rows 는 1492000 소관이다."""
     def get(url, params=None, timeout=None):
@@ -487,8 +610,28 @@ class TestTimeLimit:
         monkeypatch.setenv(crawl.RUN_STARTED_AT_ENV, "1000")
         audit = Mock(return_value=[])
         monkeypatch.setattr(annex_audit, "audit_skipped", audit)
-        asyncio.run(crawl.check_skipped_annexes(get_scraper_config("law"), [item()]))
+        asyncio.run(crawl.check_skipped_annexes(get_scraper_config("law"), [item()], 9999.0))
         assert audit.call_args.kwargs == {"stop_at": 1000 + 110 * 60}
+
+    def test_manual_run_counts_the_deadline_from_the_scraper_start(self, monkeypatch):
+        """일일 실행 시작 시각이 없으면 대조 시작이 아니라 수집기 시작부터 센다."""
+        import crawl
+        monkeypatch.delenv(crawl.RUN_STARTED_AT_ENV, raising=False)
+        now = [5000.0]
+        monkeypatch.setattr(crawl.time, "time", lambda: now[0])
+
+        async def fetch_urls(start_url, max_pages_arg):
+            now[0] += 3000  # 목록 수집에 걸린 시간
+            return [item()]
+
+        modules = {"scripts.law.logic.list_scraper": Mock(fetch_urls=fetch_urls),
+                   "scripts.law.logic.scraper": Mock()}
+        audit = Mock(return_value=[])
+        with patch.object(crawl, "import_module", side_effect=modules.__getitem__), \
+                patch.object(crawl, "get_crawled_effective_dates", return_value={LAW_URL: "2026-01-01"}), \
+                patch.object(annex_audit, "audit_skipped", audit):
+            asyncio.run(crawl.run_single_scraper("law", 1, None, "update"))
+        assert audit.call_args.kwargs == {"stop_at": 5000 + 110 * 60}
 
 
 class TestArticleIndex:
@@ -588,10 +731,21 @@ class TestReports:
         assert "수집 중 추출 실패 별표 2" in text
 
     @pytest.mark.parametrize("key, label", [("list_page_failed", "목록 쪽 실패 1"),
-                                            ("check_skipped", "시간 부족으로 대조 건너뜀 1")])
+                                            ("check_skipped", "시간 부족으로 대조 건너뜀 1"),
+                                            ("unchecked", "시간 부족 미대조 1"),
+                                            ("upcoming_unreadable", "시행 예정본 상세 실패 문서 1")])
     def test_partial_or_skipped_audit_is_a_warning(self, key, label):
         embed = self.message({"law": {"status": "success", "total_urls": 1, "skipped": 1, "annex": {key: 1}}})
         assert "[WARN]" in embed["footer"]["text"] and label in embed["description"]
+
+    @pytest.mark.parametrize("key, label", [("unchecked", "별표 미대조 3"),
+                                            ("upcoming_unreadable", "별표 시행 예정 상세 실패 3")])
+    def test_batch_summary_shows_an_audit_that_was_cut_short(self, key, label):
+        from scripts.report.batch_result import build_batch_result
+        result, _ = build_batch_result(
+            {"law": {"status": "success", "total_urls": 1, "annex": {key: 3}}}, missing_attempt=False,
+            last_crawl_exit_code=0, refresh_exit_code=0, attempts=1, duration_minutes=1)
+        assert label in result["summary"] and result["failed"] == 0
 
     def test_batch_summary_shows_annex_numbers_without_counting_them_failed(self):
         from scripts.report.batch_result import build_batch_result

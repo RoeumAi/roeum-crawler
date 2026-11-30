@@ -79,6 +79,23 @@ def describe_scraper(name: str, result: dict | None, under_maintenance: bool = F
     return f"✅ {name}: 변경 없음 (건너뜀 {skipped:,})", "unchanged"
 
 
+def annex_lines(scrapers: dict) -> list[str]:
+    """법령·행정규칙 별표 줄. 대조했으면 빠진 것이 없어도 보여 대조가 돌았는지 알 수 있게 한다."""
+    lines = []
+    for key, result in scrapers.items():
+        counts = result.get("annex") or {}
+        if not counts:
+            continue
+        name = SCRAPERS[key].display_name if key in SCRAPERS else key
+        parts = [f"대조 {_n(counts, 'checked'):,}건", f"누락 {_n(counts, 'missing'):,}"]
+        parts += [f"{label} {_n(counts, count_key):,}" for count_key, label in (
+            ("filled", "채움"), ("failed", "채우기 실패 문서"), ("deferred_documents", "다음 실행 문서"),
+            ("extract_failed", "수집 중 추출 실패 문서"), ("partial", "일부 쪽 미판독"),
+            ("table_restored", "표 복원"), ("table_held", "표 복원 보류")) if _n(counts, count_key)]
+        lines.append(f"📎 {name} 별표: {' · '.join(parts)}")
+    return lines
+
+
 def failure_reasons(scrapers: dict) -> dict[str, int]:
     """원인별 실패 건수. 원인을 모르는 문서 실패는 '기타 저장 실패'로 센다."""
     totals: dict[str, int] = {}
@@ -180,6 +197,9 @@ def build_message(
         when += f" · {cause} {attempts - 1}회 재시도"
     lines = [when, ""]
     lines += [line for _, _, line, _, _ in rows]
+    annex = annex_lines(scrapers)
+    if annex:
+        lines += ["", *annex]
 
     reasons = failure_reasons(scrapers)
     if errors or reasons or listing:

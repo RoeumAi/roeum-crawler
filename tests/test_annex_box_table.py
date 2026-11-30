@@ -1,0 +1,163 @@
+"""법령 API 선 그림 표 파서·깨진 표 판정·복원 조건. 고정 자료는 법령 API `별표내용`을 일부 자른 것이다."""
+from pathlib import Path
+
+import pytest
+
+from scripts.core import annex_box_table as box
+from scripts.utils.document_blocks import blocks_markdown
+
+FIXTURES = Path(__file__).parent / "fixtures" / "annex"
+LSA7 = (FIXTURES / "lsa_annex7_excerpt.txt").read_text(encoding="utf-8")
+OSH35 = (FIXTURES / "osh_annex35_excerpt.txt").read_text(encoding="utf-8")
+
+
+def table_rows(layout_text):
+    """첫 표를 [[칸 글(합친 칸은 첫 자리에만)]] 로."""
+    cells = next(b for b in box.layout_blocks(layout_text) if b["kind"] == "table")["cells"]
+    rows = max(c["row"] + c["row_span"] for c in cells)
+    columns = max(c["column"] + c["column_span"] for c in cells)
+    grid = [[""] * columns for _ in range(rows)]
+    for cell in cells:
+        grid[cell["row"]][cell["column"]] = cell["text"]
+    return grid, cells
+
+
+def row_starting(grid, prefix, column=0):
+    return next(row for row in grid if row[column].startswith(prefix))
+
+
+class TestBoxTable:
+    def test_header_cells_keep_spans(self):
+        grid, cells = table_rows(LSA7)
+        header = {(c["row"], c["column"]): (c["row_span"], c["column_span"], c["text"]) for c in cells if c["row"] < 2}
+        assert header[(0, 0)] == (2, 1, "위반행위")
+        assert header[(0, 2)] == (1, 3, "과태료 금액(단위: 만원)")
+        assert grid[1][2:] == ["1차위반", "2차위반", "3차 이상 위반"]
+
+    @pytest.mark.parametrize("prefix, amounts", [
+        ("1) 보고 또는 출석을", ["50", "100", "200"]),
+        ("2) 거짓된 보고를", ["300", "300", "300"]),
+        ("나. 법 제14조에", ["30", "50", "100"]),
+        ("1) 사용자가 한 사람에게", ["500", "1000", "1000"]),
+        ("3) 사용자의 친족인", ["200", "500", "1000"]),
+    ])
+    def test_penalty_amounts_stay_with_their_item(self, prefix, amounts):
+        grid, _ = table_rows(LSA7)
+        assert row_starting(grid, prefix)[2:] == amounts
+
+    def test_item_without_amount_keeps_empty_cells_and_basis(self):
+        grid, _ = table_rows(LSA7)
+        parent = row_starting(grid, "가. 법 제13조")
+        assert parent[1].replace(" ", "") == "법제116조제2항제1호"
+        assert parent[2:] == ["", "", ""]
+
+    def test_sub_items_in_a_detail_column_split_only_that_side(self):
+        grid, cells = table_rows(OSH35)
+        parent = next(c for c in cells if c["text"].startswith("마. 법 제17조"))
+        assert parent["row_span"] == 6  # 위반행위 칸은 합친 채로 둔다
+        details = {row[2][:2]: row[3:] for row in grid[parent["row"]:parent["row"] + 6]}
+        assert details == {"1)": ["500"] * 3, "2)": ["300", "400", "500"], "3)": ["500"] * 3,
+                           "4)": ["300", "400", "500"], "5)": ["500"] * 3, "6)": ["300", "400", "500"]}
+
+    def test_no_character_is_lost_and_no_number_is_glued(self):
+        for text in (LSA7, OSH35):
+            blocks = box.layout_blocks(text)
+            assert not box.lost_characters(text, blocks)
+            assert not box.invented_numbers(text, blocks)
+
+    def test_wrapped_word_uses_reference_spacing(self):
+        assert box.joint("출석을 하지 않은 경", "우", 1, "그런 경우에는 경우") == ""
+        assert box.joint("요구가 있는", "경우에", 2, "있는 경우 있는 경우") == " "
+        assert box.joint("91-08-7,", "584-84-9", 8, "") == " "
+        assert box.joint("1,", "000만원", 3, "") == ""
+
+    def test_code_table_is_one_row_per_line(self):
+        grid, _ = table_rows("┌───┬────┐\n│코드  │직종    │\n├───┼────┤\n"
+                             "│111   │임원    │\n│112   │관리자  │\n│      │(소계)  │\n└───┴────┘")
+        assert [row[0] for row in grid[1:]] == ["111", "112"]
+        assert grid[2][1].replace(" ", "") == "관리자(소계)"
+
+    def test_amounts_that_cannot_be_separated_are_refused(self):
+        text = ("┌────┬───┐\n│행위    │금액  │\n├────┼───┤\n"
+                "│어떤    │100   │\n│행위    │200   │\n└────┴───┘")
+        with pytest.raises(box.BoxTableError, match="겹침"):
+            box.layout_blocks(text)
+
+    def test_misaligned_drawing_is_refused(self):
+        with pytest.raises(box.BoxTableError):
+            box.layout_blocks("┌───┬───┐\n│접수  │?│결재│\n└───┴───┘")
+
+    def test_unclosed_table_is_refused(self):
+        with pytest.raises(box.BoxTableError):
+            box.layout_blocks("┌───┐\n│가    │")
+
+
+def cell(row, column, text, row_span=1, column_span=1):
+    return {"row": row, "column": column, "row_span": row_span, "column_span": column_span, "text": text}
+
+
+HEADER_ONLY = {"kind": "table", "source_pages": [2], "cells": [
+    cell(0, 0, "위반행위", 2), cell(0, 1, "근거 법조문", 2), cell(0, 2, "과태료 금액(단위: 만원)", 1, 3),
+    cell(1, 2, "1차 위반"), cell(1, 3, "2차 위반"), cell(1, 4, "3차 이상 위반")]}
+
+
+def paragraph(text):
+    return {"kind": "text", "text": text, "role": "paragraph", "source_pages": [2]}
+
+
+def broken_pdf():
+    """PDF 추출이 머리글만 표로 만들고 본문 칸을 섞은 모양."""
+    blocks = [HEADER_ONLY,
+              paragraph("가. 법 제13조에 따른 요구가 있는 법 제116조 경우에 1) 보고 50 100 200 2) 거짓 300 300 300"),
+              paragraph("나. 법 제14조에 따른 게시 법 제116조 30 50 100 타. 500 1000 1000 300 200 500")]
+    numbers = " ".join(sorted(box.numbers_of(LSA7).elements()))
+    content = blocks_markdown(blocks) + "\n\n" + " ".join(
+        line.strip() for line in LSA7.splitlines() if not line.strip().startswith(("┌", "├", "└", "│"))) + " " + numbers
+    return content + "\n\n" + "본문" * 100, blocks
+
+
+class TestBrokenDetection:
+    def test_header_only_table_followed_by_paragraphs_is_broken(self):
+        assert box.is_broken_table(broken_pdf()[1], box.layout_blocks(LSA7))
+
+    def test_complete_table_is_not_broken(self):
+        layout = box.layout_blocks(LSA7)
+        assert not box.is_broken_table(layout, layout)
+
+    def test_header_only_table_without_following_paragraphs_is_not_broken(self):
+        assert not box.is_broken_table([HEADER_ONLY, paragraph("비고")], box.layout_blocks(LSA7))
+
+    def test_header_only_table_is_fine_when_other_tables_hold_the_content(self):
+        layout = box.layout_blocks(LSA7)
+        blocks = [HEADER_ONLY, paragraph("가"), paragraph("나"), *[b for b in layout if b["kind"] == "table"]]
+        assert not box.is_broken_table(blocks, layout)
+
+
+class TestRestore:
+    def test_broken_table_is_restored_from_layout(self):
+        content, blocks = broken_pdf()
+        result = box.restore_broken_table(content[:1500], blocks, LSA7)
+        assert result.status == box.RESTORED, result.reason
+        assert "| 1) 보고 또는 출석을 하지 않은 경우 |  | 50 | 100 | 200 |" in result.content
+        assert any(b["kind"] == "table" and len(b["cells"]) > 20 for b in result.blocks)
+
+    def test_good_pdf_table_is_left_alone(self):
+        layout = box.layout_blocks(LSA7)
+        assert box.restore_broken_table(blocks_markdown(layout), layout, LSA7).status == box.NOT_BROKEN
+
+    def test_no_drawing_is_not_broken(self):
+        assert box.restore_broken_table("본문", broken_pdf()[1], "표 없는 글").status == box.NOT_BROKEN
+
+    def test_unreadable_drawing_with_suspicious_blocks_is_held(self):
+        content, blocks = broken_pdf()
+        assert box.restore_broken_table(content, blocks, "┌────┐\n│접수 ?│\n└────┘").status == box.HELD
+
+    def test_image_description_is_not_thrown_away(self):
+        content, blocks = broken_pdf()
+        image = {"kind": "image", "text": "그림", "source_pages": [3]}
+        assert box.restore_broken_table(content[:1500], [*blocks, image], LSA7).status == box.HELD
+
+    def test_much_shorter_layout_is_held(self):
+        content, blocks = broken_pdf()
+        result = box.restore_broken_table(content + "이유 " * 3000, blocks, LSA7)
+        assert (result.status, "짧음" in result.reason) == (box.HELD, True)

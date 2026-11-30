@@ -21,6 +21,8 @@ EXIT_OK = 0
 EXIT_FATAL = 1
 EXIT_LISTING_FAILURE = 2
 MAX_FAILED_TARGETS = 50
+ANNEX_SUMMARY = (("missing", "누락"), ("filled", "채움"), ("failed", "실패"),
+                 ("extract_failed", "추출 실패"), ("table_held", "표 복원 보류"))
 
 NAMES = {
     'law': '법령', 'adrule': '행정규칙', 'case': '판례',
@@ -66,6 +68,15 @@ def retry_scrapers(attempt: dict | None) -> list[str]:
     if not attempt:
         return []
     return [name for name, result in (attempt.get("scrapers") or {}).items() if is_listing_failure(result)]
+
+
+def annex_totals(scrapers: dict) -> dict[str, int]:
+    """법령·행정규칙의 별표 건수를 합친다(crawl.py 결과의 annex 칸)."""
+    totals: dict[str, int] = {}
+    for result in scrapers.values():
+        for key, count in (result.get("annex") or {}).items():
+            totals[key] = totals.get(key, 0) + int(count)
+    return totals
 
 
 def build_batch_result(
@@ -118,6 +129,10 @@ def build_batch_result(
     summary = " · ".join(parts)
     if detail:
         summary += f" ({', '.join(detail)})"
+    annex = annex_totals(scrapers)
+    annex_parts = [f"{label} {annex[key]:,}" for key, label in ANNEX_SUMMARY if annex.get(key)]
+    if annex_parts:
+        summary += f" · 별표 {' '.join(annex_parts)}"
     summary += f" · 시도 {attempts}회 · {duration_minutes}분"
 
     return {

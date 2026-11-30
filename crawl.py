@@ -34,7 +34,7 @@ sys.path.insert(0, project_root)
 from scripts.core.config import (
     ENV, SCRAPERS, UPDATE_BY_DOC_ID, UPDATE_BY_EFFECTIVE_DATE, get_scraper_config, get_scraper_list,
 )
-from scripts.core.run_report import OTHER, classify_failure, note_reason, start_run_report, strip_oc
+from scripts.core.run_report import OTHER, classify_failure, note_reason, record_failure, start_run_report, strip_oc
 from scripts.report.batch_result import is_listing_failure
 
 
@@ -344,7 +344,7 @@ def failed_doc_target(url_item, result) -> str:
     return f"doc:{m.group(1)}" if m else f"url:{url_str}"
 
 
-def failed_documents(scraper_type: str, results: list, run_report) -> list[dict]:
+def failed_documents(scraper_type: str, results: list, run_report, extra_targets: list = ()) -> list[dict]:
     """실패 문서 목록(대상·문서명·원인·상세) — 일일 요약에 첨부 파일로 붙는다.
 
     목록 페이지 실패는 run_report.reasons, 문서 실패는 결과의 오류와 run_report.document_details(별표 등 원인을 아는 곳)를 합친다.
@@ -352,6 +352,10 @@ def failed_documents(scraper_type: str, results: list, run_report) -> list[dict]
     rows = []
     for target, reason in zip(run_report.failed_targets, run_report.reasons):
         rows.append({"target": target, "title": "", "reason": classify_failure(reason), "detail": reason})
+    for target in extra_targets:  # 별표 채우기 실패 — 설명은 document_details 에 있다
+        known = run_report.document_details.get(target) or {}
+        rows.append({"target": target, "title": known.get("title", ""), "reason": known.get("reason", ""),
+                     "detail": known.get("detail", "")})
     for r in results:
         if is_success_result(r):
             continue
@@ -363,6 +367,27 @@ def failed_documents(scraper_type: str, results: list, run_report) -> list[dict]
                      "reason": known.get("reason") or classify_failure(error),
                      "detail": known.get("detail") or str(error or "")[:500]})
     return rows
+
+
+async def check_skipped_annexes(config, items: list) -> list[str]:
+    """건너뛴 문서의 별표를 대조·채운다(scripts/core/annex_audit.py). 채우지 못한 대상을 돌려준다.
+
+    대조 자체가 실패해도 수집 결과는 남기고, 실패는 run_report 에 남겨 요약에 드러나게 한다.
+    """
+    if not config.annex_audit or not items:
+        return []
+    from scripts.core.annex_audit import audit_skipped
+    try:
+        return await asyncio.to_thread(audit_skipped, config.collection_name, items)
+    except Exception as e:  # noqa: BLE001 - 대조 실패가 수집 결과를 지우지 않게
+        print(f"❌ 별표 대조 오류: {type(e).__name__}: {e}")
+        record_failure("annex-audit", f"{type(e).__name__}: {e}")
+        return []
+
+
+def annex_result(run_report) -> dict:
+    """결과에 싣는 별표 건수. 대조도 별표 수집도 없었으면 칸을 만들지 않는다."""
+    return {"annex": dict(run_report.annex_counts)} if run_report.annex_counts else {}
 
 
 async def run_single_scraper(
@@ -446,7 +471,9 @@ async def run_single_scraper(
         # Step 1.5 (update 모드): 이미 크롤링된 URL 제거
         total_discovered = len(urls)
         skipped_count = 0
+        skipped_items: list = []
         if mode == "update":
+            discovered = urls
             # 필터 방식은 컬렉션 설정(config.update_strategy)이 정한다.
             # - 시행일자(law/adrule): 개정 여부를 정확히 판별한다.
             # - doc_id(나머지): 이미 있는 문서는 건너뛴다(내용 불변). 재수집 대상은 설정의 retry 필터가 뺀다.
@@ -465,18 +492,25 @@ async def run_single_scraper(
             else:
                 raise ValueError(f"update 모드 필터가 정의되지 않은 스크래퍼: {scraper_type}")
             skipped_count = total_discovered - len(urls)
+            kept = {id(item) for item in urls}
+            skipped_items = [item for item in discovered if id(item) not in kept]
             print(f"✅ Step 1.5 완료: {total_discovered}개 중 {len(urls)}개 신규/변경 크롤링 대상\n")
 
             if not urls:
                 print("ℹ️  신규/변경 항목이 없습니다. 건너뜁니다.")
+                annex_targets = await check_skipped_annexes(config, skipped_items)
+                failed_targets = list(run_report.failed_targets) + annex_targets
                 return {
                     "status": "success",
                     "total_urls": total_discovered,
                     "total_success": 0,
-                    "total_failed": len(listing_failed_targets),
+                    "total_failed": len(failed_targets),
                     "skipped": skipped_count,
-                    "failed_targets": listing_failed_targets,
+                    "failed_targets": failed_targets,
                     "failure_reasons": dict(run_report.reason_counts),
+                    **annex_result(run_report),
+                    **({"failed_documents": failed_documents(scraper_type, [], run_report, annex_targets)}
+                       if failed_targets != listing_failed_targets else {}),
                 }
 
         deferred_count = 0
@@ -543,17 +577,22 @@ async def run_single_scraper(
 
         print(f"\n✅ Step 2 완료: {success_count}개 성공, {no_change_count}개 변경없음, {failed_count}개 실패\n")
 
+        # 새 문서를 먼저 받고 나서 건너뛴 문서의 별표를 대조한다.
+        annex_targets = await check_skipped_annexes(config, skipped_items)
+        other_targets = list(run_report.failed_targets) + annex_targets
+
         return {
             "status": "success" if success_count + no_change_count > 0 or not results else "failed",
             "total_urls": total_discovered,
             "total_success": success_count,
             "total_no_change": no_change_count,
-            "total_failed": failed_count + len(listing_failed_targets),
+            "total_failed": failed_count + len(other_targets),
             "skipped": skipped_count,
             **({"deferred": deferred_count} if deferred_count else {}),
-            "failed_targets": listing_failed_targets + doc_failed_targets,
+            "failed_targets": other_targets + doc_failed_targets,
             "failure_reasons": dict(run_report.reason_counts),
-            "failed_documents": failed_documents(scraper_type, results, run_report),
+            "failed_documents": failed_documents(scraper_type, results, run_report, annex_targets),
+            **annex_result(run_report),
         }
 
     except Exception as e:

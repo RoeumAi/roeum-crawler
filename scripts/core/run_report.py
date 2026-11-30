@@ -41,6 +41,8 @@ class RunReport:
         self.reasons: List[str] = []
         # 원인 분류별 건수 — 일일 요약의 "실패 원인" 줄. 문서 실패는 원인을 아는 곳(별표 등)에서 note_reason 으로 센다.
         self.reason_counts: Counter = Counter()
+        # 별표 점검·수집 건수(누락·채움·실패·미판독·표 복원) — 일일 요약의 "별표" 줄과 배치 요약에 보인다.
+        self.annex_counts: Counter = Counter()
         # 실패 문서별 설명(대상 → 문서명·원인·상세) — 일일 요약에 붙이는 실패 문서 목록 파일에 쓴다.
         self.document_details: Dict[str, dict] = {}
         # 상세 페이지 재시도에 쓴 시간(초) — 스크래퍼 한 번 실행의 재시도 총량을 묶는 데 쓴다(call_with_retry 의 budgeted).
@@ -82,6 +84,13 @@ def record_failure(target: str, reason) -> None:
     report = _current.get()
     if report is not None:
         report.fail(target, str(reason))
+
+
+def note_annex(key: str, count: int = 1) -> None:
+    """별표 건수를 센다. 보고가 없으면(단독 실행) 무시한다."""
+    report = _current.get()
+    if report is not None and count:
+        report.annex_counts[key] += count
 
 
 def note_failed_document(target: str, title: str, reason: str, detail: str = "") -> None:

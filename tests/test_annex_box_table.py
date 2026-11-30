@@ -1,10 +1,14 @@
 """법령 API 선 그림 표 파서·깨진 표 판정·복원 조건. 고정 자료는 법령 API `별표내용`을 일부 자른 것이다."""
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from scripts.core import annex_box_table as box
+from scripts.core import lawgokr_annex
+from scripts.core.run_report import start_run_report
 from scripts.utils.document_blocks import blocks_markdown
+from scripts.utils.document_extraction import usable_document
 
 FIXTURES = Path(__file__).parent / "fixtures" / "annex"
 LSA7 = (FIXTURES / "lsa_annex7_excerpt.txt").read_text(encoding="utf-8")
@@ -151,6 +155,41 @@ class TestRestore:
     def test_unreadable_drawing_with_suspicious_blocks_is_held(self):
         content, blocks = broken_pdf()
         assert box.restore_broken_table(content, blocks, "┌────┐\n│접수 ?│\n└────┘").status == box.HELD
+
+    def test_good_pdf_table_does_not_even_parse_the_drawing(self, monkeypatch):
+        layout = box.layout_blocks(LSA7)
+        monkeypatch.setattr(box, "layout_blocks", lambda *a: pytest.fail("깨지지 않은 표는 파싱하지 않는다"))
+        assert box.restore_broken_table(blocks_markdown(layout), layout, LSA7).status == box.NOT_BROKEN
+        assert box.restore_broken_table("본문", [], "┌────┐\n└────┘").status == box.NOT_BROKEN
+
+    def test_drawing_without_cells_does_not_raise(self):
+        """칸이 하나도 안 나오는 선 그림(max() of empty)."""
+        content, blocks = broken_pdf()
+        assert box.restore_broken_table(content, blocks, "┌────┐\n└────┘").status == box.HELD
+
+    @pytest.mark.parametrize("error", [ValueError("empty"), IndexError("range"), KeyError("row")])
+    def test_unexpected_parser_error_is_held_and_logged(self, monkeypatch, caplog, error):
+        content, blocks = broken_pdf()
+        monkeypatch.setattr(box, "layout_blocks", Mock(side_effect=error))
+        result = box.restore_broken_table(content, blocks, LSA7)
+        assert result.status == box.HELD and type(error).__name__ in result.reason
+        assert any(record.exc_info for record in caplog.records)
+
+    def test_parser_error_does_not_fail_annex_collection(self, monkeypatch):
+        content, blocks = broken_pdf()
+        monkeypatch.setattr(box, "layout_blocks", Mock(side_effect=IndexError("range")))
+        monkeypatch.setattr(lawgokr_annex.requests, "get",
+                            lambda *a, **k: Mock(content=b"%PDF", raise_for_status=Mock()))
+        report = start_run_report("law")
+        record = {"법령": {"별표": {"별표단위": [{"별표번호": "0007", "별표구분": "별표", "별표제목": "과태료",
+                                            "별표서식PDF파일링크": "/a.pdf", "별표내용": LSA7}]}}}
+        extracted = {"is_success": True, "extraction_status": "complete", "full_text": content,
+                     "structured_text": content, "document_blocks": blocks}
+        articles, failures = lawgokr_annex.collect_annex_articles(
+            "law", record, Mock(), extract=lambda data, name: extracted)
+        assert failures == 0 and articles[0]["content"] == usable_document(extracted)["structured_text"].strip()
+        assert articles[0]["annex"]["document_blocks"] == blocks
+        assert report.annex_counts["table_held"] == 1
 
     def test_image_description_is_not_thrown_away(self):
         content, blocks = broken_pdf()

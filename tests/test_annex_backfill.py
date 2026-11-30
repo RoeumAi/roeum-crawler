@@ -124,6 +124,30 @@ def test_long_annex_search_parts_are_rebuilt(db, tmp_path, monkeypatch):
     assert all(d["metadata"]["is_searchable"] is False for d in retired)
 
 
+def test_annex_that_stops_being_split_loses_the_old_part_count(db, tmp_path, monkeypatch):
+    monkeypatch.setattr("scripts.core.annex_search_chunks.MAX_PASSAGE_CHARS", 900)
+    old_rows = search_documents(copy.deepcopy(db["law"].docs[1]))
+    parts = [dict(child, _id=index) for index, child in enumerate(old_rows[1:], 10)]
+    db["law"].docs = [db["law"].docs[0], dict(old_rows[0], _id=2), *parts]
+    assert canonical(db)["metadata"]["search_part_count"] == len(parts) > 0
+    # 복원한 본문은 나눌 길이가 아니다
+    monkeypatch.setattr("scripts.core.annex_search_chunks.MAX_PASSAGE_CHARS", 100_000)
+    totals, _ = run(db, only="tables", apply=True, backup=str(tmp_path / "a.jsonl"))
+    head = canonical(db)
+    assert totals["restored"] == 1 and head["metadata"]["search_parent"] is False
+    assert "search_part_count" not in head["metadata"] and head["metadata"]["is_searchable"] is True
+    assert not [d for d in db["law"].docs if d["metadata"].get("search_only") and d["metadata"]["is_active"]]
+
+
+def test_plan_uses_the_same_missing_rule_as_the_repair(db):
+    """순번이 다른 별표에 붙어 저장돼도 개수가 맞으면 빠진 것이 아니고, 모자라면 모자란 만큼만 넣는다."""
+    from scripts.core.annex_audit import absent_annexes
+    annexes = lawgokr_annex.annexes_from_units([unit(0), unit(0)])
+    assert absent_annexes(annexes, {"별표", "별표-2"}) == []
+    assert [a.article_number for a in absent_annexes(annexes, {"별표-2"})] == ["별표"]
+    assert [a.article_number for a in absent_annexes(annexes, {"별표"})] == ["별표-2"]
+
+
 def test_apply_fills_missing_annex(db, tmp_path, monkeypatch):
     text = "새 별표"
     monkeypatch.setattr(lawgokr_annex, "call_extract_text", lambda content, name: {

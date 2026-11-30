@@ -21,7 +21,9 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from scripts.core.annex_audit import KINDS, document_seq, repair_document, stored_documents  # noqa: E402
+from scripts.core.annex_audit import (  # noqa: E402
+    KINDS, absent_annexes, document_seq, repair_document, stored_documents,
+)
 from scripts.core.annex_box_table import HELD, RESTORED, TableRestore, restore_broken_table  # noqa: E402
 from scripts.core.annex_search_chunks import search_documents  # noqa: E402
 from scripts.core.database.source_versioning import enrich_source_document  # noqa: E402
@@ -79,7 +81,7 @@ def plan_document(collection, kind, document, record: Optional[dict], only: str)
     annexes = kind.annexes(record)
     stored = document.annex_numbers
     if only in ("all", "missing"):
-        plan.missing = [(a.article_number, a.file_name) for a in annexes if a.article_number not in stored]
+        plan.missing = [(a.article_number, a.file_name) for a in absent_annexes(annexes, stored)]
     if only in ("all", "tables") and stored:
         layouts = {a.article_number: a.layout for a in annexes}
         reference = record_reference_text(record)
@@ -105,6 +107,8 @@ def restored_rows(parent: dict, result: TableRestore, collection_name: str) -> l
                "metadata": {**parent["metadata"], "document_blocks": result.blocks,
                             "extraction_quality": {**(parent["metadata"].get("extraction_quality") or {}),
                                                    **TABLE_RESTORED_QUALITY}}}
+    # 조각 수는 나눌 때만 다시 적힌다. 짧아져 검색 대표가 아니게 된 행에 옛 값이 남지 않게 먼저 뺀다.
+    updated["metadata"].pop("search_part_count", None)
     rows = search_documents(updated)
     if bool(rows[0]["metadata"].get("search_parent")) == bool(parent["metadata"].get("search_parent")):
         # 검색 대표 여부가 그대로면 저장된 값을 지킨다(임베딩 작업이 바꿨을 수 있다).
@@ -114,12 +118,15 @@ def restored_rows(parent: dict, result: TableRestore, collection_name: str) -> l
 
 
 def parent_update(row: dict) -> dict:
+    """대표 행에 적용할 update_one 의 갱신 문서."""
     update = {key: row[key] for key in ("content", "content_hash", "source_version_id")}
     for key in ("document_blocks", "extraction_quality", "search_parent", "search_recipe", "search_part_count",
                 "is_searchable"):
         if key in row["metadata"]:
             update[f"metadata.{key}"] = row["metadata"][key]
-    return update
+    if "search_part_count" not in row["metadata"]:
+        return {"$set": update, "$unset": {"metadata.search_part_count": ""}}
+    return {"$set": update}
 
 
 def new_child(row: dict) -> dict:
@@ -143,7 +150,7 @@ def apply_restore(repo, parent: dict, result: TableRestore) -> dict:
             repo.upsert_with_change_detection(new_child(child))
             counts["inserted"] += 1
     repo.retire_annex_search_parts(new_parent["chunk_id"], [child["chunk_id"] for child in children])
-    repo.collection.update_one({"_id": parent["_id"]}, {"$set": parent_update(new_parent)})
+    repo.collection.update_one({"_id": parent["_id"]}, parent_update(new_parent))
     return counts
 
 
@@ -214,6 +221,8 @@ def run(db, collections: list, *, only: str = "all", doc_ids: Optional[set] = No
                 outcome = repair_document(repo, kind, plan.document, plan.record, extract=extract)
                 totals["filled"] += len(outcome.filled)
                 totals["failed"] += len(outcome.failures)
+                if outcome.unmatched:
+                    out("  ! 번호 불일치: 상세 응답에는 빠진 별표가 없음")
                 for reason, detail in outcome.failures:
                     out(f"  ! 채우기 실패: {reason} — {detail}")
     if backup_file:

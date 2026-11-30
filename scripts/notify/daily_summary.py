@@ -89,7 +89,9 @@ def annex_lines(scrapers: dict) -> list[str]:
         name = SCRAPERS[key].display_name if key in SCRAPERS else key
         parts = [f"대조 {_n(counts, 'checked'):,}건", f"누락 {_n(counts, 'missing'):,}"]
         parts += [f"{label} {_n(counts, count_key):,}" for count_key, label in (
-            ("filled", "채움"), ("failed", "채우기 실패 문서"), ("deferred_documents", "다음 실행 문서"),
+            ("filled", "채움"), ("check_failed", "대조 실패"), ("failed", "채우기 실패 문서"),
+            ("deferred_documents", "다음 실행 문서"), ("unmatched", "목록·상세 번호 불일치 문서"),
+            ("unlisted", "목록에 없어 판단 안 함"), ("no_seq", "문서 번호 없음"), ("unchecked", "시간 부족 미대조"),
             ("extract_failed", "수집 중 추출 실패 문서"), ("partial", "일부 쪽 미판독"),
             ("table_restored", "표 복원"), ("table_held", "표 복원 보류")) if _n(counts, count_key)]
         lines.append(f"📎 {name} 별표: {' · '.join(parts)}")
@@ -149,8 +151,9 @@ def build_message(
 ) -> dict:
     """Discord 웹훅 payload(embed 한 장).
 
-    심각도: 크롤러·재계산 비정상 종료나 문서 실패 → ERROR, 외부 수집원 목록 실패나 남은 문서를 한 건도 처리 못 함 → WARN,
-    그 외 INFO.
+    심각도: 크롤러·재계산 비정상 종료나 문서 실패 → ERROR, 외부 수집원 목록 실패, 남은 문서를 한 건도 처리 못 함,
+    별표 대조 자체를 못 함 → WARN, 그 외 INFO. 문서별 별표 채우기 실패는 심각도를 올리지 않고 📎 별표 줄과
+    첨부 파일에 보인다.
     lawgokr_maintenance: law.go.kr 점검 시간(점검 중일 때만). law.go.kr 자료의 목록 실패를 점검으로 적는다.
     """
     hours, mins = divmod(duration_min, 60)
@@ -170,6 +173,7 @@ def build_message(
     partial = [name for *_, state, name in rows if state == "partial"]
     listing = [name for *_, state, name in rows if state == "listing"]
     stalled = any(state == "stalled" for *_, state, _name in rows)
+    annex_unchecked = any(_n(r.get("annex") or {}, "check_failed") for r in scrapers.values())
     listing_maintenance = [name for name in listing if name in maintenance_names]
     listing_other = [name for name in listing if name not in maintenance_names]
 
@@ -188,6 +192,8 @@ def build_message(
         status = "법제처 점검" if listing_maintenance else "수집원 일시 오류"
     elif stalled:
         severity, status, icon = "WARN", "처리 못 한 자료 있음", "⚠️"
+    elif annex_unchecked:
+        severity, status, icon = "WARN", "별표 대조 못 함", "⚠️"
     else:
         severity, status, icon = "INFO", "성공", "✅"
 
@@ -202,6 +208,8 @@ def build_message(
         lines += ["", *annex]
 
     reasons = failure_reasons(scrapers)
+    failed_count = len(failed_document_rows(scrapers))
+    attachment_line = f"📎 실패 문서 {failed_count:,}건의 문서명·원인·상세는 첨부 파일에 있습니다."
     if errors or reasons or listing:
         lines += ["", "**실패 원인**"]
         lines += [f"• {e}" for e in errors]
@@ -221,10 +229,11 @@ def build_message(
             lines.append("점검이 끝난 뒤 다음 실행에서 다시 받습니다.")
         if reasons or listing_other:
             lines.append("실패한 문서는 다음 실행에서 다시 시도합니다.")
-        failed_count = len(failed_document_rows(scrapers))
         if failed_count:
-            lines.append(f"📎 실패 문서 {failed_count:,}건의 문서명·원인·상세는 첨부 파일에 있습니다.")
+            lines.append(attachment_line)
         lines.append(f"로그: {log_location}")
+    elif failed_count:  # 별표 실패만 있는 날 — 실패 원인 묶음 없이 첨부와 로그 위치를 알린다
+        lines += ["", attachment_line, f"로그: {log_location}"]
 
     lines += ["", f"🔢 전체 업데이트 {total_updated:,}건 · 변경없음 {total_no_change:,}건"]
 

@@ -110,7 +110,7 @@ python3 manual.py pdf-reparse --include-complete --apply     # complete 였던 �
 `law`·`adrule` 활성 문서 전부(일일 목록에 없는 타 부처 문서 포함)를 상세 API 와 대조한다. 문서마다 API 1번(약 640번, 15~20분).
 
 - 빠진 별표: 일일 대조와 같은 경로로 별표 행만 새로 넣는다. 추출 서버가 필요하므로 ECS 태스크로 돌린다.
-- 깨진 표: 저장된 별표 행의 본문·`content_hash`·`source_version_id`·`metadata.document_blocks`·`extraction_quality` 만 제자리에서 바꾼다(`is_active`·`is_upcoming`·`version`·`previous_version_id`·`update_summary`·`updated_at`·임베딩 칸은 그대로). 야간 임베딩 작업은 `content_hash` 가 `embedding_hash` 와 달라진 행을 다시 임베딩한다. 긴 별표는 검색 조각을 새 본문으로 다시 나눈다. 추출 서버가 필요 없어 로컬에서 돌릴 수 있고, `--backup` 파일(바꾸기 전 행, 벡터 포함)이 필수다.
+- 깨진 표: 저장된 별표 행의 본문·`content_hash`·`source_version_id`·`metadata.document_blocks`·`extraction_quality` 만 제자리에서 바꾼다(`is_active`·`is_upcoming`·`version`·`previous_version_id`·`update_summary`·`updated_at`·임베딩 칸은 그대로). 야간 임베딩 작업은 `content_hash` 가 `embedding_hash` 와 달라진 행을 다시 임베딩한다. 긴 별표는 검색 조각을 새 본문으로 다시 나누고, 짧아져 더 나누지 않으면 `metadata.search_part_count` 를 지운다. 추출 서버가 필요 없어 로컬에서 돌릴 수 있고, `--backup` 파일(바꾸기 전 행, 벡터 포함)이 필수다.
 - 반영하면 공개 법률 페이지 갱신 신호(`LEGALDB_DISPATCH_TOKEN`)를 보낸다. 토큰이 없으면 건너뛰었다고 출력하며, 다음 일일 실행이 같은 신호를 보낸다.
 - 표를 고친 뒤 다음 일일 실행의 시행 버전 재계산이 시행 예정본의 신구 대비(`update_summary`)를 새 본문으로 다시 만든다. 현행본과 예정본을 함께 고쳐야 가짜 '개정'이 생기지 않는다(문서를 고르지 않으면 함께 고쳐진다).
 
@@ -148,5 +148,5 @@ python3 manual.py fix:annex --only missing --apply                 # ECS run-tas
 | 일일 수집 중 문서 파싱 실패 | 일일 요약 `[ERROR]`·배치 관리 PARTIAL, `failedTargets` | 다음 실행이 자동으로 다시 시도한다(신규는 DB에 없어서, 법령·행정규칙 일부 저장은 `metadata.save_incomplete`, 판정·조정 첨부는 `pdf_retry_needed`, 본문 없이 메타데이터만 남은 문서는 매일 재확인). 같은 문서가 며칠째 실패하면 `scrape:<종류> <URL> --no-db`로 원인을 본다 |
 | 수동으로 넣은 PDF가 일부 페이지만 읽힘 | `metadata.pdf_extraction_status=partial`, `pdf_retry_needed=true` | `pdf-reparse`로 지금 파서로 다시 읽는다(미리 보기 → `--apply`). 그래도 partial 이면 스캔 상태가 나쁜 원본이다 → 원본 파일을 다시 구하거나 그대로 둔다(읽은 부분은 검색됨) |
 | 별표·첨부를 못 읽음 | 문서 실패 + `save_incomplete` | 다음 실행이 다시 받는다. 계속 실패하면 Open API 응답(`target=law&MST=` / `target=admrul&ID=`)의 별표 링크를 확인 |
-| 법령·행정규칙 별표가 없음 | 일일 요약 `📎 별표` 줄의 누락·실패 | 일일 실행이 대조해 채운다. 타 부처 문서는 `fix:annex` |
+| 법령·행정규칙 별표가 없음 | 일일 요약 `📎 별표` 줄의 누락·채우기 실패·번호 불일치(첨부 파일에 실패 원인) | 일일 실행이 대조해 채운다. 타 부처 문서는 `fix:annex` |
 | 파서 자체 문제(표가 깨짐 등) | 사람이 화면에서 발견 | chat_generation 파서 담당자에게 원본 파일과 함께 전달. 고쳐진 뒤 `pdf-reparse --include-complete`(수동 PDF) 또는 해당 문서에 `save_incomplete` 표시(크롤링 문서) |

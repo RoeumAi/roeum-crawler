@@ -5,13 +5,17 @@ PDF 추출은 과태료 부과기준처럼 가로선이 없는 긴 표를 머리
 열을 정확히 나눌 수 있다. 선 그림이 어긋난 곳(깨진 글자가 섞인 흐름도 등)은 BoxTableError 로 포기한다.
 
 폭 규칙: ASCII 는 1칸, 그 밖(한글·괄호 기호·선 문자)은 2칸.
+(restore_broken_table 만 예상 밖 오류를 로그에 남긴다.)
 """
+import logging
 import re
 from collections import Counter
 from dataclasses import dataclass
 from typing import Optional
 
 from scripts.utils.document_blocks import blocks_markdown
+
+logger = logging.getLogger(__name__)
 
 BOX_FIRST, BOX_LAST = "─", "╿"
 HORIZONTAL = set("─━┄┅┈┉╌╍═")
@@ -521,6 +525,10 @@ class TableRestore:
 def restore_broken_table(content: str, blocks: list, layout_text: str, reference_text: str = "") -> TableRestore:
     """PDF 추출 결과(content·blocks)의 표가 깨졌으면 API 선 그림(layout_text)으로 다시 만든다.
 
+    PDF 표가 깨진 모양(머리글만 있는 표 뒤에 문단)이 아니면 선 그림을 읽지 않고 NOT_BROKEN 이다.
+    복원은 덤이라 여기서 난 예외는 올리지 않는다 — 올리면 잘 읽힌 별표까지 수집 실패가 된다. HELD 로 돌려주고
+    원인을 로그에 남긴다.
+
     다음을 모두 확인해야 복원한다. 하나라도 어긋나면 HELD(PDF 결과 유지)다.
     - 선 그림을 칸으로 확정했고, 원문 글자가 하나도 빠지거나 늘지 않았다.
     - 줄을 이으며 새로 생긴 숫자는 따로 읽은 PDF 본문에도 있다(금액이 서로 붙지 않았다).
@@ -528,11 +536,20 @@ def restore_broken_table(content: str, blocks: list, layout_text: str, reference
     """
     if not any(line.strip()[:1] in TOP_LEFT for line in str(layout_text or "").splitlines() if line.strip()):
         return TableRestore(NOT_BROKEN)
-    suspicious = bool(headeronly_tables(blocks))
+    try:
+        if not headeronly_tables(blocks):
+            return TableRestore(NOT_BROKEN)
+        return _restore_suspicious_table(content, blocks, layout_text, reference_text)
+    except Exception as error:  # noqa: BLE001 - 복원 실패가 별표 수집을 실패시키지 않게
+        logger.exception("깨진 표 복원 중 예상 밖 오류 — PDF 결과를 둔다")
+        return TableRestore(HELD, f"복원 중 오류: {type(error).__name__}: {error}")
+
+
+def _restore_suspicious_table(content: str, blocks: list, layout_text: str, reference_text: str) -> TableRestore:
     try:
         layout = layout_blocks(layout_text, f"{reference_text}\n{content}")
     except BoxTableError as error:
-        return TableRestore(HELD, f"선 그림을 읽지 못함: {error}") if suspicious else TableRestore(NOT_BROKEN)
+        return TableRestore(HELD, f"선 그림을 읽지 못함: {error}")
     if not is_broken_table(blocks, layout):
         return TableRestore(NOT_BROKEN)
     if lost_characters(layout_text, layout):

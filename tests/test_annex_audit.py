@@ -1,6 +1,7 @@
 """별표 대조·채우기: 건너뛴 문서의 별표 목록을 저장 행과 맞춰 보고 빠진 별표만 넣는다(가짜 DB·가짜 API)."""
 import asyncio
 import copy
+from datetime import date, timedelta
 from unittest.mock import Mock, patch
 
 import pytest
@@ -76,6 +77,33 @@ def item(url=LAW_URL, upcoming=False):
     return {"url": url, "effective": "20260101", "is_upcoming": upcoming}
 
 
+# 시행 예정본만 볼 때 쓰는 목록(다른 문서 한 줄 — 목록이 비면 목록 실패가 된다)
+OTHER_LISTED = [("999", "000100", "별표")]
+
+
+def many_url(seq):
+    return f"https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq={seq}&efYd=20260101"
+
+
+def many(count):
+    """문서 count 개의 (목록 항목, 별표 목록 API 행)."""
+    seqs = [str(100 + i) for i in range(count)]
+    return [item(many_url(seq)) for seq in seqs], [(seq, "000100", "별표") for seq in seqs]
+
+
+def save_many_laws(db, monkeypatch, count):
+    """별표 없이 저장된 법령 count 개(문서마다 조문 행 하나)."""
+    save_law(monkeypatch)
+    base = db["law"].docs[0]
+    db["law"].docs = []
+    for i in range(count):
+        row = copy.deepcopy(base)
+        row.update(_id=1000 + i, doc_id=str(100 + i), chunk_id=f"law:{100 + i}:article:1")
+        row["metadata"]["source_url"] = many_url(100 + i)
+        db["law"].docs.append(row)
+    db["law"]._next_id = 2000
+
+
 def rows_of(db, collection="law", number=None):
     return [d for d in db[collection].docs if number is None or d.get("article_number") == number]
 
@@ -114,6 +142,8 @@ class TestAudit:
         report, failed = self.audit(db, [item()], [("100", "000100", "별표")],
                                     fetch=lambda target, doc_id: law_record(1))
         assert failed == []
+        for row in before:
+            row["metadata"]["total_articles"] = 3  # 별표를 넣은 수에 맞추는 것 말고는 조문 행이 그대로다
         assert db["law"].docs[:2] == before
         added = rows_of(db, number="별표1")
         assert len(added) == 1 and added[0]["metadata"]["is_active"] is True
@@ -168,7 +198,7 @@ class TestAudit:
             calls.append((target, doc_id))
             return law_record(1)
 
-        report, failed = self.audit(db, [item(UPCOMING_URL, upcoming=True)], fetch=fetch)
+        report, failed = self.audit(db, [item(UPCOMING_URL, upcoming=True)], OTHER_LISTED, fetch=fetch)
         assert failed == [] and report.annex_counts["filled"] == 1
         assert calls == [("law", "100")]  # 대조에 받은 응답을 채우기에 다시 쓴다
         assert rows_of(db, number="별표1")[0]["metadata"]["is_upcoming"] is True
@@ -179,16 +209,126 @@ class TestAudit:
         monkeypatch.setattr(lawgokr_annex, "call_extract_text", Mock(side_effect=RuntimeError("broken pdf")))
         report, failed = self.audit(db, [item()], listed, fetch=lambda t, d: law_record(1))
         assert failed == ["law:annex:doc:100"]
-        assert report.annex_counts["failed"] == 1 and report.document_details["law:annex:doc:100"]["title"]
+        assert report.annex_counts["failed"] == 1 and report.annex_failures["law:annex:doc:100"]["title"]
+        assert report.failed_targets == [] and not report.reason_counts  # 문서 수집 실패로 세지 않는다
         assert rows_of(db, number="별표1") == []
         monkeypatch.setattr(lawgokr_annex, "call_extract_text", lambda content, name: parsed())
         report, failed = self.audit(db, [item()], listed, fetch=lambda t, d: law_record(1))
         assert failed == [] and report.annex_counts["filled"] == 1
 
-    def test_listed_but_absent_in_detail_is_visible(self, db, monkeypatch):
+    def test_listed_but_absent_in_detail_is_a_warning_not_a_failure(self, db, monkeypatch):
         save_law(monkeypatch)
-        _, failed = self.audit(db, [item()], [("100", "000100", "별표")], fetch=lambda t, d: law_record())
+        report, failed = self.audit(db, [item()], [("100", "000100", "별표")], fetch=lambda t, d: law_record())
+        assert failed == [] and report.annex_failures == {}
+        assert report.annex_counts["unmatched"] == 1
+        assert not report.annex_counts["missing"] and not report.annex_counts["failed"]
+
+    def test_number_written_differently_in_list_and_detail_is_not_a_daily_failure(self, db, monkeypatch):
+        """첨부 이름에 번호가 없어 '별표'로 저장했는데 목록은 '별표3'인 행정규칙."""
+        record = {"AdmRulService": {"행정규칙기본정보": {"행정규칙ID": "9", "소관부처명": "고용노동부"},
+                                    "첨부파일": {"첨부파일링크": "http://www.law.go.kr/LSW/flDownload.do?flSeq=1",
+                                              "첨부파일명": "별표 서식.pdf"}}}
+        monkeypatch.setattr(lawgokr_annex, "call_extract_text", lambda content, name: parsed())
+        assert adrule_scraper.save_to_mongodb(
+            [{"title": "제1조(목적)", "text": "목적"}], "시험 고시", "2100", ADRULE_URL, "1492000",
+            sub_title="고시", effective_date="2026-01-01", adrule_id="9", lawgokr_record=record)
+        before = copy.deepcopy(rows_of(db, "adrule"))
+        report = start_run_report("adrule")
+        failed = annex_audit.audit_skipped("adrule", [item(ADRULE_URL)], db=db, fetch=lambda t, d: record,
+                                           get=list_api([("2100", "000300", "별표")]))
+        assert failed == [] and report.annex_failures == {} and report.annex_counts["unmatched"] == 1
+        assert rows_of(db, "adrule") == before
+
+    def test_documents_that_were_not_compared_are_not_counted_as_checked(self, db, monkeypatch):
+        save_law(monkeypatch)
+        report, _ = self.audit(db, [item()], [("999", "000100", "별표")])  # 목록에 이 문서가 없다
+        assert (report.annex_counts["checked"], report.annex_counts["unlisted"]) == (0, 1)
+        no_seq = "https://www.law.go.kr/LSW/lsInfoP.do?lsId=1"
+        for row in db["law"].docs:
+            row["metadata"]["source_url"] = no_seq
+        for upcoming in (False, True):
+            report, failed = self.audit(db, [item(no_seq, upcoming=upcoming)], [("100", "000100", "별표")])
+            assert failed == [] and (report.annex_counts["checked"], report.annex_counts["no_seq"]) == (0, 1)
+
+    def test_filled_annexes_and_existing_rows_agree_on_totals_even_if_one_fails(self, db, monkeypatch):
+        save_law(monkeypatch)
+        contents = {row["article_number"]: row["content"] for row in rows_of(db)}
+
+        def extract(content, name):
+            if name == "a2.pdf":
+                raise RuntimeError("broken pdf")
+            return parsed()
+
+        monkeypatch.setattr(lawgokr_annex, "call_extract_text", extract)
+        listed = [("100", f"000{n}00", "별표") for n in (1, 2, 3)]
+        _, failed = self.audit(db, [item()], listed, fetch=lambda t, d: law_record(1, 2, 3))
         assert failed == ["law:annex:doc:100"]
+        active = [row for row in rows_of(db) if row["metadata"]["is_active"]]
+        assert sorted(row["metadata"]["article_index"] for row in active) == [1, 2, 3, 4]
+        assert {row["metadata"]["total_articles"] for row in active} == {4}
+        assert all(row["content"] == contents[row["article_number"]]
+                   for row in active if row["article_number"] in contents)
+        monkeypatch.setattr(lawgokr_annex, "call_extract_text", lambda content, name: parsed())
+        self.audit(db, [item()], listed, fetch=lambda t, d: law_record(1, 2, 3))
+        active = [row for row in rows_of(db) if row["metadata"]["is_active"]]
+        assert sorted(row["metadata"]["article_index"] for row in active) == [1, 2, 3, 4, 5]
+        assert {row["metadata"]["total_articles"] for row in active} == {5}
+
+    def test_run_time_budget_stops_the_audit(self, db, monkeypatch):
+        save_law(monkeypatch)
+        report = start_run_report("law")
+        report.deadline = 1.0  # 이미 지난 수집 시간 예산
+        failed = annex_audit.audit_skipped("law", [item()], db=db, fetch=never_fetch,
+                                           get=list_api([("100", "000100", "별표")]))
+        assert failed == [] and report.annex_counts["deferred_documents"] == 1
+        assert report.annex_counts["missing"] == 1 and rows_of(db, number="별표1") == []
+
+    def test_out_of_time_upcoming_versions_are_not_fetched(self, db, monkeypatch):
+        save_law(monkeypatch, url=UPCOMING_URL, upcoming=True, effective="2099-12-31")
+        report, failed = self.audit(db, [item(UPCOMING_URL, upcoming=True)], OTHER_LISTED, time_limit_seconds=0)
+        assert failed == [] and report.annex_counts["unchecked"] == 1 and not report.annex_counts["checked"]
+
+    def test_audit_has_its_own_time_limit_between_documents(self, db, monkeypatch):
+        save_many_laws(db, monkeypatch, 3)
+        now = [0.0]
+
+        def fetch(target, doc_id):
+            now[0] += 700
+            return law_record(1)
+
+        items, listed = many(3)
+        report, _ = self.audit(db, items, listed, fetch=fetch, clock=lambda: now[0], time_limit_seconds=1200)
+        assert (report.annex_counts["filled"], report.annex_counts["deferred_documents"]) == (2, 1)
+
+    def test_always_failing_documents_do_not_block_the_rest(self, db, monkeypatch):
+        """상한(2)만큼의 문서가 늘 실패해도 날이 바뀌면 뒤 문서가 채워진다."""
+        save_many_laws(db, monkeypatch, 6)
+        items, listed = many(6)
+        start = date(2026, 12, 1)
+        stuck = [g.document.doc_id for g in annex_audit.repair_order(
+            [annex_audit.Gap(annex_audit.StoredDocument(str(100 + i)), 1) for i in range(6)], start)][:2]
+
+        def fetch(target, doc_id):
+            return None if doc_id in stuck else law_record(1)
+
+        for day in range(20):
+            self.audit(db, items, listed, fetch=fetch, max_documents=2, today=start + timedelta(days=day))
+        filled = {row["doc_id"] for row in rows_of(db, number="별표1")}
+        assert filled == {str(100 + i) for i in range(6)} - set(stuck)
+
+    def test_repair_order_is_stable_within_a_day(self):
+        gaps = [annex_audit.Gap(annex_audit.StoredDocument(str(i)), 1) for i in range(40)]
+        day = date(2026, 12, 1)
+        assert annex_audit.repair_order(gaps, day) == annex_audit.repair_order(gaps[::-1], day)
+        assert annex_audit.repair_order(gaps, day) != annex_audit.repair_order(gaps, day + timedelta(days=1))
+
+    def test_one_document_crashing_does_not_stop_the_others(self, db, monkeypatch):
+        save_many_laws(db, monkeypatch, 2)
+        items, listed = many(2)
+        report, failed = self.audit(db, items, listed,
+                                    fetch=lambda t, d: {"법령": {"별표": {"별표단위": ["깨짐"]}}} if d == "100"
+                                    else law_record(1))
+        assert failed == ["law:annex:doc:100"] and report.annex_counts["filled"] == 1
 
     def test_list_api_failure_is_recorded_not_silent(self, db, monkeypatch):
         save_law(monkeypatch)
@@ -198,7 +338,8 @@ class TestAudit:
             "law", [item()], db=db, fetch=never_fetch,
             get=lambda url, params=None, timeout=None: Mock(
                 json=Mock(return_value={"Search": "안내"}), raise_for_status=Mock()))
-        assert failed == [] and report.failed_targets == ["law:annex-list"]
+        assert failed == ["law:annex-list"] and list(report.annex_failures) == ["law:annex-list"]
+        assert report.annex_counts["check_failed"] == 1 and report.failed_targets == []
 
     def test_repair_cap_defers_the_rest(self, db, monkeypatch):
         save_law(monkeypatch)
@@ -243,41 +384,65 @@ class TestCrawlWiring:
                 patch.object(annex_audit, "audit_skipped", side_effect=audit):
             return asyncio.run(crawl.run_single_scraper("law", 1, None, "update"))
 
-    def test_skipped_items_are_audited_and_counts_reach_the_result(self):
-        from scripts.core.run_report import note_annex
+    def test_annex_failures_are_listed_but_not_counted_as_document_failures(self):
+        from scripts.core.run_report import note_annex, note_annex_failure
         seen = []
 
         def audit(collection, items):
             seen.append((collection, items))
             note_annex("checked", 1)
             note_annex("missing", 2)
-            return ["law:annex:doc:100"]
+            note_annex("failed")
+            return [note_annex_failure("annex:doc:100", "시험법", "기타 오류", "broken")]
 
         result = self.run([item()], audit)
         assert seen == [("law", [item()])]
-        assert result["annex"] == {"checked": 1, "missing": 2}
-        assert (result["status"], result["total_failed"], result["failed_targets"]) == (
-            "success", 1, ["law:annex:doc:100"])
-        assert result["failed_documents"][0]["target"] == "law:annex:doc:100"
+        assert result["annex"] == {"checked": 1, "missing": 2, "failed": 1}
+        assert (result["status"], result["total_failed"], result["failed_targets"]) == ("success", 0, [])
+        assert result["annex_failed_targets"] == ["law:annex:doc:100"] and not result["failure_reasons"]
+        assert result["failed_documents"] == [
+            {"target": "law:annex:doc:100", "title": "시험법", "reason": "기타 오류", "detail": "broken"}]
 
     def test_audit_crash_is_reported_without_losing_the_run(self):
         result = self.run([item()], Mock(side_effect=RuntimeError("db down")))
-        assert result["status"] == "success" and result["failed_targets"] == ["law:annex-audit"]
-        assert result["total_urls"] == 1
+        assert result["status"] == "success" and result["annex_failed_targets"] == ["law:annex-audit"]
+        assert (result["total_urls"], result["total_failed"], result["annex"]) == (1, 0, {"check_failed": 1})
 
 
 class TestReports:
-    SCRAPERS = {"law": {"status": "success", "total_urls": 10, "skipped": 10, "total_failed": 1,
-                        "annex": {"checked": 10, "missing": 3, "filled": 2, "failed": 1, "table_held": 1},
-                        "failed_targets": ["law:annex:doc:1"]}}
+    SCRAPERS = {"law": {"status": "success", "total_urls": 10, "skipped": 10, "total_failed": 0,
+                        "annex": {"checked": 10, "missing": 3, "filled": 2, "failed": 1, "table_held": 1,
+                                  "unmatched": 2, "unlisted": 4},
+                        "annex_failed_targets": ["law:annex:doc:1"], "failed_targets": [],
+                        "failed_documents": [{"target": "law:annex:doc:1", "title": "시험법",
+                                              "reason": "기타 오류", "detail": "broken"}]}}
 
-    def test_daily_summary_shows_annex_numbers(self):
+    def message(self, scrapers):
+        from scripts.core.config import SCRAPERS
         from scripts.notify.daily_summary import build_message
-        text = build_message(self.SCRAPERS, duration_min=1, attempts=1, date_str="d")["embeds"][0]["description"]
-        assert "📎 법령 별표: 대조 10건 · 누락 3 · 채움 2 · 채우기 실패 문서 1 · 표 복원 보류 1" in text
+        done = {name: {"status": "success", "total_urls": 1, "skipped": 1} for name in SCRAPERS}
+        return build_message({**done, **scrapers}, duration_min=1, attempts=1, date_str="d")["embeds"][0]
 
-    def test_batch_summary_shows_annex_numbers(self):
+    def test_daily_summary_shows_annex_numbers_without_turning_error(self):
+        embed = self.message(self.SCRAPERS)
+        text = embed["description"]
+        assert ("📎 법령 별표: 대조 10건 · 누락 3 · 채움 2 · 채우기 실패 문서 1 · 목록·상세 번호 불일치 문서 2 "
+                "· 목록에 없어 판단 안 함 4 · 표 복원 보류 1") in text
+        assert "[INFO]" in embed["footer"]["text"] and "실패 원인" not in text
+        assert "📎 실패 문서 1건" in text
+
+    def test_attachment_includes_annex_failures(self):
+        from scripts.notify.daily_summary import failed_document_rows
+        assert [row["target"] for row in failed_document_rows(self.SCRAPERS)] == ["law:annex:doc:1"]
+
+    def test_audit_that_could_not_run_is_a_warning(self):
+        embed = self.message({"law": {"status": "success", "total_urls": 1, "skipped": 1,
+                                      "annex": {"check_failed": 1}}})
+        assert "[WARN]" in embed["footer"]["text"] and "대조 실패 1" in embed["description"]
+
+    def test_batch_summary_shows_annex_numbers_without_counting_them_failed(self):
         from scripts.report.batch_result import build_batch_result
         result, _ = build_batch_result(self.SCRAPERS, missing_attempt=False, last_crawl_exit_code=0,
                                        refresh_exit_code=0, attempts=1, duration_minutes=1)
-        assert "별표 누락 3 채움 2 실패 1 표 복원 보류 1" in result["summary"]
+        assert (result["failed"], result["failedTargets"]) == (0, [])
+        assert "별표 누락 3 채움 2 실패 1 번호 불일치 2 표 복원 보류 1" in result["summary"]

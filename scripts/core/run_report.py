@@ -43,6 +43,8 @@ class RunReport:
         self.reason_counts: Counter = Counter()
         # 별표 점검·수집 건수(누락·채움·실패·미판독·표 복원) — 일일 요약의 "별표" 줄과 배치 요약에 보인다.
         self.annex_counts: Counter = Counter()
+        # 별표 대조·채우기 실패(대상 → 문서명·원인·상세). 문서 수집 실패(failed_targets·total_failed)에는 넣지 않는다.
+        self.annex_failures: Dict[str, dict] = {}
         # 실패 문서별 설명(대상 → 문서명·원인·상세) — 일일 요약에 붙이는 실패 문서 목록 파일에 쓴다.
         self.document_details: Dict[str, dict] = {}
         # 상세 페이지 재시도에 쓴 시간(초) — 스크래퍼 한 번 실행의 재시도 총량을 묶는 데 쓴다(call_with_retry 의 budgeted).
@@ -91,6 +93,16 @@ def note_annex(key: str, count: int = 1) -> None:
     report = _current.get()
     if report is not None and count:
         report.annex_counts[key] += count
+
+
+def note_annex_failure(target: str, title: str, reason: str, detail: str = "") -> str:
+    """별표 실패 대상을 남기고 대상 id 를 돌려준다. 건수(annex_counts)는 호출하는 쪽이 센다. 보고가 없으면 무시."""
+    report = _current.get()
+    if report is None:
+        return target
+    key = f"{report.scraper_type}:{target}"
+    report.annex_failures[key] = {"title": title or "", "reason": reason, "detail": strip_oc(detail)[:500]}
+    return key
 
 
 def note_failed_document(target: str, title: str, reason: str, detail: str = "") -> None:

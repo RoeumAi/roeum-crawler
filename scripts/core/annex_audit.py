@@ -47,8 +47,7 @@ from scripts.core.lawgokr_annex import (
 from scripts.core.lawgokr_openapi import ORG_CODES, PAGE_SIZE, search
 from scripts.core.lawgokr_stable_id import fetch_record
 from scripts.core.run_report import (
-    EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_annex_failure, note_restored_annex,
-    time_budget_exhausted,
+    EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_annex_failure, time_budget_exhausted,
 )
 from scripts.utils.document_extraction import ExtractServerUnavailable
 from scripts.utils.logger_config import get_logger
@@ -311,8 +310,6 @@ def repair_document(repo, kind: Kind, document: StoredDocument, record: Optional
             continue
         last_index = index
         result.filled.append(annex.article_number)
-        if article["annex"]["extraction_quality"].get("table_source"):
-            note_restored_annex(document.doc_id, annex.article_number)
         if article["annex"]["pdf_extraction_status"] in {"partial", "failed"}:
             note_annex("partial")
     if result.filled:

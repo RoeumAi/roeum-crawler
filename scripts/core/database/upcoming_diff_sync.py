@@ -20,9 +20,10 @@ from scripts.core.database.change_detector import ArticleDiffBuilder
 from scripts.core.database.refresh_promotion import group_active_documents_by_stable_id
 
 
-# 신구 대비에 쓰는 행. 검색 조각은 대표 행과 조문 번호가 같아, 섞이면 대표 행 대신 조각(다시 나누며 꺼진 옛 조각 포함)을
-# 견주게 되고 두 판본의 본문이 같아도 '개정'이 나온다.
-DISPLAY_ROWS = {"metadata.search_only": {"$ne": True}}
+# 신구 대비에 쓰고 결과를 적는 행: 켜진 대표 행. 검색 조각은 대표 행과 조문 번호가 같아, 섞이면 대표 행 대신 조각을
+# 견주게 된다. 꺼진 행(옛 조각·물러난 별표)도 같은 doc_id 에 남아 있다.
+DISPLAY_ROWS = {"metadata.search_only": {"$ne": True}, "metadata.is_active": {"$ne": False}}
+DIFF_FIELDS = {"article_number": 1, "content": 1, "metadata.extraction_quality.table_source": 1}
 
 
 def plan_upcoming_diff_pairs(doc_reps: Dict[str, Dict]) -> List[Tuple[str, str]]:
@@ -53,10 +54,10 @@ def sync_group_upcoming_diffs(collection, doc_reps: Dict[str, Dict]) -> int:
     diff_count = 0
     for prev_id, next_id in plan_upcoming_diff_pairs(doc_reps):
         old_articles = list(collection.find(
-            {"doc_id": prev_id, **DISPLAY_ROWS}, {"article_number": 1, "content": 1}
+            {"doc_id": prev_id, **DISPLAY_ROWS}, DIFF_FIELDS
         ))
         new_articles = list(collection.find(
-            {"doc_id": next_id, **DISPLAY_ROWS}, {"article_number": 1, "content": 1}
+            {"doc_id": next_id, **DISPLAY_ROWS}, DIFF_FIELDS
         ))
         diffs = ArticleDiffBuilder.build(old_articles, new_articles)
 
@@ -65,7 +66,7 @@ def sync_group_upcoming_diffs(collection, doc_reps: Dict[str, Dict]) -> int:
         for diff in diffs:
             if diff["article_number"] in new_article_numbers:
                 collection.update_one(
-                    {"doc_id": next_id, "article_number": diff["article_number"]},
+                    {"doc_id": next_id, "article_number": diff["article_number"], **DISPLAY_ROWS},
                     {"$set": {"metadata.update_summary": diff}},
                 )
                 written.append(diff["article_number"])

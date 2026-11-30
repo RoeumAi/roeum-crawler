@@ -12,6 +12,8 @@ import hashlib
 from typing import Dict, List, Optional
 from datetime import datetime
 
+from scripts.core.annex_box_table import same_annex_text
+
 
 class ChangeDetector:
     """문서 변경 감지 및 버전 관리"""
@@ -254,6 +256,11 @@ class ChangeLogger:
             logger.info(f"   - 메타데이터 업데이트: {', '.join(details.get('updated_fields', []))}")
 
 
+def _is_restored(row: Dict) -> bool:
+    """표를 법령 API 선 그림으로 되살린 별표 행인가."""
+    return bool(((row.get("metadata") or {}).get("extraction_quality") or {}).get("table_source"))
+
+
 class ArticleDiffBuilder:
     """old/new 조문 리스트를 article_number 기준으로 매칭해 신구대조표를 만든다."""
 
@@ -261,28 +268,28 @@ class ArticleDiffBuilder:
     def build(old_articles: List[Dict], new_articles: List[Dict]) -> List[Dict]:
         """
         old_articles/new_articles: [{"article_number": str, "content": str}, ...]
+        별표(번호가 '별표'로 시작)는 저장 글이 달라도 표 서식만 다르면 무변경이다(same_annex_text). 두 판본 중
+        한쪽만 표를 되살렸는지는 metadata.extraction_quality.table_source 로 안다.
 
         Returns:
             무변경 조문을 제외한 diff 리스트:
             [{"article_number": str, "change_type": "개정"|"신설"|"삭제",
               "old_content": str|None, "new_content": str|None}]
         """
-        old_map = {
-            a["article_number"]: a.get("content", "")
-            for a in old_articles if a.get("article_number")
-        }
-        new_map = {
-            a["article_number"]: a.get("content", "")
-            for a in new_articles if a.get("article_number")
-        }
+        old_rows = {a["article_number"]: a for a in old_articles if a.get("article_number")}
+        new_rows = {a["article_number"]: a for a in new_articles if a.get("article_number")}
 
         diffs = []
-        for article_number in set(old_map) | set(new_map):
-            old_content = old_map.get(article_number)
-            new_content = new_map.get(article_number)
+        for article_number in set(old_rows) | set(new_rows):
+            old_row, new_row = old_rows.get(article_number), new_rows.get(article_number)
+            old_content = None if old_row is None else old_row.get("content", "")
+            new_content = None if new_row is None else new_row.get("content", "")
 
             if old_content is not None and new_content is not None:
                 if old_content == new_content:
+                    continue
+                if str(article_number).startswith("별표") and same_annex_text(
+                        old_content, new_content, one_side_restored=_is_restored(old_row) != _is_restored(new_row)):
                     continue
                 if ArticleDiffBuilder._is_deleted_marker(new_content):
                     diffs.append({

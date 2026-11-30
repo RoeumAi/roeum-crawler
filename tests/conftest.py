@@ -18,8 +18,6 @@ def no_lawgokr_api(monkeypatch):
 
     monkeypatch.setattr(annex_audit, "search", offline_search)
     monkeypatch.setattr(annex_audit, "fetch_record", lambda target, doc_id: {})
-    from scripts.core import annex_restore
-    monkeypatch.setattr(annex_restore, "fetch_record", lambda target, doc_id: {})
     from scripts.utils import document_extraction
     monkeypatch.setattr(document_extraction, "_gate", document_extraction._ExtractGate(sleep=lambda seconds: None, healthy=lambda url: True))
 

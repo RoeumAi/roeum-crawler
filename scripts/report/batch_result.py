@@ -28,9 +28,7 @@ ANNEX_SUMMARY = (("missing", "누락"), ("filled", "채움"), ("failed", "실패
                  ("extract_failed", "추출 실패"), ("table_held", "표 복원 보류"),
                  ("list_unknown", "판단 못 함"), ("deferred_documents", "다음 실행 문서"),
                  ("deferred_annexes", "미룬 별표"), ("unmatched_capped", "상한 미확인"),
-                 ("total_sync_failed", "개수 맞춤 실패"), ("total_resynced", "개수 다시 맞춤"),
-                 ("partner_restored", "짝 판본 복원"), ("partner_held", "짝 판본 보류"),
-                 ("partner_failed", "짝 판본 실패"), ("partner_deferred", "짝 판본 미룸"))
+                 ("total_sync_failed", "개수 맞춤 실패"), ("total_resynced", "개수 다시 맞춤"))
 
 NAMES = {
     'law': '법령', 'adrule': '행정규칙', 'case': '판례',

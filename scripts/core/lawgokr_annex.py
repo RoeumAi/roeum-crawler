@@ -22,7 +22,6 @@ import requests
 from scripts.core.annex_box_table import HELD, RESTORED, restore_broken_table
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
-    note_restored_annex,
 )
 from scripts.utils.document_extraction import ExtractServerUnavailable, call_extract_text, usable_document
 
@@ -244,10 +243,7 @@ def collect_annex_articles(kind: str, record: Optional[dict], logger,
     reference = record_reference_text(record)
     for item in annexes:
         try:
-            made = annex_articles([item], extract=extract, reference_text=reference)
-            articles.extend(made)
-            if made[0]["annex"]["extraction_quality"].get("table_source"):
-                note_restored_annex(doc_id, item.article_number)
+            articles.extend(annex_articles([item], extract=extract, reference_text=reference))
         except Exception as e:
             reason = EXTRACT_SERVER_DOWN if isinstance(e, ExtractServerUnavailable) else classify_failure(f"{type(e).__name__}: {e}")
             detail = f"{item.article_number}: {type(e).__name__}: {e}"

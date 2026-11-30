@@ -98,8 +98,6 @@ def annex_lines(scrapers: dict) -> list[str]:
             ("unlisted", "목록에 없어 판단 안 함"), ("no_seq", "문서 번호 없음"), ("unchecked", "시간 부족 미대조"),
             ("extract_failed", "수집 중 추출 실패 별표"), ("partial", "일부 쪽 미판독"),
             ("table_restored", "표 복원"), ("table_held", "표 복원 보류"),
-            ("partner_restored", "짝 판본 표 복원"), ("partner_held", "짝 판본 표 복원 보류"),
-            ("partner_failed", "짝 판본 복원 실패"), ("partner_deferred", "시간 부족으로 미룬 짝 판본"),
             ("total_sync_failed", "total_articles 맞춤 실패 문서"),
             ("total_resynced", "total_articles 다시 맞춘 문서")) if _n(counts, count_key)]
         lines.append(f"📎 {name} 별표: {' · '.join(parts)}")
@@ -132,20 +130,26 @@ def failed_document_rows(scrapers: dict) -> list[dict]:
     return rows
 
 
-def is_annex_check_failure(row: dict) -> bool:
-    """별표 목록 조회·대조 자체의 실패(`<수집기>:annex-list…`·`<수집기>:annex-audit`). 문서가 아니라 따로 센다."""
-    return str(row.get("target") or "").partition(":")[2].startswith(("annex-list", "annex-audit"))
+def failure_kind(row: dict) -> str:
+    """첨부 한 줄의 종류. 별표 실패 대상은 `<수집기>:annex…` 이고, 그중 `annex-list…`·`annex-audit` 는 목록 조회·대조
+    자체의 실패다. 별표 실패는 문서 실패(total_failed)가 아니라 따로 센다."""
+    target = str(row.get("target") or "").partition(":")[2]
+    if target.startswith(("annex-list", "annex-audit")):
+        return "annex_check"
+    return "annex" if target.startswith("annex:") else "document"
+
+
+FAILURE_KIND_LABELS = {"document": "실패 문서", "annex": "별표 실패", "annex_check": "별표 목록·대조 실패"}
 
 
 def attachment_summary(rows: list[dict]) -> str:
     """첨부 안내 한 줄. 실패가 없으면 빈 글."""
-    checks = sum(map(is_annex_check_failure, rows))
-    documents = len(rows) - checks
-    if not checks:
-        return f"📎 실패 문서 {documents:,}건의 문서명·원인·상세는 첨부 파일에 있습니다." if documents else ""
-    counted = [f"실패 문서 {documents:,}건"] if documents else []
-    counted.append(f"별표 목록·대조 실패 {checks:,}건")
-    return f"📎 {' · '.join(counted)}의 대상·원인·상세는 첨부 파일에 있습니다."
+    kinds = [failure_kind(row) for row in rows]
+    counted = [f"{label} {kinds.count(kind):,}건" for kind, label in FAILURE_KIND_LABELS.items() if kind in kinds]
+    if not counted:
+        return ""
+    described = "문서명·원인·상세" if set(kinds) == {"document"} else "대상·원인·상세"
+    return f"📎 {' · '.join(counted)}의 {described}는 첨부 파일에 있습니다."
 
 
 def failure_csv(rows: list[dict]) -> bytes:

@@ -941,7 +941,7 @@ class TestReports:
         assert ("📎 법령 별표: 대조 10건 · 누락 3 · 채움 2 · 채우기 실패 문서 1 · 목록·상세 번호 불일치 문서 2 "
                 "· 목록에 없어 판단 안 함 4 · 표 복원 보류 1") in text
         assert "[INFO]" in embed["footer"]["text"] and "실패 원인" not in text
-        assert "📎 실패 문서 1건" in text
+        assert "📎 별표 실패 1건" in text and "실패 문서 1건" not in text
 
     def test_attachment_includes_annex_failures(self):
         from scripts.notify.daily_summary import failed_document_rows
@@ -951,9 +951,12 @@ class TestReports:
         (["law:annex-list:1492000:list-page:2", "law:annex-list", "law:annex-audit"],
          "📎 별표 목록·대조 실패 3건의 대상·원인·상세는 첨부 파일에 있습니다."),
         (["law:annex-list:1492000:list-page:2", "law:annex:doc:1"],
-         "📎 실패 문서 1건 · 별표 목록·대조 실패 1건의 대상·원인·상세는 첨부 파일에 있습니다."),
+         "📎 별표 실패 1건 · 별표 목록·대조 실패 1건의 대상·원인·상세는 첨부 파일에 있습니다."),
+        (["law:doc:2", "law:annex:doc:1", "law:annex:doc:1:total", "law:annex-audit"],
+         "📎 실패 문서 1건 · 별표 실패 2건 · 별표 목록·대조 실패 1건의 대상·원인·상세는 첨부 파일에 있습니다."),
+        (["law:doc:2"], "📎 실패 문서 1건의 문서명·원인·상세는 첨부 파일에 있습니다."),
     ])
-    def test_list_and_audit_failures_are_not_counted_as_failed_documents(self, targets, line):
+    def test_annex_failures_are_not_counted_as_failed_documents(self, targets, line):
         text = self.message({"law": {
             "status": "success", "total_urls": 1, "skipped": 1, "annex": {"list_page_failed": 1},
             "annex_failed_targets": targets,
@@ -1003,12 +1006,8 @@ class TestReports:
         ("deferred_annexes", "미룬 별표 3", "시간 부족으로 미룬 별표 3"),
         ("unmatched_capped", "상한 미확인 3", "번호 불일치 상한으로 확인 안 한 문서 3"),
         ("total_sync_failed", "개수 맞춤 실패 3", "total_articles 맞춤 실패 문서 3"),
-        ("total_resynced", "개수 다시 맞춤 3", "total_articles 다시 맞춘 문서 3"),
-        ("partner_restored", "짝 판본 복원 3", "짝 판본 표 복원 3"),
-        ("partner_held", "짝 판본 보류 3", "짝 판본 표 복원 보류 3"),
-        ("partner_failed", "짝 판본 실패 3", "짝 판본 복원 실패 3"),
-        ("partner_deferred", "짝 판본 미룸 3", "시간 부족으로 미룬 짝 판본 3")])
-    def test_both_summaries_show_deferred_unjudged_capped_and_partner_counts(self, key, batch, daily):
+        ("total_resynced", "개수 다시 맞춤 3", "total_articles 다시 맞춘 문서 3")])
+    def test_both_summaries_show_deferred_unjudged_and_capped_counts(self, key, batch, daily):
         from scripts.report.batch_result import build_batch_result
         scrapers = {"law": {"status": "success", "total_urls": 1, "skipped": 1, "annex": {key: 3}}}
         result, _ = build_batch_result(scrapers, missing_attempt=False, last_crawl_exit_code=0,

@@ -94,6 +94,7 @@ def annex_lines(scrapers: dict) -> list[str]:
             ("list_page_failed", "목록 쪽 실패"), ("list_unknown", "목록 일부 실패로 판단 못 함 문서"),
             ("failed", "채우기 실패 문서"), ("deferred_documents", "다음 실행 문서"),
             ("deferred_annexes", "시간 부족으로 미룬 별표"), ("unmatched", "목록·상세 번호 불일치 문서"),
+            ("unmatched_capped", "번호 불일치 상한으로 확인 안 한 문서"),
             ("unlisted", "목록에 없어 판단 안 함"), ("no_seq", "문서 번호 없음"), ("unchecked", "시간 부족 미대조"),
             ("extract_failed", "수집 중 추출 실패 별표"), ("partial", "일부 쪽 미판독"),
             ("table_restored", "표 복원"), ("table_held", "표 복원 보류")) if _n(counts, count_key)]
@@ -125,6 +126,22 @@ def failed_document_rows(scrapers: dict) -> list[dict]:
                      for t in result.get("failed_targets") or [] if t not in known]
         rows += [dict(row, kind=name) for row in detailed]
     return rows
+
+
+def is_annex_check_failure(row: dict) -> bool:
+    """별표 목록 조회·대조 자체의 실패(`<수집기>:annex-list…`·`<수집기>:annex-audit`). 문서가 아니라 따로 센다."""
+    return str(row.get("target") or "").partition(":")[2].startswith(("annex-list", "annex-audit"))
+
+
+def attachment_summary(rows: list[dict]) -> str:
+    """첨부 안내 한 줄. 실패가 없으면 빈 글."""
+    checks = sum(map(is_annex_check_failure, rows))
+    documents = len(rows) - checks
+    if not checks:
+        return f"📎 실패 문서 {documents:,}건의 문서명·원인·상세는 첨부 파일에 있습니다." if documents else ""
+    counted = [f"실패 문서 {documents:,}건"] if documents else []
+    counted.append(f"별표 목록·대조 실패 {checks:,}건")
+    return f"📎 {' · '.join(counted)}의 대상·원인·상세는 첨부 파일에 있습니다."
 
 
 def failure_csv(rows: list[dict]) -> bytes:
@@ -213,8 +230,7 @@ def build_message(
         lines += ["", *annex]
 
     reasons = failure_reasons(scrapers)
-    failed_count = len(failed_document_rows(scrapers))
-    attachment_line = f"📎 실패 문서 {failed_count:,}건의 문서명·원인·상세는 첨부 파일에 있습니다."
+    attachment_line = attachment_summary(failed_document_rows(scrapers))
     if errors or reasons or listing:
         lines += ["", "**실패 원인**"]
         lines += [f"• {e}" for e in errors]
@@ -234,10 +250,10 @@ def build_message(
             lines.append("점검이 끝난 뒤 다음 실행에서 다시 받습니다.")
         if reasons or listing_other:
             lines.append("실패한 문서는 다음 실행에서 다시 시도합니다.")
-        if failed_count:
+        if attachment_line:
             lines.append(attachment_line)
         lines.append(f"로그: {log_location}")
-    elif failed_count:  # 별표 실패만 있는 날 — 실패 원인 묶음 없이 첨부와 로그 위치를 알린다
+    elif attachment_line:  # 별표 실패만 있는 날 — 실패 원인 묶음 없이 첨부와 로그 위치를 알린다
         lines += ["", attachment_line, f"로그: {log_location}"]
 
     lines += ["", f"🔢 전체 업데이트 {total_updated:,}건 · 변경없음 {total_no_change:,}건"]

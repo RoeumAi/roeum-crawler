@@ -357,6 +357,8 @@ class TestAudit:
         _, failed = self.audit(db, [item()], [("100", "000100", "별표")], fetch=lambda t, d: law_record(1))
         assert failed and rows_of(db, number="별표1") and all(
             d["metadata"].get("search_only") for d in rows_of(db, number="별표1"))
+        assert not [d for d in rows_of(db, number="별표1")
+                    if d["metadata"]["is_active"] or d["metadata"]["is_searchable"]]  # 넣은 조각은 거둔다
         db["law"].insert_one = real_insert
         report, failed = self.audit(db, [item()], [("100", "000100", "별표")], fetch=lambda t, d: law_record(1))
         assert failed == [] and report.annex_counts["filled"] == 1
@@ -364,6 +366,61 @@ class TestAudit:
         parts = [d for d in rows_of(db, number="별표1")
                  if d["metadata"].get("search_only") and d["metadata"]["is_active"]]
         assert len(canonical) == 1 and len(parts) == canonical[0]["metadata"]["search_part_count"]
+        assert all(part["metadata"]["is_searchable"] is True for part in parts)
+
+    def long_annex(self, db, monkeypatch):
+        save_law(monkeypatch)
+        long_text = "\n".join(f"줄 {i} " + "가" * 80 for i in range(100))
+        monkeypatch.setattr(lawgokr_annex, "call_extract_text", lambda content, name: parsed(long_text))
+
+    def test_search_parts_are_not_searchable_before_the_parent_exists(self, db, monkeypatch):
+        self.long_annex(db, monkeypatch)
+        real_insert = db["law"].insert_one
+        parts_when_parent_arrives = []
+
+        def watching_insert(doc):
+            if not doc["metadata"].get("search_only"):
+                parts_when_parent_arrives.extend(
+                    d["metadata"]["is_searchable"] for d in rows_of(db, number="별표1"))
+            return real_insert(doc)
+
+        db["law"].insert_one = watching_insert
+        self.audit(db, [item()], [("100", "000100", "별표")], fetch=lambda t, d: law_record(1))
+        assert len(parts_when_parent_arrives) > 1 and not any(parts_when_parent_arrives)
+
+    def test_parent_save_failure_leaves_no_searchable_part(self, db, monkeypatch):
+        self.long_annex(db, monkeypatch)
+        real_insert = db["law"].insert_one
+
+        def failing_insert(doc):
+            if doc["article_number"] == "별표1" and not doc["metadata"].get("search_only"):
+                raise RuntimeError("parent write failed")
+            return real_insert(doc)
+
+        db["law"].insert_one = failing_insert
+        report, failed = self.audit(db, [item()], [("100", "000100", "별표")], fetch=lambda t, d: law_record(1))
+        parts = rows_of(db, number="별표1")
+        assert failed and parts and report.annex_counts["filled"] == 0
+        assert not [d for d in parts if d["metadata"]["is_active"] or d["metadata"]["is_searchable"]]
+
+    def test_failure_to_turn_the_parts_on_withdraws_the_parent_so_the_next_run_refills(self, db, monkeypatch):
+        """대표 행만 남으면 다음 대조가 '있음'으로 보아 영영 검색되지 않는다."""
+        self.long_annex(db, monkeypatch)
+        real_update_many = db["law"].update_many
+
+        def failing_update_many(filter_, update):
+            if update.get("$set") == {"metadata.is_searchable": True}:
+                raise RuntimeError("enable failed")
+            return real_update_many(filter_, update)
+
+        db["law"].update_many = failing_update_many
+        _, failed = self.audit(db, [item()], [("100", "000100", "별표")], fetch=lambda t, d: law_record(1))
+        assert failed and rows_of(db, number="별표1")
+        assert not [d for d in rows_of(db, number="별표1")
+                    if d["metadata"]["is_active"] or d["metadata"]["is_searchable"]]
+        db["law"].update_many = real_update_many
+        report, failed = self.audit(db, [item()], [("100", "000100", "별표")], fetch=lambda t, d: law_record(1))
+        assert failed == [] and report.annex_counts["filled"] == 1
 
 
 OLD = "2026-01-02T03:04:05"
@@ -466,20 +523,82 @@ class TestListNumberFields:
         assert dict(annex_audit.listed_annexes(rows)["1"]) == {expected: 1}
 
 
+def save_numbered_annex(db, seqs):
+    """번호만 다르게 저장된 별표('별표'로 저장, 목록은 번호 있음)를 문서마다 하나 둔다."""
+    for row in [r for r in db["law"].docs if r["doc_id"] in seqs]:
+        annex = copy.deepcopy(row)
+        annex.update(_id=row["_id"] + 500, article_number="별표", chunk_id=f"law:{row['doc_id']}:article:별표")
+        annex["metadata"]["is_annex"] = True
+        db["law"].docs.append(annex)
+
+
 class TestUnmatchedLimit:
-    def test_unmatched_documents_have_their_own_limit(self, db, monkeypatch):
-        save_many_laws(db, monkeypatch, 25)
-        items, listed = many(25)
+    NUMBERED = {str(100 + i) for i in range(15)}   # 번호만 어긋나는 문서(저장 별표 수 = 목록 별표 수)
+    REAL = {str(115 + i) for i in range(5)}        # 별표가 실제로 없는 문서
+
+    def run_mixed(self, db, monkeypatch, **kwargs):
+        save_many_laws(db, monkeypatch, 20)
+        save_numbered_annex(db, self.NUMBERED)
+        items, listed = many(20)
         fetched = []
 
         def fetch(target, doc_id):
             fetched.append(doc_id)
-            return law_record()
+            return law_record(1) if doc_id in self.REAL else law_record()
 
         report = start_run_report("law")
-        assert annex_audit.audit_skipped("law", items, db=db, fetch=fetch, get=list_api(listed)) == []
-        assert len(fetched) == annex_audit.MAX_UNMATCHED_DOCUMENTS == 10
-        assert (report.annex_counts["unmatched"], report.annex_counts["deferred_documents"]) == (10, 15)
+        assert annex_audit.audit_skipped("law", items, db=db, fetch=fetch, get=list_api(listed), **kwargs) == []
+        return report, fetched
+
+    @pytest.mark.parametrize("day", range(8))
+    def test_the_mismatch_cap_never_stops_real_repairs(self, db, monkeypatch, day):
+        report, fetched = self.run_mixed(db, monkeypatch, today=date(2026, 12, 1) + timedelta(days=day))
+        assert {row["doc_id"] for row in rows_of(db, number="별표1")} == self.REAL
+        assert len(self.NUMBERED & set(fetched)) == annex_audit.MAX_UNMATCHED_DOCUMENTS == 10
+        assert {k: report.annex_counts[k] for k in (
+            "unmatched", "unmatched_capped", "missing", "missing_documents", "filled", "deferred_documents")} == {
+            "unmatched": 10, "unmatched_capped": 5, "missing": 5, "missing_documents": 5, "filled": 5,
+            "deferred_documents": 0}
+
+    def test_capped_mismatch_candidates_are_not_in_the_deferred_totals(self, db, monkeypatch):
+        """채우기 상한으로 남은 문서를 셀 때도, 상한에 걸린 불일치 후보는 누락·미룸에 넣지 않는다."""
+        monkeypatch.setattr(annex_audit, "MAX_UNMATCHED_DOCUMENTS", 2)
+        monkeypatch.setattr(annex_audit, "repair_order", lambda gaps, today: sorted(
+            gaps, key=lambda gap: gap.document.doc_id))
+        report, fetched = self.run_mixed(db, monkeypatch, max_documents=0)
+        # 상한 0: 첫 문서부터 미룬다. 불일치가 확인되기 전이라 후보를 뺄 근거가 없다.
+        assert (report.annex_counts["deferred_documents"], report.annex_counts["unmatched_capped"]) == (20, 0)
+        monkeypatch.setattr(annex_audit, "repair_order", lambda gaps, today: sorted(
+            gaps, key=lambda gap: (gap.document.doc_id in ("102", "103", "104"), gap.document.doc_id in self.REAL,
+                                   gap.document.doc_id)))
+        # 100·101 불일치 확인(상한 2) → 105~114 후보는 건너뜀 → 115 채움(채우기 상한 1) → 나머지를 미룬다.
+        report, fetched = self.run_mixed_again(db, max_documents=1)
+        assert fetched == ["100", "101", "115"]
+        assert {k: report.annex_counts[k] for k in (
+            "unmatched", "unmatched_capped", "missing", "missing_documents", "deferred_documents")} == {
+            "unmatched": 2, "unmatched_capped": 13, "missing": 5, "missing_documents": 5, "deferred_documents": 4}
+
+    def run_mixed_again(self, db, **kwargs):
+        items, listed = many(20)
+        fetched = []
+
+        def fetch(target, doc_id):
+            fetched.append(doc_id)
+            return law_record(1) if doc_id in self.REAL else law_record()
+
+        report = start_run_report("law")
+        annex_audit.audit_skipped("law", items, db=db, fetch=fetch, get=list_api(listed), **kwargs)
+        return report, fetched
+
+    def test_documents_short_of_annex_rows_are_still_checked_after_the_cap(self, db, monkeypatch):
+        """저장 별표 수가 목록보다 적으면 상세를 보기 전에는 불일치인지 알 수 없다. 상한 뒤에도 확인한다."""
+        save_many_laws(db, monkeypatch, 25)
+        items, listed = many(25)
+        report = start_run_report("law")
+        annex_audit.audit_skipped("law", items, db=db, fetch=lambda t, d: law_record(), get=list_api(listed))
+        assert {k: report.annex_counts[k] for k in (
+            "unmatched", "unmatched_capped", "missing", "missing_documents", "deferred_documents")} == {
+            "unmatched": 25, "unmatched_capped": 0, "missing": 0, "missing_documents": 0, "deferred_documents": 0}
 
     def test_a_few_unmatched_documents_do_not_use_the_repair_limit(self, db, monkeypatch):
         save_many_laws(db, monkeypatch, 6)
@@ -562,6 +681,16 @@ class TestListPageFailure:
         report, failed = self.audit(db, [item()], paged_list_api(
             [], broken={("1492000", 1), ("1790365", 1)}), never_fetch)
         assert "law:annex-list" in failed and report.annex_counts["check_failed"] == 1
+
+
+class TestNothingToCompare:
+    def test_list_api_is_not_called_when_no_skipped_item_is_stored(self, db, monkeypatch):
+        save_law(monkeypatch)
+        calls = []
+        report = start_run_report("law")
+        failed = annex_audit.audit_skipped("law", [item(many_url(777))], db=db, fetch=never_fetch,
+                                           get=list_api([("777", "000100", "별표")], calls))
+        assert (failed, calls, dict(report.annex_counts)) == ([], [], {})
 
 
 class TestTimeLimit:
@@ -728,6 +857,24 @@ class TestReports:
     def test_attachment_includes_annex_failures(self):
         from scripts.notify.daily_summary import failed_document_rows
         assert [row["target"] for row in failed_document_rows(self.SCRAPERS)] == ["law:annex:doc:1"]
+
+    @pytest.mark.parametrize("targets, line", [
+        (["law:annex-list:1492000:list-page:2", "law:annex-list", "law:annex-audit"],
+         "📎 별표 목록·대조 실패 3건의 대상·원인·상세는 첨부 파일에 있습니다."),
+        (["law:annex-list:1492000:list-page:2", "law:annex:doc:1"],
+         "📎 실패 문서 1건 · 별표 목록·대조 실패 1건의 대상·원인·상세는 첨부 파일에 있습니다."),
+    ])
+    def test_list_and_audit_failures_are_not_counted_as_failed_documents(self, targets, line):
+        text = self.message({"law": {
+            "status": "success", "total_urls": 1, "skipped": 1, "annex": {"list_page_failed": 1},
+            "annex_failed_targets": targets,
+            "failed_documents": [{"target": t, "title": "", "reason": "", "detail": ""} for t in targets]}})
+        assert line in text["description"]
+
+    def test_capped_mismatch_candidates_are_shown(self):
+        text = self.message({"law": {"status": "success", "total_urls": 1, "skipped": 1,
+                                     "annex": {"unmatched": 10, "unmatched_capped": 5}}})["description"]
+        assert "번호 불일치 상한으로 확인 안 한 문서 5" in text
 
     def test_audit_that_could_not_run_is_a_warning(self):
         embed = self.message({"law": {"status": "success", "total_urls": 1, "skipped": 1,

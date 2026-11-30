@@ -4,7 +4,8 @@ PDF 추출은 과태료 부과기준처럼 가로선이 없는 긴 표를 머리
 (근로기준법 시행령 별표7, 산업안전보건법 시행령 별표35). API 의 선 그림은 칸 경계가 글자 위치로 남아 있어
 열을 정확히 나눌 수 있다. 선 그림이 어긋난 곳(깨진 글자가 섞인 흐름도 등)은 BoxTableError 로 포기한다.
 
-폭 규칙: ASCII 는 1칸, 그 밖(한글·괄호 기호·선 문자)은 2칸.
+폭 규칙: unicodedata.east_asian_width 가 W·F·A 이면 2칸, 그 밖은 1칸. 원본 선 그림은 모호 폭(A: 선 문자·`·`·`○`·`①`·`※`)을
+2칸으로 그린다(2026-12-01 선 그림 표 별표 698개 대조: A 를 1칸으로 하면 읽던 432개 중 402개를 못 읽는다).
 (restore_broken_table 만 예상 밖 오류를 로그에 남긴다.)
 """
 import logging
@@ -46,7 +47,7 @@ class BoxTableError(ValueError):
 
 
 def char_width(char: str) -> int:
-    return 1 if ord(char) < 128 else 2
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F", "A") else 1
 
 
 def is_box(char: str) -> bool:

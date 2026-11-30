@@ -20,8 +20,10 @@ update 모드는 시행일이 같은 문서를 다시 받지 않는다. 그래�
 시작부터의 마감(ANNEX_RUN_DEADLINE_SECONDS) 가운데 하나라도 넘기면 새 일을 시작하지 않는다.
 
 빠진 별표의 기준은 absent_annexes 하나다(번호별 개수). 목록 API 는 후보를 고르는 데만 쓰고, 상세 응답에 빠진 것이
-없으면 실패가 아니라 '번호 불일치' 경고로 센다. 번호 불일치는 채우기 상한과 따로 세어(MAX_UNMATCHED_DOCUMENTS),
-계속 어긋나는 문서가 있어도 매일 부르는 상세 조회 수가 묶인다.
+없으면 실패가 아니라 '번호 불일치' 경고로 세고 채우기 상한에 넣지 않는다. 불일치가 MAX_UNMATCHED_DOCUMENTS 건 확인되면
+그 뒤의 '불일치 후보'(저장 별표 수가 목록 별표 수 이상인 현행 문서)는 상세를 부르지 않고 건너뛰며 누락·미룸 합계에서
+뺀다. 저장 별표 수가 모자란 문서는 상세를 보기 전에는 불일치인지 알 수 없어 계속 확인한다(상한이 실제 채우기를 멈추지
+않는다. 이 확인은 시간 제한이 묶는다).
 
 실패는 별표 건수(annex_counts)와 별표 실패 목록(annex_failures)에만 남긴다. 문서 수집 실패로 세지 않는다.
 """
@@ -228,12 +230,34 @@ def annex_row(kind: Kind, document: StoredDocument, article: dict, index: int, t
 
 
 def save_annex_row(repo, row: dict) -> None:
-    """검색 조각을 먼저, 대표 행을 마지막에 넣는다. 중간에 실패하면 대표 행이 없어 다음 대조가 다시 채운다."""
+    """새 별표 하나를 넣는다. 검색 조각은 비검색으로 먼저 넣고, 대표 행을 넣은 뒤에 켠다(부모 없는 조각이 검색되지
+    않게). 어디서든 실패하면 넣은 것을 거둬 다음 대조가 다시 채운다."""
     parent, *children = search_documents(row)
-    for child in children:
-        repo.upsert_with_change_detection(child)
-    repo.retire_annex_search_parts(parent["chunk_id"], [child["chunk_id"] for child in children])
-    repo.upsert_with_change_detection(parent)
+    parent_id = parent["chunk_id"]
+    child_ids = [child["chunk_id"] for child in children]
+    try:
+        for child in children:
+            child["metadata"]["is_searchable"] = False
+            repo.upsert_with_change_detection(child)
+        repo.retire_annex_search_parts(parent_id, child_ids)
+        repo.upsert_with_change_detection(parent)
+        if children:
+            repo.collection.update_many({"chunk_id": {"$in": child_ids}, "metadata.is_active": {"$ne": False}},
+                                        {"$set": {"metadata.is_searchable": True}})
+    except Exception:
+        withdraw_annex_row(repo, parent_id)
+        raise
+
+
+def withdraw_annex_row(repo, parent_id: str) -> None:
+    """넣다가 실패한 새 별표를 끈다. 대표 행을 먼저 끈다 — 대표 행만 남으면 다음 대조가 '있음'으로 본다.
+    끄기까지 실패해도 원래 오류를 올린다(대표 행을 넣기 전이면 남은 조각은 비검색이다)."""
+    try:
+        repo.collection.update_many({"chunk_id": parent_id, "metadata.is_active": {"$ne": False}},
+                                    {"$set": {"metadata.is_active": False, "metadata.is_searchable": False}})
+        repo.retire_annex_search_parts(parent_id, [])
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"넣다가 실패한 별표를 끄지 못함: {parent_id}: {type(e).__name__}: {e}")
 
 
 @dataclass
@@ -311,6 +335,7 @@ class Gap:
     document: StoredDocument
     missing: int
     record: Optional[dict] = None   # 대조하며 이미 받은 상세(시행 예정본)
+    numbering_only: bool = False    # 저장 별표 수는 목록 이상이고 번호만 다르다('번호 불일치' 후보)
 
 
 def find_gaps(kind: Kind, documents: list, upcoming_ids: set, listed: Optional[dict],
@@ -354,7 +379,8 @@ def find_gaps(kind: Kind, documents: list, upcoming_ids: set, listed: Optional[d
                 continue
         checked += 1
         if count:
-            gaps.append(Gap(document, count, record))
+            numbering_only = record is None and len(document.annex_numbers) >= sum(listed[seq].values())
+            gaps.append(Gap(document, count, record, numbering_only))
     return gaps, checked, unreadable
 
 
@@ -399,9 +425,11 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
 
     collection = db[kind.collection]
     documents = stored_documents(collection, {"metadata.source_url": {"$in": list(by_url)}})
+    if not documents:
+        return []
     upcoming = {str(d.doc_id) for d in documents
                 if by_url.get((d.template.get("metadata") or {}).get("source_url"), {}).get("is_upcoming")}
-    if documents and out_of_time():
+    if out_of_time():
         note_annex("check_skipped")
         note_annex("unchecked", len(documents))
         logger.warning(f"별표 대조 건너뜀(시간 부족): 문서 {len(documents)}건은 다음 실행")
@@ -451,10 +479,18 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
     from scripts.core.database.unified_repository import UnifiedDocumentRepository
     repo = UnifiedDocumentRepository(db, collection_name=kind.collection)
     ordered = repair_order(gaps, today or date.today())
-    attempted = unmatched = missing = missing_documents = deferred = partly_deferred = 0
+    attempted = unmatched = capped = missing = missing_documents = deferred = partly_deferred = 0
+
+    def skip_as_mismatch(gap: Gap) -> bool:
+        return unmatched >= MAX_UNMATCHED_DOCUMENTS and gap.numbering_only
+
     for position, gap in enumerate(ordered):
-        if attempted >= max_documents or unmatched >= MAX_UNMATCHED_DOCUMENTS or out_of_time():
-            rest = ordered[position:]
+        if skip_as_mismatch(gap):
+            capped += 1
+            continue
+        if attempted >= max_documents or out_of_time():
+            rest = [g for g in ordered[position:] if not skip_as_mismatch(g)]
+            capped += len(ordered) - position - len(rest)
             deferred = len(rest)
             missing_documents += deferred
             missing += sum(g.missing for g in rest)
@@ -495,7 +531,9 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
     note_annex("missing_documents", missing_documents)
     note_annex("missing", missing)
     note_annex("deferred_documents", deferred + partly_deferred)
+    note_annex("unmatched_capped", capped)
+    if capped:
+        logger.warning(f"번호 불일치 상한 {MAX_UNMATCHED_DOCUMENTS}건: 불일치 후보 {capped}건은 확인하지 않음")
     if deferred:
-        logger.warning(f"별표 채우기 {deferred}건은 다음 실행(한 번 실행 상한 {max_documents}건·"
-                       f"번호 불일치 상한 {MAX_UNMATCHED_DOCUMENTS}건·시간 제한)")
+        logger.warning(f"별표 채우기 {deferred}건은 다음 실행(한 번 실행 상한 {max_documents}건·시간 제한)")
     return failed

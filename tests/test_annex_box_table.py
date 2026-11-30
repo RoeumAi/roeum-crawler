@@ -34,6 +34,16 @@ def row_starting(grid, prefix, column=0):
 UNREADABLE = LSA7.replace("│", "│ ", 1)
 
 
+class TestCharWidth:
+    @pytest.mark.parametrize("char, width", [
+        ("a", 1), (" ", 1), ("가", 2), ("（", 2),                    # ASCII · W · F
+        ("│", 2), ("─", 2), ("·", 2), ("○", 2), ("①", 2), ("※", 2),  # 모호 폭(A) — 원본 선 그림은 2칸이다
+        ("¢", 1), ("¥", 1), ("ｱ", 1),                                # 좁은 글자(Na·H)
+    ])
+    def test_width_follows_east_asian_width(self, char, width):
+        assert box.char_width(char) == width
+
+
 class TestBoxTable:
     def test_header_cells_keep_spans(self):
         grid, cells = table_rows(LSA7)

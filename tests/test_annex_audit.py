@@ -381,22 +381,36 @@ def changed_now(row):
 
 
 class TestChangedRowsAreStamped:
-    """고친 행은 content_hash 를 다시 계산하고 metadata.updated_at(수집 저장 경로와 같은 ISO 문자열)을 갱신한다."""
+    """고친 행은 metadata.updated_at(수집 저장 경로와 같은 ISO 문자열)을 갱신한다. 해시는 본문이 바뀐 행만 다시 계산한다."""
 
     def fill(self, db):
         start_run_report("law")
         annex_audit.audit_skipped("law", [item()], db=db, fetch=lambda target, doc_id: law_record(1, 2),
                                   get=list_api([("100", f"000{n}00", "별표") for n in (1, 2)]))
 
-    def test_new_rows_and_total_synced_rows_get_a_new_time_and_hash(self, db, monkeypatch):
+    def test_new_rows_get_a_time_and_the_hash_of_their_text(self, db, monkeypatch):
         save_law(monkeypatch)
-        stale(rows_of(db))
-        db["law"].docs[0].update(content_hash="old", source_version_id="old")
         self.fill(db)
-        for row in rows_of(db):
+        added = [row for row in rows_of(db) if row["article_number"].startswith("별표")]
+        assert len(added) == 2
+        for row in added:
             assert changed_now(row), row["article_number"]
             assert row["content_hash"] == sha256_content(row["content"])
             assert row["source_version_id"] == f"law:{row['chunk_id']}:{row['content_hash']}"
+
+    def test_rows_with_only_a_new_total_keep_their_hash_and_get_a_new_time(self, db, monkeypatch):
+        """본문이 그대로인 대표 행은 저장 해시(본문 해시가 아닐 수 있다)를 지킨다. 옛 인용이 이 값으로 판본을 찾는다."""
+        save_law(monkeypatch)
+        stale(rows_of(db))
+        first, second = rows_of(db)
+        first.update(content_hash="stored-hash", source_version_id="stored-version")
+        del second["content_hash"], second["source_version_id"]
+        before = copy.deepcopy([first, second])
+        self.fill(db)
+        for row, old in zip((first, second), before):
+            assert changed_now(row) and row["metadata"]["total_articles"] == 4
+            old["metadata"].update(total_articles=4, updated_at=row["metadata"]["updated_at"])
+            assert row == old
 
     def test_rows_that_were_not_changed_keep_their_time_and_hash(self, db, monkeypatch):
         save_law(monkeypatch)

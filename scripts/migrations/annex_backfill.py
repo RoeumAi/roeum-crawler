@@ -145,9 +145,10 @@ def apply_restore(repo, parent: dict, result: TableRestore) -> dict:
     for child in children:
         existing = repo.collection.find_one({"chunk_id": child["chunk_id"], "metadata.is_active": {"$ne": False}})
         if existing:
-            update = {key: child[key] for key in ("content", "content_hash", "source_version_id")}
-            update.update({f"metadata.{k}": child["metadata"][k] for k in CHILD_METADATA if k in child["metadata"]})
-            if existing.get("content_hash") != child["content_hash"]:
+            update = {f"metadata.{k}": child["metadata"][k] for k in CHILD_METADATA if k in child["metadata"]}
+            if existing.get("content") != child["content"]:
+                # 본문이 같은 조각은 저장된 해시·변경일시를 지킨다.
+                update.update({key: child[key] for key in ("content", "content_hash", "source_version_id")})
                 update["metadata.updated_at"] = datetime.now().isoformat()
             repo.collection.update_one({"_id": existing["_id"]}, {"$set": update})
             counts["updated"] += 1

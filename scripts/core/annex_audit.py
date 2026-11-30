@@ -10,8 +10,8 @@ update 모드는 시행일이 같은 문서를 다시 받지 않는다. 그래�
 
 채우기는 조문 행의 본문을 건드리지 않는다. 상세 응답에서 빠진 별표만 받아 별표 행(과 검색 조각)을 새로 넣고,
 공통 칸은 같은 문서의 저장된 행에서 그대로 가져온다. 넣은 뒤 그 문서의 `total_articles` 만 함께 맞춘다.
-바꾼 대표 행은 `content_hash` 를 다시 계산하고 `metadata.updated_at` 을 갱신한다(changed_row_stamp). 야간 임베딩은
-`embedding_hash` 와 `content_hash` 를 견주고, 공개 페이지·사이트맵 lastmod·서버 내보내기는 변경일시를 본다.
+값을 바꾼 대표 행은 `metadata.updated_at` 도 갱신한다(공개 페이지·사이트맵 lastmod·서버 내보내기가 보는 칸).
+해시는 본문이 바뀐 행(새 별표 행)에만 새로 생긴다.
 
 목록의 일부 쪽을 못 받으면 받은 행으로 대조하되, 빠진 것이 확인되지 않은 문서는 '누락 없음'이 아니라
 '판단 못 함'으로 센다(그 문서의 별표 행이 못 받은 쪽에 있을 수 있다).
@@ -36,7 +36,6 @@ from typing import Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
 from scripts.core.annex_search_chunks import search_documents
-from scripts.core.database.source_versioning import build_source_version_id, sha256_content
 from scripts.core.identifiers import article_chunk_id
 from scripts.core.lawgokr_annex import (
     _annex_number, adrule_annexes, annex_articles, annex_metadata, law_annexes, record_reference_text,
@@ -291,29 +290,19 @@ def repair_document(repo, kind: Kind, document: StoredDocument, record: Optional
     return result
 
 
-def changed_row_stamp(collection_name: str, row: dict, now: str) -> dict:
-    """저장 행을 제자리에서 고칠 때 함께 쓰는 칸: 저장 경로와 같은 형식의 content_hash·source_version_id·변경일시.
-    본문이 비어 있으면 해시 칸은 건드리지 않는다."""
-    stamp = {"metadata.updated_at": now}
-    content_hash = sha256_content(row.get("content"))
-    version_id = build_source_version_id(collection_name, row.get("chunk_id") or row.get("doc_id"), content_hash)
-    if version_id:
-        stamp.update(content_hash=content_hash, source_version_id=version_id)
-    return stamp
-
-
 def sync_total_articles(repo, doc_id, total: int) -> None:
     """같은 문서의 활성 행(조문·별표·검색 조각)이 같은 total_articles 를 갖게 한다. 칸이 없는 행에는 만들지 않고,
-    값이 이미 같은 행은 건드리지 않는다. 값을 바꾼 대표 행은 해시와 변경일시도 갱신한다."""
+    값이 이미 같은 행은 건드리지 않는다. 값을 바꾼 대표 행은 변경일시도 갱신한다. 본문은 그대로라 해시 칸은
+    다시 계산하지 않는다(서버 인용 확인이 저장 당시 contentHash 로 판본을 찾고, 다시 임베딩할 까닭도 없다)."""
     rows = repo.collection.find(
         {"doc_id": doc_id, "metadata.is_active": True,
          "metadata.total_articles": {"$exists": True, "$ne": total}},
-        {"_id": 1, "doc_id": 1, "chunk_id": 1, "content": 1, "metadata.search_only": 1})
+        {"_id": 1, "metadata.search_only": 1})
     now = datetime.now().isoformat()
     for row in list(rows):
         update = {"metadata.total_articles": total}
         if not (row.get("metadata") or {}).get("search_only"):
-            update.update(changed_row_stamp(repo.collection_name, row, now))
+            update["metadata.updated_at"] = now
         repo.collection.update_one({"_id": row["_id"]}, {"$set": update})
 
 

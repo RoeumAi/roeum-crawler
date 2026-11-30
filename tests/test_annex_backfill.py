@@ -141,14 +141,16 @@ def test_only_search_parts_whose_text_changes_get_a_new_time(db, tmp_path, monke
     parent = db["law"].docs[1]
     result = box.restore_broken_table(parent["content"], parent["metadata"]["document_blocks"], LAYOUT)
     _, first, second, *_ = backfill.restored_rows(parent, result, "law")
-    same = {**first, "_id": 10, "metadata": {**first["metadata"], "updated_at": "2026-10-29"}}
+    same = {**first, "_id": 10, "content_hash": "stored-hash", "source_version_id": "stored-version",
+            "metadata": {**first["metadata"], "updated_at": "2026-10-29"}}
     changed = {**second, "_id": 11, "content": "옛 조각", "content_hash": "old",
                "metadata": {**second["metadata"], "updated_at": "2026-10-29"}}
     db["law"].docs += [same, changed]
     db["law"]._next_id = 20
     totals, _ = run(db, only="tables", apply=True, backup=str(tmp_path / "a.jsonl"))
     assert totals["restored"] == 1
-    assert same["metadata"]["updated_at"] == "2026-10-29"
+    assert (same["metadata"]["updated_at"], same["content_hash"], same["source_version_id"]) == (
+        "2026-10-29", "stored-hash", "stored-version")
     assert changed["metadata"]["updated_at"] > "2026-10-30"
     assert changed["content_hash"] == sha256_content(changed["content"])
 

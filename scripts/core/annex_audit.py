@@ -10,6 +10,8 @@ update 모드는 시행일이 같은 문서를 다시 받지 않는다. 그래�
 
 채우기는 조문 행의 본문을 건드리지 않는다. 상세 응답에서 빠진 별표만 받아 별표 행(과 검색 조각)을 새로 넣고,
 공통 칸은 같은 문서의 저장된 행에서 그대로 가져온다. 넣은 뒤 그 문서의 `total_articles` 만 함께 맞춘다.
+맞추기가 실패하면 넣은 별표는 채움으로 두고 따로 기록하며, 다음 대조가 대표 행의 값이 서로 다른 문서를 다시 맞춘다.
+상세 호출 앞에는 목록 쪽 사이와 같은 간격(LIST_PAUSE_SECONDS)을 둔다.
 값을 바꾼 대표 행은 `metadata.updated_at` 도 갱신한다(공개 페이지·사이트맵 lastmod·서버 내보내기가 보는 칸).
 해시는 본문이 바뀐 행(새 별표 행)에만 새로 생긴다.
 
@@ -45,7 +47,8 @@ from scripts.core.lawgokr_annex import (
 from scripts.core.lawgokr_openapi import ORG_CODES, PAGE_SIZE, search
 from scripts.core.lawgokr_stable_id import fetch_record
 from scripts.core.run_report import (
-    EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_annex_failure, time_budget_exhausted,
+    EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_annex_failure, note_restored_annex,
+    time_budget_exhausted,
 )
 from scripts.utils.document_extraction import ExtractServerUnavailable
 from scripts.utils.logger_config import get_logger
@@ -266,6 +269,7 @@ class RepairResult:
     failures: list = field(default_factory=list)   # (원인, 상세)
     unmatched: bool = False                        # 상세 응답에는 빠진 별표가 없다(경고, 실패 아님)
     deferred: list = field(default_factory=list)   # 시간이 없어 시작하지 않은 별표 번호
+    sync_error: str = ""                           # 넣은 뒤 total_articles 맞추기 실패(넣은 별표는 남는다)
 
 
 def last_article_index(rows: list) -> int:
@@ -307,27 +311,75 @@ def repair_document(repo, kind: Kind, document: StoredDocument, record: Optional
             continue
         last_index = index
         result.filled.append(annex.article_number)
+        if article["annex"]["extraction_quality"].get("table_source"):
+            note_restored_annex(document.doc_id, annex.article_number)
         if article["annex"]["pdf_extraction_status"] in {"partial", "failed"}:
             note_annex("partial")
     if result.filled:
-        sync_total_articles(repo, document.doc_id, last_index)
+        try:
+            sync_total_articles(repo, document.doc_id, last_index)
+        except Exception as e:  # noqa: BLE001 - 넣은 별표의 결과를 버리지 않게
+            result.sync_error = f"{type(e).__name__}: {e}"
+            logger.error(f"total_articles 맞추기 실패: {document.doc_id}: {result.sync_error}")
     return result
 
 
 def sync_total_articles(repo, doc_id, total: int) -> None:
     """같은 문서의 활성 행(조문·별표·검색 조각)이 같은 total_articles 를 갖게 한다. 칸이 없는 행에는 만들지 않고,
-    값이 이미 같은 행은 건드리지 않는다. 값을 바꾼 대표 행은 변경일시도 갱신한다. 본문은 그대로라 해시 칸은
+    값이 이미 같은 행은 건드리지 않는다. 검색 조각을 먼저 바꾼다 — 도중에 끊겨도 대표 행끼리 어긋난 채 남아
+    다음 대조(totals_differ)가 알아본다. 값을 바꾼 대표 행은 변경일시도 갱신한다. 본문은 그대로라 해시 칸은
     다시 계산하지 않는다(서버 인용 확인이 저장 당시 contentHash 로 판본을 찾고, 다시 임베딩할 까닭도 없다)."""
     rows = repo.collection.find(
         {"doc_id": doc_id, "metadata.is_active": True,
          "metadata.total_articles": {"$exists": True, "$ne": total}},
         {"_id": 1, "metadata.search_only": 1})
     now = datetime.now().isoformat()
-    for row in list(rows):
+    for row in sorted(rows, key=lambda row: not (row.get("metadata") or {}).get("search_only")):
         update = {"metadata.total_articles": total}
         if not (row.get("metadata") or {}).get("search_only"):
             update["metadata.updated_at"] = now
         repo.collection.update_one({"_id": row["_id"]}, {"$set": update})
+
+
+def totals_differ(document: StoredDocument) -> bool:
+    """대표 행끼리 total_articles 가 다른가(별표를 넣은 뒤 맞추기가 끊긴 문서)."""
+    return len({(row.get("metadata") or {}).get("total_articles") for row in document.rows
+                if "total_articles" in (row.get("metadata") or {})}) > 1
+
+
+def _sync_failed(doc_id, title: str, error: str) -> str:
+    note_annex("total_sync_failed")
+    return note_annex_failure(f"annex:doc:{doc_id}:total", title, classify_failure(error),
+                              f"total_articles 맞추기 실패(별표는 저장됨, 다음 대조가 다시 맞춤): {error}")
+
+
+def resync_totals(db, kind: Kind, documents: list, should_stop: Callable[[], bool]) -> list[str]:
+    """저장된 개수가 어긋난 문서를 다시 맞춘다. 실패 대상을 돌려준다."""
+    failed, repo = [], None
+    for document in filter(totals_differ, documents):
+        if should_stop():
+            break
+        try:
+            if repo is None:
+                from scripts.core.database.unified_repository import UnifiedDocumentRepository
+                repo = UnifiedDocumentRepository(db, collection_name=kind.collection)
+            sync_total_articles(repo, document.doc_id, last_article_index(document.rows))
+            note_annex("total_resynced")
+            logger.info(f"📎 total_articles 다시 맞춤: {document.doc_id}")
+        except Exception as e:  # noqa: BLE001 - 다음 대조가 다시 맞춘다
+            logger.error(f"total_articles 다시 맞추기 실패: {document.doc_id}: {type(e).__name__}: {e}")
+            failed.append(_sync_failed(document.doc_id, document.template.get("title", ""),
+                                       f"{type(e).__name__}: {e}"))
+    return failed
+
+
+def paced(fetch: Callable, pause_seconds: float, sleep: Callable[[float], None]) -> Callable:
+    """상세 호출 앞에 간격을 둔다(간격 없이 이어 부르면 law.go.kr 이 연결을 끊는다)."""
+    def call(target: str, seq: str):
+        if pause_seconds:
+            sleep(pause_seconds)
+        return fetch(target, seq)
+    return call
 
 
 @dataclass(frozen=True)
@@ -402,7 +454,8 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
                   max_documents: int = MAX_REPAIR_DOCUMENTS, today: Optional[date] = None,
                   time_limit_seconds: float = ANNEX_TIME_LIMIT_SECONDS,
                   clock: Callable[[], float] = time.monotonic,
-                  stop_at: Optional[float] = None) -> list[str]:
+                  stop_at: Optional[float] = None, pause_seconds: Optional[float] = None,
+                  sleep: Callable[[float], None] = time.sleep) -> list[str]:
     """update 모드가 건너뛴 목록 항목의 별표를 대조하고 빠진 것을 채운다. 채우지 못한 대상을 돌려준다.
 
     stop_at: 이 시각(epoch 초)부터는 새 일을 시작하지 않는다(일일 실행 상한 보호).
@@ -410,7 +463,9 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
     호출하는 쪽(crawl.py)이 맡는다.
     """
     kind = KINDS[collection_name]
-    fetch = fetch or fetch_record
+    if pause_seconds is None:
+        pause_seconds = 0 if get else LIST_PAUSE_SECONDS   # get 은 시험용 가짜 목록 API
+    fetch = paced(fetch or fetch_record, pause_seconds, sleep)
     if db is None:
         from scripts.core.database.mongo_client import get_mongo_db
         db = get_mongo_db()
@@ -434,16 +489,14 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
         note_annex("unchecked", len(documents))
         logger.warning(f"별표 대조 건너뜀(시간 부족): 문서 {len(documents)}건은 다음 실행")
         return []
-    failed = []
-    page_errors: list = []
+    failed = resync_totals(db, kind, documents, out_of_time)
+    page_errors: list = []   # (부처, 쪽, 상세)
     cut_short: list = []
 
     def page_failed(org: str, page: int, error: Exception) -> None:
         detail = f"law.go.kr Open API 별표 목록 {page}쪽 조회 실패(org={org}): {type(error).__name__}: {error}"
         logger.error(detail)
-        note_annex("list_page_failed")
-        page_errors.append(page)
-        failed.append(note_annex_failure(f"annex-list:{org}:list-page:{page}", "", LAWGOKR_API_ERROR, detail))
+        page_errors.append((org, page, detail))
 
     def stop_listing() -> bool:
         if out_of_time():
@@ -451,8 +504,12 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
         return bool(cut_short)
 
     try:
-        listed = fetch_listed_annexes(kind, get=get, pause_seconds=0 if get else LIST_PAUSE_SECONDS,
+        listed = fetch_listed_annexes(kind, get=get, pause_seconds=pause_seconds,
                                       on_page_error=page_failed, should_stop=stop_listing)
+        # 목록 전체가 실패하면 쪽 실패는 세지 않는다(장애 하나를 한 번만 — 아래 'annex-list' 에 원인이 담긴다).
+        for org, page, detail in page_errors:
+            note_annex("list_page_failed")
+            failed.append(note_annex_failure(f"annex-list:{org}:list-page:{page}", "", LAWGOKR_API_ERROR, detail))
     except Exception as e:  # noqa: BLE001 - 목록을 못 받아도 시행 예정본은 대조한다
         logger.error(f"별표 목록 조회 실패: {type(e).__name__}: {e}")
         note_annex("check_failed")
@@ -528,6 +585,8 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
         if result.failures:
             failed.append(_fail(document.doc_id, title, result.failures[0][0],
                                 "; ".join(detail for _, detail in result.failures)))
+        if result.sync_error:
+            failed.append(_sync_failed(document.doc_id, title, result.sync_error))
     note_annex("missing_documents", missing_documents)
     note_annex("missing", missing)
     note_annex("deferred_documents", deferred + partly_deferred)

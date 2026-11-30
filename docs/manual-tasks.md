@@ -113,6 +113,7 @@ python3 manual.py pdf-reparse --include-complete --apply     # complete 였던 �
 - 깨진 표: 저장된 별표 행의 본문·`content_hash`·`source_version_id`·`metadata.document_blocks`·`extraction_quality`·`updated_at` 만 제자리에서 바꾼다(`is_active`·`is_upcoming`·`version`·`previous_version_id`·`update_summary`·임베딩 칸은 그대로). `updated_at` 이 바뀌므로 공개 페이지·사이트맵 lastmod·서버 내보내기가 바뀐 문서로 본다. 검색 조각은 본문이 바뀐 것만 해시와 `updated_at` 을 바꾼다. 빠진 별표를 넣은 문서는 `total_articles` 를 바꾼 대표 행의 `updated_at` 도 갱신한다(본문이 그대로라 해시는 두고, 이 두 칸은 `--backup` 에 남지 않는다). 야간 임베딩 작업은 `content_hash` 가 `embedding_hash` 와 달라진 행을 다시 임베딩한다. 긴 별표는 검색 조각을 새 본문으로 다시 나누고, 짧아져 더 나누지 않으면 `metadata.search_part_count` 를 지운다. 추출 서버가 필요 없어 로컬에서 돌릴 수 있고, `--backup` 파일(바꾸기 전 행, 벡터 포함)이 필수다.
 - 복원 보류: PDF 추출 결과의 글자(머리 줄·표 앞뒤 문단·'비고'·각주 포함)가 복원본에 하나라도 없으면 그 별표는 고치지 않는다(쪽마다 되풀이된 표 머리 줄과 가운뎃점 모양 차이는 제외). 미리 보기의 '복원 보류' 줄에 사유가 나온다.
 - 반영하면 공개 법률 페이지 갱신 신호(`LEGALDB_DISPATCH_TOKEN`)를 보낸다. 토큰이 없으면 건너뛰었다고 출력하며, 다음 일일 실행이 같은 신호를 보낸다.
+- **일일 대조가 켜지는 배포 직후, 다음 00:00 실행 전에 `--only tables --apply` 를 한 번 돌린다**(백업이 남는 경로로 저장된 표를 먼저 맞춘다). 일일 실행도 표를 되살려 받으면 저장된 짝 판본(현행·시행 예정)의 같은 별표를 함께 되살리지만 백업 파일은 남기지 않는다. 일일 요약에 '짝 판본 표 복원 보류·실패·미룸'이 보이면 `--only tables --doc-id <id>` 로 확인한다.
 - 표를 고친 뒤 다음 일일 실행의 시행 버전 재계산이 시행 예정본의 신구 대비(`update_summary`)를 새 본문으로 다시 만든다. 현행본과 예정본을 함께 고쳐야 가짜 '개정'이 생기지 않는다(문서를 고르지 않으면 함께 고쳐진다).
 
 ```bash

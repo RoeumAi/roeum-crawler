@@ -387,6 +387,26 @@ async def check_skipped_annexes(config, items: list, scraper_started_at: float) 
         note_annex_failure("annex-audit", "", classify_failure(f"{type(e).__name__}: {e}"), f"{type(e).__name__}: {e}")
 
 
+async def restore_partner_annexes(config, run_report, scraper_started_at: float) -> None:
+    """이번 실행에서 표를 되살린 별표의 짝 판본(같은 법의 저장된 현행·시행 예정)도 되살린다(scripts/core/annex_restore.py).
+
+    수집과 별표 대조가 끝난 뒤에 돌린다. 신구 대비는 run_daily.sh 가 crawl.py 뒤에 계산한다.
+    """
+    if not config.annex_audit or not run_report.restored_annexes:
+        return
+    from scripts.core import annex_restore
+    from scripts.core.annex_audit import ANNEX_RUN_DEADLINE_SECONDS
+    try:
+        await asyncio.to_thread(annex_restore.restore_partner_tables, config.collection_name,
+                                set(run_report.restored_annexes),
+                                stop_at=detail_deadline(ANNEX_RUN_DEADLINE_SECONDS, scraper_started_at))
+    except Exception as e:  # noqa: BLE001 - 짝 복원 실패가 수집 결과를 지우지 않게
+        print(f"❌ 짝 판본 별표 복원 오류: {type(e).__name__}: {e}")
+        note_annex("partner_failed")
+        note_annex_failure("annex-audit:partner", "", classify_failure(f"{type(e).__name__}: {e}"),
+                           f"{type(e).__name__}: {e}")
+
+
 def annex_result(run_report) -> dict:
     """결과에 싣는 별표 건수와 별표 실패 대상. 대조도 별표 수집도 없었으면 칸을 만들지 않는다."""
     result = {"annex": dict(run_report.annex_counts)} if run_report.annex_counts else {}
@@ -505,6 +525,7 @@ async def run_single_scraper(
             if not urls:
                 print("ℹ️  신규/변경 항목이 없습니다. 건너뜁니다.")
                 await check_skipped_annexes(config, skipped_items, started_at)
+                await restore_partner_annexes(config, run_report, started_at)
                 return {
                     "status": "success",
                     "total_urls": total_discovered,
@@ -584,6 +605,7 @@ async def run_single_scraper(
 
         # 새 문서를 먼저 받고 나서 건너뛴 문서의 별표를 대조한다.
         await check_skipped_annexes(config, skipped_items, started_at)
+        await restore_partner_annexes(config, run_report, started_at)
 
         return {
             "status": "success" if success_count + no_change_count > 0 or not results else "failed",

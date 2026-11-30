@@ -26,6 +26,10 @@ class FakeCollection:
                     if value not in condition["$in"]:
                         matched = False
                         break
+                elif isinstance(condition, dict) and "$ne" in condition:
+                    if value == condition["$ne"]:
+                        matched = False
+                        break
                 elif value != condition:
                     matched = False
                     break

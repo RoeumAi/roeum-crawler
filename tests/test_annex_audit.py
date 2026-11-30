@@ -333,8 +333,8 @@ class TestAudit:
             "law", [item()], db=db, fetch=never_fetch,
             get=lambda url, params=None, timeout=None: Mock(
                 json=Mock(return_value={"Search": "안내"}), raise_for_status=Mock()))
-        assert failed == list(report.annex_failures) and failed[-1] == "law:annex-list"
-        assert report.annex_counts["list_page_failed"] == 2  # 두 부처의 첫 쪽
+        assert failed == list(report.annex_failures) == ["law:annex-list"]
+        assert report.annex_counts["list_page_failed"] == 0  # 목록 전체 장애는 '대조 실패' 하나로 센다
         assert report.annex_counts["check_failed"] == 1 and report.failed_targets == []
 
     def test_repair_cap_defers_the_rest(self, db, monkeypatch):
@@ -680,7 +680,9 @@ class TestListPageFailure:
         save_law(monkeypatch)
         report, failed = self.audit(db, [item()], paged_list_api(
             [], broken={("1492000", 1), ("1790365", 1)}), never_fetch)
-        assert "law:annex-list" in failed and report.annex_counts["check_failed"] == 1
+        assert failed == ["law:annex-list"] == list(report.annex_failures)  # 장애 하나는 한 번만 센다
+        assert dict(report.annex_counts) == {"check_failed": 1}
+        assert "끊김" in report.annex_failures["law:annex-list"]["detail"]
 
 
 class TestNothingToCompare:
@@ -791,6 +793,93 @@ class TestArticleIndex:
         added = rows_of(db, number="별표1")[0]["metadata"]
         assert added["article_index"] == expected
         assert {row["metadata"]["total_articles"] for row in rows_of(db)} == {expected}
+
+
+class TestTotalSyncFailure:
+    """별표를 넣은 뒤 total_articles 맞추기가 실패해도 넣은 별표는 채움으로 남고, 다음 실행이 다시 맞춘다."""
+
+    def audit(self, db, listed=(("100", "000100", "별표"), ("100", "000200", "별표")), fetch=None):
+        report = start_run_report("law")
+        failed = annex_audit.audit_skipped("law", [item()], db=db, get=list_api(list(listed)),
+                                           fetch=fetch or (lambda t, d: law_record(1, 2)))
+        return report, failed
+
+    @staticmethod
+    def totals(db):
+        return sorted(row["metadata"]["total_articles"] for row in rows_of(db))
+
+    def test_filled_annexes_are_kept_and_the_failure_is_recorded_separately(self, db, monkeypatch):
+        save_law(monkeypatch)
+        db["law"].fail_update = lambda update, filter_: "metadata.total_articles" in update.get("$set", {})
+        report, failed = self.audit(db)
+        assert (report.annex_counts["filled"], report.annex_counts["failed"],
+                report.annex_counts["total_sync_failed"]) == (2, 0, 1)
+        assert failed == ["law:annex:doc:100:total"] and "write failed" in report.annex_failures[failed[0]]["detail"]
+        assert len(rows_of(db, number="별표1") + rows_of(db, number="별표2")) == 2
+        assert self.totals(db) == [2, 2, 3, 4]
+
+    def test_next_run_resyncs_a_document_whose_stored_totals_differ(self, db, monkeypatch):
+        save_law(monkeypatch)
+        db["law"].fail_update = lambda update, filter_: "metadata.total_articles" in update.get("$set", {})
+        self.audit(db)
+        db["law"].fail_update = None
+        report, failed = self.audit(db, fetch=never_fetch)
+        assert failed == [] and report.annex_counts["total_resynced"] == 1
+        assert self.totals(db) == [4, 4, 4, 4]
+        stamps = [row["metadata"]["updated_at"] for row in rows_of(db)]
+        report, _ = self.audit(db, fetch=never_fetch)
+        assert not report.annex_counts["total_resynced"]
+        assert [row["metadata"]["updated_at"] for row in rows_of(db)] == stamps
+
+    def test_resync_failure_is_reported_and_the_audit_continues(self, db, monkeypatch):
+        save_law(monkeypatch)
+        rows_of(db)[0]["metadata"]["total_articles"] = 9
+        db["law"].fail_update = lambda update, filter_: "metadata.total_articles" in update.get("$set", {})
+        report, failed = self.audit(db, [("100", "000100", "별표")], fetch=lambda t, d: law_record(1))
+        assert "law:annex:doc:100:total" in failed and report.annex_counts["filled"] == 1
+
+    def test_search_parts_are_synced_before_representative_rows(self, db, monkeypatch):
+        """도중에 끊겨도 대표 행끼리 어긋난 채 남아 다음 대조가 알아본다."""
+        save_law(monkeypatch, annexes=(1,))
+        part = copy.deepcopy(rows_of(db, number="별표1")[0])
+        part.update(_id=500, chunk_id="part")
+        part["metadata"]["search_only"] = True
+        db["law"].docs.append(part)
+        order = []
+        db["law"].fail_update = lambda update, filter_: order.append(filter_["_id"]) or False
+        annex_audit.sync_total_articles(Mock(collection=db["law"]), "100", 7)
+        assert order[0] == 500 and len(order) == 4
+
+    def test_manual_backfill_reports_it_too(self, db, monkeypatch):
+        from scripts.migrations import annex_backfill as backfill
+        save_law(monkeypatch)
+        db["law"].fail_update = lambda update, filter_: "metadata.total_articles" in update.get("$set", {})
+        lines = []
+        totals = backfill.run(db, ["law"], only="missing", apply=True, fetch=lambda t, d: law_record(1),
+                              interval=0, out=lines.append)
+        assert (totals["filled"], totals["failed"]) == (1, 1) and "total_articles" in "\n".join(lines)
+
+
+class TestDetailCallPause:
+    def test_every_detail_call_waits_the_list_interval(self, db, monkeypatch):
+        save_many_laws(db, monkeypatch, 3)
+        items, listed = many(3)
+        items[0]["is_upcoming"] = True
+        events = []
+        start_run_report("law")
+        annex_audit.audit_skipped("law", items, db=db, get=list_api(listed), pause_seconds=1.0,
+                                  sleep=events.append,
+                                  fetch=lambda t, d: events.append("call") or law_record(1))
+        assert events == [1.0, "call"] * 3
+
+    def test_real_runs_pause_by_default(self, db, monkeypatch):
+        save_law(monkeypatch)
+        monkeypatch.setattr(annex_audit, "fetch_listed_annexes",
+                            lambda *a, **k: {"100": annex_audit.Counter({"별표1": 1})})
+        waits = []
+        start_run_report("law")
+        annex_audit.audit_skipped("law", [item()], db=db, sleep=waits.append, fetch=lambda t, d: law_record(1))
+        assert waits == [annex_audit.LIST_PAUSE_SECONDS] and annex_audit.LIST_PAUSE_SECONDS > 0
 
 
 class TestCrawlWiring:
@@ -907,6 +996,25 @@ class TestReports:
             {"law": {"status": "success", "total_urls": 1, "annex": {key: 3}}}, missing_attempt=False,
             last_crawl_exit_code=0, refresh_exit_code=0, attempts=1, duration_minutes=1)
         assert label in result["summary"] and result["failed"] == 0
+
+    @pytest.mark.parametrize("key, batch, daily", [
+        ("list_unknown", "판단 못 함 3", "목록 일부 실패로 판단 못 함 문서 3"),
+        ("deferred_documents", "다음 실행 문서 3", "다음 실행 문서 3"),
+        ("deferred_annexes", "미룬 별표 3", "시간 부족으로 미룬 별표 3"),
+        ("unmatched_capped", "상한 미확인 3", "번호 불일치 상한으로 확인 안 한 문서 3"),
+        ("total_sync_failed", "개수 맞춤 실패 3", "total_articles 맞춤 실패 문서 3"),
+        ("total_resynced", "개수 다시 맞춤 3", "total_articles 다시 맞춘 문서 3"),
+        ("partner_restored", "짝 판본 복원 3", "짝 판본 표 복원 3"),
+        ("partner_held", "짝 판본 보류 3", "짝 판본 표 복원 보류 3"),
+        ("partner_failed", "짝 판본 실패 3", "짝 판본 복원 실패 3"),
+        ("partner_deferred", "짝 판본 미룸 3", "시간 부족으로 미룬 짝 판본 3")])
+    def test_both_summaries_show_deferred_unjudged_capped_and_partner_counts(self, key, batch, daily):
+        from scripts.report.batch_result import build_batch_result
+        scrapers = {"law": {"status": "success", "total_urls": 1, "skipped": 1, "annex": {key: 3}}}
+        result, _ = build_batch_result(scrapers, missing_attempt=False, last_crawl_exit_code=0,
+                                       refresh_exit_code=0, attempts=1, duration_minutes=1)
+        assert batch in result["summary"] and result["failed"] == 0
+        assert daily in self.message(scrapers)["description"]
 
     def test_batch_summary_shows_annex_numbers_without_counting_them_failed(self):
         from scripts.report.batch_result import build_batch_result

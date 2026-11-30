@@ -21,7 +21,7 @@ from scripts.core.database.refresh_promotion import (
     group_active_documents_by_stable_id,
     plan_group_transitions,
 )
-from scripts.core.database.upcoming_diff_sync import sync_collection_upcoming_diffs
+from scripts.core.database.upcoming_diff_sync import DISPLAY_ROWS, sync_collection_upcoming_diffs
 
 logger = get_logger(__name__, scraper_type='refresh_current_status')
 
@@ -44,10 +44,10 @@ def apply_promotion(collection, group_id: str, plan: Dict) -> None:
 
         if plan["old_current"]:
             old_articles = list(collection.find(
-                {"doc_id": plan["old_current"]}, {"article_number": 1, "content": 1}
+                {"doc_id": plan["old_current"], **DISPLAY_ROWS}, {"article_number": 1, "content": 1}
             ))
             new_articles = list(collection.find(
-                {"doc_id": new_current}, {"article_number": 1, "content": 1}
+                {"doc_id": new_current, **DISPLAY_ROWS}, {"article_number": 1, "content": 1}
             ))
             diffs = ArticleDiffBuilder.build(*comparable_articles(old_articles, new_articles))
             new_by_article = {a["article_number"]: a for a in new_articles}

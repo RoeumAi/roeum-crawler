@@ -12,6 +12,7 @@ def repo_failing_on(call_number: int) -> Mock:
     """n번째 upsert 호출만 예외를 던지는 저장소."""
     repo = Mock()
     repo.collection.find_one.return_value = None
+    repo.collection.find.return_value = []
     calls = {"n": 0}
 
     def upsert(doc):

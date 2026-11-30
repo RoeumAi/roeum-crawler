@@ -818,18 +818,73 @@ class TestTotalSyncFailure:
         assert len(rows_of(db, number="별표1") + rows_of(db, number="별표2")) == 2
         assert self.totals(db) == [2, 2, 3, 4]
 
-    def test_next_run_resyncs_a_document_whose_stored_totals_differ(self, db, monkeypatch):
+    @staticmethod
+    def fail_first_total_write(db):
+        failures = []
+
+        def once(update, filter_):
+            if failures or "metadata.total_articles" not in update.get("$set", {}):
+                return False
+            failures.append(True)
+            return True
+        db["law"].fail_update = once
+
+    def test_a_failed_sync_is_retried_at_the_end_of_the_same_run(self, db, monkeypatch):
+        save_law(monkeypatch)
+        self.fail_first_total_write(db)
+        report, failed = self.audit(db)
+        assert (failed, report.annex_failures) == ([], {})
+        assert (report.annex_counts["total_resynced"], report.annex_counts["total_sync_failed"]) == (1, 0)
+        assert self.totals(db) == [4, 4, 4, 4]
+
+    def test_the_retry_counts_the_stored_rows_instead_of_raising_them_to_the_largest_value(self, db, monkeypatch):
+        """대표 행(조문·별표)만 센다. 검색 조각·꺼진 행은 세지 않고, 큰 옛 값으로 끌어올리지 않는다."""
+        save_law(monkeypatch)
+        stale = rows_of(db)[0]
+        stale["metadata"]["total_articles"] = 9
+        part, retired = copy.deepcopy(stale), copy.deepcopy(stale)
+        part.update(_id=500, chunk_id="part")
+        part["metadata"]["search_only"] = True
+        retired.update(_id=501, chunk_id="retired")
+        retired["metadata"]["is_active"] = False
+        db["law"].docs += [part, retired]
+        self.fail_first_total_write(db)
+        report, failed = self.audit(db)
+        assert failed == [] and report.annex_counts["total_resynced"] == 1
+        assert {row["metadata"]["total_articles"] for row in rows_of(db) if row["metadata"]["is_active"]} == {4}
+        assert retired["metadata"]["total_articles"] == 9
+
+    def test_the_retry_does_not_touch_rows_that_already_have_the_value(self, db, monkeypatch):
+        save_law(monkeypatch)
+        calls = []
+
+        def second_write_fails_once(update, filter_):
+            if "metadata.total_articles" not in update.get("$set", {}):
+                return False
+            calls.append(filter_["_id"])
+            return len(calls) == 2
+        db["law"].fail_update = second_write_fails_once
+        report, failed = self.audit(db)
+        assert failed == [] and report.annex_counts["total_resynced"] == 1
+        assert calls.count(calls[0]) == 1 and self.totals(db) == [4, 4, 4, 4]
+
+    def test_without_a_failure_record_differing_totals_are_left_alone(self, db, monkeypatch):
+        save_law(monkeypatch, annexes=(1,))
+        rows_of(db)[0]["metadata"]["total_articles"] = 9
+        stored = copy.deepcopy(db["law"].docs)
+        report, failed = self.audit(db, [("100", "000100", "별표")], fetch=never_fetch)
+        assert failed == [] and not report.annex_counts["total_resynced"]
+        assert db["law"].docs == stored
+
+    def test_the_next_run_does_not_resync_a_document_that_failed_before(self, db, monkeypatch):
         save_law(monkeypatch)
         db["law"].fail_update = lambda update, filter_: "metadata.total_articles" in update.get("$set", {})
         self.audit(db)
         db["law"].fail_update = None
+        stored = copy.deepcopy(db["law"].docs)
         report, failed = self.audit(db, fetch=never_fetch)
-        assert failed == [] and report.annex_counts["total_resynced"] == 1
-        assert self.totals(db) == [4, 4, 4, 4]
-        stamps = [row["metadata"]["updated_at"] for row in rows_of(db)]
-        report, _ = self.audit(db, fetch=never_fetch)
-        assert not report.annex_counts["total_resynced"]
-        assert [row["metadata"]["updated_at"] for row in rows_of(db)] == stamps
+        assert failed == [] and not report.annex_counts["total_resynced"]
+        assert db["law"].docs == stored
 
     def test_resync_failure_is_reported_and_the_audit_continues(self, db, monkeypatch):
         save_law(monkeypatch)
@@ -837,18 +892,6 @@ class TestTotalSyncFailure:
         db["law"].fail_update = lambda update, filter_: "metadata.total_articles" in update.get("$set", {})
         report, failed = self.audit(db, [("100", "000100", "별표")], fetch=lambda t, d: law_record(1))
         assert "law:annex:doc:100:total" in failed and report.annex_counts["filled"] == 1
-
-    def test_search_parts_are_synced_before_representative_rows(self, db, monkeypatch):
-        """도중에 끊겨도 대표 행끼리 어긋난 채 남아 다음 대조가 알아본다."""
-        save_law(monkeypatch, annexes=(1,))
-        part = copy.deepcopy(rows_of(db, number="별표1")[0])
-        part.update(_id=500, chunk_id="part")
-        part["metadata"]["search_only"] = True
-        db["law"].docs.append(part)
-        order = []
-        db["law"].fail_update = lambda update, filter_: order.append(filter_["_id"]) or False
-        annex_audit.sync_total_articles(Mock(collection=db["law"]), "100", 7)
-        assert order[0] == 500 and len(order) == 4
 
     def test_manual_backfill_reports_it_too(self, db, monkeypatch):
         from scripts.migrations import annex_backfill as backfill

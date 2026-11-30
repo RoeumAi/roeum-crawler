@@ -113,7 +113,7 @@ python3 manual.py pdf-reparse --include-complete --apply     # complete 였던 �
 - 깨진 표: 저장된 별표 행의 본문·`content_hash`·`source_version_id`·`metadata.document_blocks`·`extraction_quality`·`updated_at` 만 제자리에서 바꾼다(`is_active`·`is_upcoming`·`version`·`previous_version_id`·`update_summary`·임베딩 칸은 그대로). `updated_at` 이 바뀌므로 공개 페이지·사이트맵 lastmod·서버 내보내기가 바뀐 문서로 본다. 검색 조각은 본문이 바뀐 것만 해시와 `updated_at` 을 바꾼다. 빠진 별표를 넣은 문서는 `total_articles` 를 바꾼 대표 행의 `updated_at` 도 갱신한다(본문이 그대로라 해시는 두고, 이 두 칸은 `--backup` 에 남지 않는다). 야간 임베딩 작업은 `content_hash` 가 `embedding_hash` 와 달라진 행을 다시 임베딩한다. 긴 별표는 검색 조각을 새 본문으로 다시 나누고, 짧아져 더 나누지 않으면 `metadata.search_part_count` 를 지운다. 추출 서버가 필요 없어 로컬에서 돌릴 수 있고, `--backup` 파일(바꾸기 전 행, 벡터 포함)이 필수다.
 - 복원 보류: PDF 추출 결과의 글자(머리 줄·표 앞뒤 문단·'비고'·각주 포함)가 복원본에 하나라도 없으면 그 별표는 고치지 않는다(쪽마다 되풀이된 표 머리 줄과 가운뎃점 모양 차이는 제외). 미리 보기의 '복원 보류' 줄에 사유가 나온다.
 - 반영하면 공개 법률 페이지 갱신 신호(`LEGALDB_DISPATCH_TOKEN`)를 보낸다. 토큰이 없으면 건너뛰었다고 출력하며, 다음 일일 실행이 같은 신호를 보낸다.
-- **이미 저장된 깨진 표를 고치는 길은 이 명령(`--only tables --apply --backup`)뿐이다.** 일일 실행은 저장된 별표 행의 표를 고치지 않는다(새로 받는 별표만 되살려 저장한다).
+- **이미 저장된 깨진 표를 고치는 길은 이 명령(`--only tables --apply --backup`)뿐이다.** 일일 실행은 저장된 별표 행의 표를 고치지 않는다. 새 판이나 그 판에 없던 별표만 되살려 저장하고, 같은 판을 다시 저장할 때 복원 없이 저장된 별표는 PDF 결과 그대로 둔다(이미 되살려 저장한 별표는 다시 되살려 유지한다).
 - **인용 영향:** 고친 행은 본문이 바뀌므로 `content_hash`·`source_version_id` 가 바뀐다. 서버의 인용 확인은 저장 당시 `contentHash` 로 판본을 찾으므로, 그 행을 인용한 옛 답변은 '내용 바뀜'으로 보일 수 있다(금액·글이 같아도 표 모양이 바뀐 것). `--backup` 파일에 바꾸기 전 행이 남는다.
 - 시행 예정본의 신구 대비(`update_summary`)는 다음 일일 실행이 다시 만든다. 현행본·예정본 중 한쪽만 고쳐져 있어도 표 서식 차이는 '변경 없음'이다(README '신구 대비의 별표 비교').
 

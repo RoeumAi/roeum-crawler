@@ -10,7 +10,8 @@ update 모드는 시행일이 같은 문서를 다시 받지 않는다. 그래�
 
 채우기는 조문 행의 본문을 건드리지 않는다. 상세 응답에서 빠진 별표만 받아 별표 행(과 검색 조각)을 새로 넣고,
 공통 칸은 같은 문서의 저장된 행에서 그대로 가져온다. 넣은 뒤 그 문서의 `total_articles` 만 함께 맞춘다.
-맞추기가 실패하면 넣은 별표는 채움으로 두고 따로 기록하며, 다음 대조가 대표 행의 값이 서로 다른 문서를 다시 맞춘다.
+맞추기가 실패하면 넣은 별표는 채움으로 두고, 같은 실행의 끝에서 그 문서만 저장된 대표 행(조문·별표) 수로 한 번 더 맞춘다.
+그래도 실패하면 따로 기록한다. 실패 기록은 실행을 넘어 남지 않으므로 다음 실행은 개수를 다시 맞추지 않는다.
 상세 호출 앞에는 목록 쪽 사이와 같은 간격(LIST_PAUSE_SECONDS)을 둔다.
 값을 바꾼 대표 행은 `metadata.updated_at` 도 갱신한다(공개 페이지·사이트맵 lastmod·서버 내보내기가 보는 칸).
 해시는 본문이 바뀐 행(새 별표 행)에만 새로 생긴다.
@@ -323,50 +324,45 @@ def repair_document(repo, kind: Kind, document: StoredDocument, record: Optional
 
 def sync_total_articles(repo, doc_id, total: int) -> None:
     """같은 문서의 활성 행(조문·별표·검색 조각)이 같은 total_articles 를 갖게 한다. 칸이 없는 행에는 만들지 않고,
-    값이 이미 같은 행은 건드리지 않는다. 검색 조각을 먼저 바꾼다 — 도중에 끊겨도 대표 행끼리 어긋난 채 남아
-    다음 대조(totals_differ)가 알아본다. 값을 바꾼 대표 행은 변경일시도 갱신한다. 본문은 그대로라 해시 칸은
+    값이 이미 같은 행은 건드리지 않는다. 값을 바꾼 대표 행은 변경일시도 갱신한다. 본문은 그대로라 해시 칸은
     다시 계산하지 않는다(서버 인용 확인이 저장 당시 contentHash 로 판본을 찾고, 다시 임베딩할 까닭도 없다)."""
     rows = repo.collection.find(
         {"doc_id": doc_id, "metadata.is_active": True,
          "metadata.total_articles": {"$exists": True, "$ne": total}},
         {"_id": 1, "metadata.search_only": 1})
     now = datetime.now().isoformat()
-    for row in sorted(rows, key=lambda row: not (row.get("metadata") or {}).get("search_only")):
+    for row in rows:
         update = {"metadata.total_articles": total}
         if not (row.get("metadata") or {}).get("search_only"):
             update["metadata.updated_at"] = now
         repo.collection.update_one({"_id": row["_id"]}, {"$set": update})
 
 
-def totals_differ(document: StoredDocument) -> bool:
-    """대표 행끼리 total_articles 가 다른가(별표를 넣은 뒤 맞추기가 끊긴 문서)."""
-    return len({(row.get("metadata") or {}).get("total_articles") for row in document.rows
-                if "total_articles" in (row.get("metadata") or {})}) > 1
+def stored_total(collection, doc_id) -> int:
+    """저장된 대표 행(활성 조문·별표) 수. 검색 조각은 세지 않는다."""
+    return collection.count_documents({"doc_id": doc_id, "metadata.is_active": True,
+                                       "metadata.search_only": {"$ne": True}})
 
 
 def _sync_failed(doc_id, title: str, error: str) -> str:
     note_annex("total_sync_failed")
     return note_annex_failure(f"annex:doc:{doc_id}:total", title, classify_failure(error),
-                              f"total_articles 맞추기 실패(별표는 저장됨, 다음 대조가 다시 맞춤): {error}")
+                              f"total_articles 맞추기 실패(별표는 저장됨, 다음 실행은 다시 맞추지 않음): {error}")
 
 
-def resync_totals(db, kind: Kind, documents: list, should_stop: Callable[[], bool]) -> list[str]:
-    """저장된 개수가 어긋난 문서를 다시 맞춘다. 실패 대상을 돌려준다."""
-    failed, repo = [], None
-    for document in filter(totals_differ, documents):
-        if should_stop():
-            break
+def resync_totals(repo, unsynced: list) -> list[str]:
+    """이번 실행에서 별표를 넣었으나 개수 맞추기에 실패한 문서 [(doc_id, 문서명)] 만 한 번 더 맞춘다.
+    그래도 실패한 대상을 돌려준다."""
+    failed = []
+    for doc_id, title in unsynced:
         try:
-            if repo is None:
-                from scripts.core.database.unified_repository import UnifiedDocumentRepository
-                repo = UnifiedDocumentRepository(db, collection_name=kind.collection)
-            sync_total_articles(repo, document.doc_id, last_article_index(document.rows))
-            note_annex("total_resynced")
-            logger.info(f"📎 total_articles 다시 맞춤: {document.doc_id}")
-        except Exception as e:  # noqa: BLE001 - 다음 대조가 다시 맞춘다
-            logger.error(f"total_articles 다시 맞추기 실패: {document.doc_id}: {type(e).__name__}: {e}")
-            failed.append(_sync_failed(document.doc_id, document.template.get("title", ""),
-                                       f"{type(e).__name__}: {e}"))
+            sync_total_articles(repo, doc_id, stored_total(repo.collection, doc_id))
+        except Exception as e:  # noqa: BLE001 - 넣은 별표의 결과를 버리지 않게
+            logger.error(f"total_articles 다시 맞추기 실패: {doc_id}: {type(e).__name__}: {e}")
+            failed.append(_sync_failed(doc_id, title, f"{type(e).__name__}: {e}"))
+            continue
+        note_annex("total_resynced")
+        logger.info(f"📎 total_articles 다시 맞춤: {doc_id}")
     return failed
 
 
@@ -486,7 +482,7 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
         note_annex("unchecked", len(documents))
         logger.warning(f"별표 대조 건너뜀(시간 부족): 문서 {len(documents)}건은 다음 실행")
         return []
-    failed = resync_totals(db, kind, documents, out_of_time)
+    failed: list = []
     page_errors: list = []   # (부처, 쪽, 상세)
     cut_short: list = []
 
@@ -534,6 +530,7 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
     repo = UnifiedDocumentRepository(db, collection_name=kind.collection)
     ordered = repair_order(gaps, today or date.today())
     attempted = unmatched = capped = missing = missing_documents = deferred = partly_deferred = 0
+    unsynced: list = []   # (doc_id, 문서명) — 별표는 넣었으나 total_articles 맞추기가 실패한 문서
 
     def skip_as_mismatch(gap: Gap) -> bool:
         return unmatched >= MAX_UNMATCHED_DOCUMENTS and gap.numbering_only
@@ -583,7 +580,8 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
             failed.append(_fail(document.doc_id, title, result.failures[0][0],
                                 "; ".join(detail for _, detail in result.failures)))
         if result.sync_error:
-            failed.append(_sync_failed(document.doc_id, title, result.sync_error))
+            unsynced.append((document.doc_id, title))
+    failed += resync_totals(repo, unsynced)
     note_annex("missing_documents", missing_documents)
     note_annex("missing", missing)
     note_annex("deferred_documents", deferred + partly_deferred)

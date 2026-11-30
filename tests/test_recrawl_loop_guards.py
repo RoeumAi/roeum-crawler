@@ -155,6 +155,7 @@ class AdruleSaveCreatedAtTest(unittest.TestCase):
         from scripts.adrule.logic import scraper as adrule_scraper
 
         fake_repo = Mock()
+        fake_repo.collection.find.return_value = []
         fake_repo.upsert_with_change_detection.return_value = ("2100000283564", {"action": "insert"})
 
         with (

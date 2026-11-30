@@ -76,6 +76,12 @@ def sync_group_upcoming_diffs(collection, doc_reps: Dict[str, Dict]) -> int:
              "metadata.update_summary": {"$exists": True}},
             {"$unset": {"metadata.update_summary": ""}},
         )
+        # 검색 조각에는 적지 않는다. 대표 행과 번호가 같아 위 정리에서 빠지는 조각의 옛 값을 지운다.
+        collection.update_many(
+            {"doc_id": next_id, "metadata.search_only": True,
+             "metadata.update_summary": {"$exists": True}},
+            {"$unset": {"metadata.update_summary": ""}},
+        )
         diff_count += len(written)
     return diff_count
 

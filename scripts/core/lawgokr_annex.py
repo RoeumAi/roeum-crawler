@@ -15,11 +15,11 @@ import logging
 import re
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
-from typing import Callable, Optional
+from typing import Callable, Collection, Optional
 
 import requests
 
-from scripts.core.annex_box_table import HELD, RESTORED, restore_broken_table
+from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
 )
@@ -170,9 +170,21 @@ def record_reference_text(record: Optional[dict]) -> str:
     return "\n".join(_strings(law) + _strings(adrule))
 
 
+def stored_unrestored_annexes(collection, doc_id) -> set[str]:
+    """이 판(doc_id)에 표를 되살리지 않은 채 저장돼 있는 별표 번호. 같은 판을 다시 저장할 때 이 번호는 되살리지
+    않는다(저장된 표는 수동 fix:annex 만 고친다). 되살려 저장한 별표는 다시 되살려야 저장 글이 그대로다."""
+    rows = collection.find({"doc_id": doc_id, "metadata.is_active": True, "metadata.is_annex": True,
+                            "metadata.search_only": {"$ne": True}},
+                           {"article_number": 1, "metadata.extraction_quality": 1})
+    return {str(row.get("article_number")) for row in rows
+            if (row["metadata"].get("extraction_quality") or {}).get("table_source")
+            != TABLE_RESTORED_QUALITY["table_source"]}
+
+
 def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str], dict]] = None,
-                   reference_text: str = "") -> list[dict]:
-    """별표마다 조문과 같은 모양의 행을 만든다. 하나라도 못 읽으면 예외(호출하는 쪽이 실패로 센다)."""
+                   reference_text: str = "", keep_pdf_tables: Collection[str] = ()) -> list[dict]:
+    """별표마다 조문과 같은 모양의 행을 만든다. 하나라도 못 읽으면 예외(호출하는 쪽이 실패로 센다).
+    keep_pdf_tables 의 번호는 표를 되살리지 않고 PDF 추출 결과를 그대로 둔다."""
     extract = extract or call_extract_text
     articles = []
     for annex in annexes:
@@ -186,7 +198,8 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
                 'availability', 'native_text_fallback_page_numbers', 'visual_text_fallback_page_numbers',
                 'paragraph_projection', 'page_recovery', 'image_recovery', 'recovery_issues',
                 'source_sha256', 'native_warnings') if key in metadata}
-            table = restore_broken_table(content, blocks, annex.layout, reference_text)
+            table = (TableRestore(NOT_BROKEN) if annex.article_number in keep_pdf_tables
+                     else restore_broken_table(content, blocks, annex.layout, reference_text))
             if table.status == RESTORED:
                 content, blocks = table.content, table.blocks
                 quality = {**quality, **TABLE_RESTORED_QUALITY}
@@ -223,7 +236,8 @@ def _pages(numbers) -> str:
 
 def collect_annex_articles(kind: str, record: Optional[dict], logger,
                            extract: Optional[Callable[[bytes, str], dict]] = None,
-                           doc_id: Optional[str] = None, title: str = "") -> tuple[list[dict], int]:
+                           doc_id: Optional[str] = None, title: str = "",
+                           keep_pdf_tables: Collection[str] = ()) -> tuple[list[dict], int]:
     """텍스트가 있는 fallback은 성공, 실제 추출 불가는 실패. 품질 정보는 별도 보존한다."""
     title = title or record_title(kind, record)
 
@@ -243,7 +257,8 @@ def collect_annex_articles(kind: str, record: Optional[dict], logger,
     reference = record_reference_text(record)
     for item in annexes:
         try:
-            articles.extend(annex_articles([item], extract=extract, reference_text=reference))
+            articles.extend(annex_articles([item], extract=extract, reference_text=reference,
+                                           keep_pdf_tables=keep_pdf_tables))
         except Exception as e:
             reason = EXTRACT_SERVER_DOWN if isinstance(e, ExtractServerUnavailable) else classify_failure(f"{type(e).__name__}: {e}")
             detail = f"{item.article_number}: {type(e).__name__}: {e}"

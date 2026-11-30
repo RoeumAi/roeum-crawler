@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from scripts.adrule.logic import scraper as adrule_scraper
 from scripts.core import annex_audit, lawgokr_annex
 from scripts.core.annex_box_table import (
     NOT_BROKEN, RESTORED, TableRestore, layout_blocks, restore_broken_table, same_annex_text,
@@ -262,6 +263,104 @@ class TestStoredVersions:
         upcoming_diff(db)
         assert annex(db, UPCOMING)["metadata"]["update_summary"]["change_type"] == "개정"
         assert [d for d in db["law"].docs if d["metadata"].get("update_summary")] == [annex(db, UPCOMING)]
+
+
+    def test_promotion_leaves_rows_that_were_turned_off(self, db, monkeypatch):
+        """넣다가 거둔 별표·은퇴한 검색 조각은 승격해도 꺼진 채다. 칸이 없던 행은 켠다."""
+        old_current_and_new_upcoming(monkeypatch)
+        withdrawn = copy.deepcopy(annex(db, UPCOMING))
+        withdrawn.update(_id=900, chunk_id=withdrawn["chunk_id"] + ":withdrawn")
+        withdrawn["metadata"].update(is_active=False, is_searchable=False)
+        retired = copy.deepcopy(withdrawn)
+        retired.update(_id=901, chunk_id=retired["chunk_id"] + ":part:0001")
+        retired["metadata"]["search_only"] = True
+        unflagged = copy.deepcopy(retired)
+        unflagged.update(_id=902, chunk_id=unflagged["chunk_id"] + ":old")
+        del unflagged["metadata"]["is_active"]
+        db["law"].docs += [withdrawn, retired, unflagged]
+        stored = copy.deepcopy([withdrawn, retired])
+        promotion_diff(db)
+        assert [withdrawn, retired] == stored
+        assert unflagged["metadata"]["is_active"] is True and unflagged["metadata"]["is_upcoming"] is False
+        assert annex(db, UPCOMING)["metadata"]["is_upcoming"] is False
+
+    @pytest.mark.parametrize("amended", [True, False], ids=["written", "not_written"])
+    def test_cleanup_removes_old_summaries_from_search_parts_of_the_version(self, db, monkeypatch, amended):
+        """예전에는 대표 행과 번호가 같은 검색 조각에 적힐 수 있었다."""
+        monkeypatch.setattr("scripts.core.annex_search_chunks.MAX_PASSAGE_CHARS", 300)
+        old_current_and_new_upcoming(monkeypatch)
+        if amended:
+            row = annex(db, UPCOMING)
+            row["content"] = change_one_amount(row["content"])
+        parts = [d for d in db["law"].docs if d["doc_id"] == UPCOMING and d["metadata"].get("search_only")]
+        other = next(d for d in db["law"].docs if d["doc_id"] == CURRENT and d["metadata"].get("search_only"))
+        assert parts
+        for part in (parts[0], other):
+            part["metadata"]["update_summary"] = {"change_type": "개정", "old_content": "옛 값"}
+        upcoming_diff(db)
+        assert "update_summary" not in parts[0]["metadata"]
+        assert "update_summary" in other["metadata"]  # 시행 예정본의 조각만 지운다
+        assert ("update_summary" in annex(db, UPCOMING)["metadata"]) is amended
+
+
+class TestDailyRunKeepsTheStoredTableOfTheSameVersion:
+    """같은 판을 다시 저장할 때(일부 저장 뒤 재수집 등) 저장된 깨진 표를 되살린 새 판으로 바꾸지 않는다."""
+
+    @staticmethod
+    def annex_versions(db):
+        return [d for d in db["law"].docs
+                if d.get("article_number") == "별표7" and not d["metadata"].get("search_only")]
+
+    def resave(self, db, monkeypatch):
+        stored = annex(db, CURRENT)
+        before = (stored["content"], stored["content_hash"])
+        report = start_run_report("law")
+        save(monkeypatch, CURRENT, CURRENT_URL, "2026-01-01", False)
+        assert self.annex_versions(db) == [stored]
+        assert (stored["content"], stored["content_hash"]) == before
+        return report, stored
+
+    def test_a_stored_broken_table_stays_as_it_is(self, db, monkeypatch):
+        start_run_report("law")
+        save_before_restore_rule(monkeypatch, CURRENT, CURRENT_URL, "2026-01-01", False)
+        report, _ = self.resave(db, monkeypatch)
+        assert not report.annex_counts["table_restored"]
+
+    def test_a_stored_restored_table_is_restored_again(self, db, monkeypatch):
+        """복원해 저장한 행을 PDF 결과로 되돌리면 그것도 새 판이 된다."""
+        start_run_report("law")
+        save(monkeypatch, CURRENT, CURRENT_URL, "2026-01-01", False)
+        _, stored = self.resave(db, monkeypatch)
+        assert stored["metadata"]["extraction_quality"]["table_source"] == "lawgokr_box_text"
+
+    def test_an_annex_not_stored_yet_in_this_version_is_restored(self, db, monkeypatch):
+        start_run_report("law")
+        save_before_restore_rule(monkeypatch, CURRENT, CURRENT_URL, "2026-01-01", False)
+        start_run_report("law")
+        save(monkeypatch, CURRENT, CURRENT_URL, "2026-01-01", False, annexes=(7, 8))
+        assert "table_source" not in annex(db, CURRENT)["metadata"]["extraction_quality"]
+        assert annex(db, CURRENT, "별표8")["metadata"]["extraction_quality"]["table_source"] == "lawgokr_box_text"
+
+    def test_adrule_resave_keeps_the_stored_broken_table_too(self, db, monkeypatch):
+        units = record(7)["법령"]["별표"]
+        detail = {"AdmRulService": {"행정규칙기본정보": {"행정규칙ID": "9"}, "별표": units}}
+
+        def store():
+            assert adrule_scraper.save_to_mongodb(
+                [{"title": "제1조(목적)", "text": "목적"}], "시험 고시", "2100",
+                "https://www.law.go.kr/admRulInfoP.do?admRulSeq=2100", "1492000",
+                sub_title="고시", effective_date="2026-01-01", adrule_id="9", lawgokr_record=detail)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(lawgokr_annex, "restore_broken_table", lambda *a: TableRestore(NOT_BROKEN))
+            start_run_report("adrule")
+            store()
+        stored = copy.deepcopy([d for d in db["adrule"].docs if d.get("article_number") == "별표7"])
+        start_run_report("adrule")
+        store()
+        rows = [d for d in db["adrule"].docs if d.get("article_number") == "별표7"]
+        assert [(d["content"], d["metadata"]["is_active"]) for d in rows] == [
+            (d["content"], d["metadata"]["is_active"]) for d in stored]
 
 
 class TestDailyRunLeavesOtherVersionsAlone:

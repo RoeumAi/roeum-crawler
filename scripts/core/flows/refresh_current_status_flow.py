@@ -46,7 +46,8 @@ def apply_promotion(collection, group_id: str, plan: Dict) -> None:
     if plan["promoted"] and plan["activate_current"]:
         new_current = plan["activate_current"]
         collection.update_many(
-            {"doc_id": new_current},
+            # 일부러 끈 행(넣다가 거둔 별표·은퇴한 검색 조각·옛 버전 행)은 켜지 않는다.
+            {"doc_id": new_current, "metadata.is_active": {"$ne": False}},
             {"$set": {"metadata.is_active": True, "metadata.is_upcoming": False,
                       "metadata.updated_at": datetime.now().isoformat()}},
         )

@@ -21,7 +21,7 @@ from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_art
     run_in_executor_with_context, save_articles, save_to_file as save_json_lines, split_articles_by_number,
 )
 from scripts.core.lawgokr_page import dump_error_artifacts, load_rendered_page
-from scripts.core.lawgokr_annex import annex_metadata, collect_annex_articles
+from scripts.core.lawgokr_annex import annex_metadata, collect_annex_articles, stored_unrestored_annexes
 from scripts.core.lawgokr_stable_id import fetch_record, stable_law_id as read_stable_law_id
 
 logger = get_logger(__name__, scraper_type='law')
@@ -305,8 +305,9 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             }]
 
         # 별표(표가 대부분)는 본문 HTML 에 없어 Open API 의 원본 파일로 따로 읽는다.
-        annex_rows, annex_failed = collect_annex_articles("law", record, logger, doc_id=base_doc_id,
-                                                             title=unified_doc.get("title", ""))
+        annex_rows, annex_failed = collect_annex_articles(
+            "law", record, logger, doc_id=base_doc_id, title=unified_doc.get("title", ""),
+            keep_pdf_tables=stored_unrestored_annexes(repo.collection, base_doc_id))
         articles = articles + annex_rows
 
         # 2. 각 조마다 독립 문서 생성 및 저장

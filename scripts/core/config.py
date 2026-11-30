@@ -62,6 +62,9 @@ class ScraperConfig:
     time_budget_seconds: Optional[int] = None
     # 값이 있으면 위 상한·시간 예산은 이 칸이 있는 목록 항목에만 건다. 나머지 항목은 제한 없이 받는다.
     limit_item_key: Optional[str] = None
+    # update 모드가 건너뛴 문서의 별표를 법제처 별표 목록과 대조해 빠진 것을 채우는가(scripts/core/annex_audit.py).
+    # 켜면 collection_name 이 annex_audit.KINDS 에 있어야 한다.
+    annex_audit: bool = False
 
     @property
     def list_module(self) -> str:
@@ -89,6 +92,7 @@ SCRAPERS = {
         max_concurrent=3,
         list_page_url='https://www.law.go.kr/DRF/lawSearch.do?target=eflaw&org={dept_code}',
         update_strategy=UPDATE_BY_EFFECTIVE_DATE,
+        annex_audit=True,
     ),
     'adrule': ScraperConfig(
         name='adrule',
@@ -99,6 +103,7 @@ SCRAPERS = {
         max_concurrent=3,
         list_page_url='https://www.law.go.kr/LSW/admRulAstSc.do?menuId=391&subMenuId=397&tabMenuId=441&cptOfiCd={dept_code}',
         update_strategy=UPDATE_BY_EFFECTIVE_DATE,
+        annex_audit=True,
     ),
     'case': ScraperConfig(
         name='case',

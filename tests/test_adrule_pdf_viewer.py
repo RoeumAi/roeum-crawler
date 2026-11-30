@@ -48,6 +48,7 @@ class PdfViewerContentTest(unittest.IsolatedAsyncioTestCase):
 class ViewerSaveMetadataTest(unittest.TestCase):
     def test_file_source_and_partial_status_are_stored(self):
         repo = Mock()
+        repo.collection.find.return_value = []
         repo.upsert_with_change_detection.return_value = ("d", {"action": "insert", "version": 1})
         chunks = [{"title": "", "text": "# 고시\n본문", "metadata": {"source_file_key": "9", "pdf_extraction_status": "partial"}}]
         with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \

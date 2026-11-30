@@ -26,6 +26,10 @@ class FakeCollection:
                     if value not in condition["$in"]:
                         matched = False
                         break
+                elif isinstance(condition, dict) and "$ne" in condition:
+                    if value == condition["$ne"]:
+                        matched = False
+                        break
                 elif value != condition:
                     matched = False
                     break
@@ -71,7 +75,7 @@ class ApplyPromotionTest(unittest.TestCase):
         self.assertIn("metadata.updated_at", deactivate_call[1]["$set"])
 
         activate_call = collection.update_many_calls[1]
-        self.assertEqual(activate_call[0], {"doc_id": "new1"})
+        self.assertEqual(activate_call[0], {"doc_id": "new1", "metadata.is_active": {"$ne": False}})
         self.assertEqual(activate_call[1]["$set"]["metadata.is_active"], True)
         self.assertEqual(activate_call[1]["$set"]["metadata.is_upcoming"], False)
 
@@ -116,7 +120,7 @@ class RefreshCollectionEndToEndTest(unittest.TestCase):
         self.assertEqual(summary["groups_checked"], 1)
         self.assertEqual(summary["promoted"], 1)
 
-        activate_calls = [c for c in collection.update_many_calls if c[0] == {"doc_id": "new1"}]
+        activate_calls = [c for c in collection.update_many_calls if c[0] == {"doc_id": "new1", "metadata.is_active": {"$ne": False}}]
         self.assertEqual(len(activate_calls), 1)
         self.assertTrue(activate_calls[0][1]["$set"]["metadata.is_active"])
         self.assertFalse(activate_calls[0][1]["$set"]["metadata.is_upcoming"])

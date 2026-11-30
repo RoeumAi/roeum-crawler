@@ -1,6 +1,7 @@
 """행정규칙 과거 버전 넣기·고시일 채우기 — 계획(확정 고시만·종료일·다음 버전)과 상세 API 값 해석."""
 import types
 import unittest
+from types import SimpleNamespace
 
 from scripts.adrule import history_import as hi
 from scripts.adrule.logic.scraper import SaveTarget
@@ -170,6 +171,7 @@ class SaveMetaTest(unittest.TestCase):
         class Repo:
             def __init__(self, db, collection_name):
                 self.collection_name = collection_name
+                self.collection = SimpleNamespace(find=lambda *a: [])
 
         with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=object()), \
              patch.object(scraper, "UnifiedDocumentRepository", Repo), \

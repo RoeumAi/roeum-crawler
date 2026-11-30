@@ -105,9 +105,29 @@ python3 manual.py pdf-reparse --include-complete --apply     # complete 였던 �
 - 임베딩: 기존 벡터는 남겨 둔다. 판례·행정해석은 대표 행의 `embedding_hash`를 지워 맥미니 03:30 `mongo_embed_refresh`가 새 본문으로 다시 임베딩한다. 결정례는 그 작업의 대상 컬렉션이 아니므로 다시 임베딩하려면 그 작업에 `decision`을 넣어 돌린다.
 - OCR이 필요한 스캔 PDF는 chat_generation이 OpenAI OCR을 부른다(10-28 시험: 문서당 약 $0.002~0.013).
 
+#### 빠진 별표·깨진 표 (`fix:annex`)
+
+`law`·`adrule` 활성 문서 전부(일일 목록에 없는 타 부처 문서 포함)를 상세 API 와 대조한다. 문서마다 API 1번(약 640번, 15~20분).
+
+- 빠진 별표: 일일 대조와 같은 경로로 별표 행만 새로 넣는다. 추출 서버가 필요하므로 ECS 태스크로 돌린다.
+- 깨진 표: 저장된 별표 행의 본문·`content_hash`·`source_version_id`·`metadata.document_blocks`·`extraction_quality`·`updated_at` 만 제자리에서 바꾼다(`is_active`·`is_upcoming`·`version`·`previous_version_id`·`update_summary`·임베딩 칸은 그대로). `updated_at` 이 바뀌므로 공개 페이지·사이트맵 lastmod·서버 내보내기가 바뀐 문서로 본다. 검색 조각은 본문이 바뀐 것만 해시와 `updated_at` 을 바꾼다. 빠진 별표를 넣은 문서는 `total_articles` 를 바꾼 대표 행의 `updated_at` 도 갱신한다(본문이 그대로라 해시는 두고, 이 두 칸은 `--backup` 에 남지 않는다). 야간 임베딩 작업은 `content_hash` 가 `embedding_hash` 와 달라진 행을 다시 임베딩한다. 긴 별표는 검색 조각을 새 본문으로 다시 나누고, 짧아져 더 나누지 않으면 `metadata.search_part_count` 를 지운다. 추출 서버가 필요 없어 로컬에서 돌릴 수 있고, `--backup` 파일(바꾸기 전 행, 벡터 포함)이 필수다.
+- 복원 보류: PDF 추출 결과의 글자(머리 줄·표 앞뒤 문단·'비고'·각주 포함)가 복원본에 하나라도 없으면 그 별표는 고치지 않는다(쪽마다 되풀이된 표 머리 줄과 가운뎃점 모양 차이는 제외). 미리 보기의 '복원 보류' 줄에 사유가 나온다.
+- 반영하면 공개 법률 페이지 갱신 신호(`LEGALDB_DISPATCH_TOKEN`)를 보낸다. 토큰이 없으면 건너뛰었다고 출력하며, 다음 일일 실행이 같은 신호를 보낸다.
+- **이미 저장된 깨진 표를 고치는 길은 이 명령(`--only tables --apply --backup`)뿐이다.** 일일 실행은 저장된 별표 행의 표를 고치지 않는다. 새 판이나 그 판에 없던 별표만 되살려 저장하고, 같은 판을 다시 저장할 때 복원 없이 저장된 별표는 PDF 결과 그대로 둔다(이미 되살려 저장한 별표는 다시 되살려 유지한다).
+- **인용 영향:** 고친 행은 본문이 바뀌므로 `content_hash`·`source_version_id` 가 바뀐다. 서버의 인용 확인은 저장 당시 `contentHash` 로 판본을 찾으므로, 그 행을 인용한 옛 답변은 '내용 바뀜'으로 보일 수 있다(금액·글이 같아도 표 모양이 바뀐 것). `--backup` 파일에 바꾸기 전 행이 남는다.
+- 시행 예정본의 신구 대비(`update_summary`)는 다음 일일 실행이 다시 만든다. 현행본·예정본 중 한쪽만 고쳐져 있어도 표 서식 차이는 '변경 없음'이다(README '신구 대비의 별표 비교').
+
+```bash
+python3 manual.py fix:annex                                        # 미리 보기: 문서별로 넣을 별표와 복원할 표
+python3 manual.py fix:annex --only tables --doc-id 270551          # 한 문서의 표만
+python3 manual.py fix:annex --only tables --apply --backup annex-tables-backup.jsonl
+python3 manual.py fix:annex --only missing --apply                 # ECS run-task (위 import:adrule-history 와 같은 방식)
+```
+
 ### 데이터 정비 (문단·텍스트 정리)
 | 작업 | 등급 | 하는 일 |
 |---|---|---|
+| `fix:annex` | 기본=미리보기 | 빠진 법령·행정규칙 별표를 채우고 깨진 표를 법령 API 선 그림으로 되살린다(위 "빠진 별표·깨진 표") |
 | `fix:rescrape-paragraphs` | 기본=미리보기 | 문단 없이 한 줄로 저장된 행정심판재결례·헌재결정례·법제처해석례·판례(웹 수집분)를 원문에서 다시 받아 문단을 살린다. `--collection admin_decc --limit 20`으로 먼저 확인 |
 | `fix:split-paragraphs` | 기본=미리보기 | 원문을 다시 받을 수 없는 한 줄 본문(옛 CSV로 넣은 판례 등)을 판결문 번호(1. 가. 1) 가) (1) ○) 앞에서 문단으로 나눈다. 공백만 빈 줄로 바꿔 임베딩은 그대로. `--collection case --samples 5`로 먼저 확인 |
 | `fix:law-current-version` | 기본=미리보기 | 같은 `doc_id`에 시행일이 둘 이상인 법령을 버전별 `doc_id`로 나누고(현행본은 유지), 그 때문에 꺼진 현행본을 되살린다. 본문·임베딩은 그대로. `--apply`에는 새 `--backup` 파일 필수. 적용 뒤 `refresh_current_status`가 겹친 현행본을 정리한다. | `python3 manual.py fix:law-current-version` |
@@ -131,4 +151,5 @@ python3 manual.py pdf-reparse --include-complete --apply     # complete 였던 �
 | 일일 수집 중 문서 파싱 실패 | 일일 요약 `[ERROR]`·배치 관리 PARTIAL, `failedTargets` | 다음 실행이 자동으로 다시 시도한다(신규는 DB에 없어서, 법령·행정규칙 일부 저장은 `metadata.save_incomplete`, 판정·조정 첨부는 `pdf_retry_needed`, 본문 없이 메타데이터만 남은 문서는 매일 재확인). 같은 문서가 며칠째 실패하면 `scrape:<종류> <URL> --no-db`로 원인을 본다 |
 | 수동으로 넣은 PDF가 일부 페이지만 읽힘 | `metadata.pdf_extraction_status=partial`, `pdf_retry_needed=true` | `pdf-reparse`로 지금 파서로 다시 읽는다(미리 보기 → `--apply`). 그래도 partial 이면 스캔 상태가 나쁜 원본이다 → 원본 파일을 다시 구하거나 그대로 둔다(읽은 부분은 검색됨) |
 | 별표·첨부를 못 읽음 | 문서 실패 + `save_incomplete` | 다음 실행이 다시 받는다. 계속 실패하면 Open API 응답(`target=law&MST=` / `target=admrul&ID=`)의 별표 링크를 확인 |
+| 법령·행정규칙 별표가 없음 | 일일 요약 `📎 별표` 줄의 누락·채우기 실패·번호 불일치(첨부 파일에 실패 원인) | 일일 실행이 대조해 채운다. 타 부처 문서는 `fix:annex` |
 | 파서 자체 문제(표가 깨짐 등) | 사람이 화면에서 발견 | chat_generation 파서 담당자에게 원본 파일과 함께 전달. 고쳐진 뒤 `pdf-reparse --include-complete`(수동 PDF) 또는 해당 문서에 `save_incomplete` 표시(크롤링 문서) |

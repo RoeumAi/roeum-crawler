@@ -21,13 +21,22 @@ from scripts.core.database.refresh_promotion import (
     group_active_documents_by_stable_id,
     plan_group_transitions,
 )
-from scripts.core.database.upcoming_diff_sync import sync_collection_upcoming_diffs
+from scripts.core.database.upcoming_diff_sync import (
+    DIFF_FIELDS, DISPLAY_ROWS, sync_collection_upcoming_diffs,
+)
 
 logger = get_logger(__name__, scraper_type='refresh_current_status')
 
 
 def apply_promotion(collection, group_id: str, plan: Dict) -> None:
     """plan_group_transitions()의 결정을 실제 MongoDB에 반영한다."""
+    compare = bool(plan["promoted"] and plan["activate_current"] and plan["old_current"])
+    if compare:
+        # 옛 현행본은 아래에서 끈다. 신구 대비는 켜진 행만 보므로 끄기 전에 읽는다.
+        old_articles, new_articles = (
+            list(collection.find({"doc_id": doc_id, **DISPLAY_ROWS}, DIFF_FIELDS))
+            for doc_id in (plan["old_current"], plan["activate_current"]))
+
     if plan["deactivate"]:
         collection.update_many(
             {"doc_id": {"$in": plan["deactivate"]}, "metadata.is_active": True},
@@ -37,24 +46,19 @@ def apply_promotion(collection, group_id: str, plan: Dict) -> None:
     if plan["promoted"] and plan["activate_current"]:
         new_current = plan["activate_current"]
         collection.update_many(
-            {"doc_id": new_current},
+            # 일부러 끈 행(넣다가 거둔 별표·은퇴한 검색 조각·옛 버전 행)은 켜지 않는다.
+            {"doc_id": new_current, "metadata.is_active": {"$ne": False}},
             {"$set": {"metadata.is_active": True, "metadata.is_upcoming": False,
                       "metadata.updated_at": datetime.now().isoformat()}},
         )
 
-        if plan["old_current"]:
-            old_articles = list(collection.find(
-                {"doc_id": plan["old_current"]}, {"article_number": 1, "content": 1}
-            ))
-            new_articles = list(collection.find(
-                {"doc_id": new_current}, {"article_number": 1, "content": 1}
-            ))
+        if compare:
             diffs = ArticleDiffBuilder.build(*comparable_articles(old_articles, new_articles))
             new_by_article = {a["article_number"]: a for a in new_articles}
             for diff in diffs:
                 if diff["article_number"] in new_by_article:
                     collection.update_one(
-                        {"doc_id": new_current, "article_number": diff["article_number"]},
+                        {"doc_id": new_current, "article_number": diff["article_number"], **DISPLAY_ROWS},
                         {"$set": {"metadata.update_summary": diff}},
                     )
             logger.info(f"[{group_id}] 승격: {plan['old_current']} → {new_current}, 조문 변경 {len(diffs)}건")

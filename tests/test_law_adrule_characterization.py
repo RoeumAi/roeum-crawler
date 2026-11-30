@@ -240,6 +240,7 @@ class FakeRepo:
         self.marks = []
         self.collection = Mock()
         self.collection.find_one.return_value = None
+        self.collection.find.return_value = []   # 이 판에 저장된 별표 없음
 
     def upsert_with_change_detection(self, doc):
         n = len(self.saved) + 1

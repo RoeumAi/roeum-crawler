@@ -8,6 +8,16 @@ def no_lawgokr_api(monkeypatch):
     from scripts.law.logic import scraper as law_scraper
     monkeypatch.setattr(law_scraper, "fetch_record", lambda target, doc_id: {})
     monkeypatch.setattr(adrule_scraper, "fetch_record", lambda target, doc_id: {})
+    from scripts.core import annex_audit
+    real_search = annex_audit.search
+
+    def offline_search(*args, get=None, **kwargs):
+        if get is None:
+            raise RuntimeError("테스트는 별표 목록 API 를 부르지 않는다")
+        return real_search(*args, get=get, **kwargs)
+
+    monkeypatch.setattr(annex_audit, "search", offline_search)
+    monkeypatch.setattr(annex_audit, "fetch_record", lambda target, doc_id: {})
     from scripts.utils import document_extraction
     monkeypatch.setattr(document_extraction, "_gate", document_extraction._ExtractGate(sleep=lambda seconds: None, healthy=lambda url: True))
 

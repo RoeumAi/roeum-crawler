@@ -89,10 +89,12 @@ def annex_lines(scrapers: dict) -> list[str]:
         name = SCRAPERS[key].display_name if key in SCRAPERS else key
         parts = [f"대조 {_n(counts, 'checked'):,}건", f"누락 {_n(counts, 'missing'):,}"]
         parts += [f"{label} {_n(counts, count_key):,}" for count_key, label in (
-            ("filled", "채움"), ("check_failed", "대조 실패"), ("failed", "채우기 실패 문서"),
-            ("deferred_documents", "다음 실행 문서"), ("unmatched", "목록·상세 번호 불일치 문서"),
+            ("filled", "채움"), ("check_failed", "대조 실패"), ("check_skipped", "시간 부족으로 대조 건너뜀"),
+            ("list_page_failed", "목록 쪽 실패"), ("list_unknown", "목록 일부 실패로 판단 못 함 문서"),
+            ("failed", "채우기 실패 문서"), ("deferred_documents", "다음 실행 문서"),
+            ("deferred_annexes", "시간 부족으로 미룬 별표"), ("unmatched", "목록·상세 번호 불일치 문서"),
             ("unlisted", "목록에 없어 판단 안 함"), ("no_seq", "문서 번호 없음"), ("unchecked", "시간 부족 미대조"),
-            ("extract_failed", "수집 중 추출 실패 문서"), ("partial", "일부 쪽 미판독"),
+            ("extract_failed", "수집 중 추출 실패 별표"), ("partial", "일부 쪽 미판독"),
             ("table_restored", "표 복원"), ("table_held", "표 복원 보류")) if _n(counts, count_key)]
         lines.append(f"📎 {name} 별표: {' · '.join(parts)}")
     return lines
@@ -173,7 +175,8 @@ def build_message(
     partial = [name for *_, state, name in rows if state == "partial"]
     listing = [name for *_, state, name in rows if state == "listing"]
     stalled = any(state == "stalled" for *_, state, _name in rows)
-    annex_unchecked = any(_n(r.get("annex") or {}, "check_failed") for r in scrapers.values())
+    annex_unchecked = any(_n(r.get("annex") or {}, key) for r in scrapers.values()
+                          for key in ("check_failed", "check_skipped", "list_page_failed"))
     listing_maintenance = [name for name in listing if name in maintenance_names]
     listing_other = [name for name in listing if name not in maintenance_names]
 

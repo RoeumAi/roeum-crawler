@@ -376,9 +376,10 @@ async def check_skipped_annexes(config, items: list) -> None:
     """
     if not config.annex_audit or not items:
         return
-    from scripts.core.annex_audit import audit_skipped
+    from scripts.core.annex_audit import ANNEX_RUN_DEADLINE_SECONDS, audit_skipped
     try:
-        await asyncio.to_thread(audit_skipped, config.collection_name, items)
+        await asyncio.to_thread(audit_skipped, config.collection_name, items,
+                                stop_at=detail_deadline(ANNEX_RUN_DEADLINE_SECONDS, time.time()))
     except Exception as e:  # noqa: BLE001 - 대조 실패가 수집 결과를 지우지 않게
         print(f"❌ 별표 대조 오류: {type(e).__name__}: {e}")
         note_annex("check_failed")

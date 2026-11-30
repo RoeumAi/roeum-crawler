@@ -9,6 +9,7 @@ PDF 추출은 과태료 부과기준처럼 가로선이 없는 긴 표를 머리
 """
 import logging
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from typing import Optional
@@ -503,6 +504,53 @@ def numbers_of(text: str) -> Counter:
     return Counter(re.findall(r"\d+", re.sub(r"(?<=\d),(?=\d{3})", "", str(text or ""))))
 
 
+def _without_repeated_headers(text: str) -> str:
+    """쪽마다 되풀이된 표 머리 줄을 뺀다. 칸이 모두 머리 칸 이름이고 '근거' 칸이 있는 행만이다."""
+    def drop(match):
+        cells = [squeeze(cell) for cell in match.group("cells").split("|") if cell.strip()]
+        header = any("근거" in cell for cell in cells) and all(_HEADER_LABEL.fullmatch(cell) for cell in cells)
+        return "" if header else match.group(0)
+    return _MARKDOWN_HEADER.sub(drop, str(text or ""))
+
+
+def _comparable(text: str) -> Counter:
+    """Markdown 표 기호·공백·선 문자를 뺀 글자와 그 수."""
+    plain = _MARKDOWN_SYNTAX.sub("", str(text or ""))
+    return Counter(squeeze(unicodedata.normalize("NFC", plain)).translate(_MIDDLE_DOTS))
+
+
+def _block_text(blocks: list) -> str:
+    pieces = []
+    for block in blocks or []:
+        if block.get("kind") == "table":
+            pieces += [str(cell.get("text") or "") for cell in block.get("cells") or []]
+        else:
+            pieces.append(str(block.get("text") or ""))
+    return "\n".join(pieces)
+
+
+def dropped_pdf_text(content: str, blocks: list, restored: list) -> Counter:
+    """PDF 추출 결과(본문·블록)에는 있는데 복원본에는 없는 글자.
+
+    복원은 별표 본문 전체를 바꾸므로, 선 그림에 없는 PDF 글(머리 줄·'비고'·각주)이 있으면 사라진다. 깨진 표의
+    PDF 문단은 여러 칸의 글이 줄마다 섞여 있어 표가 어디서 끝나는지 블록만으로는 정할 수 없다(그 부분만 바꿔
+    끼울 수 없다). 그래서 순서와 상관없이 PDF 의 모든 글자가 복원본에 같은 수 이상 있는지 본다. 선 그림이
+    글자를 깨뜨린 것(가운뎃점이 '?' 가 됨, 한자가 한글이 됨)도 여기에 걸린다.
+    """
+    pdf = (_comparable(_without_repeated_headers(content))
+           | _comparable(_without_repeated_headers(_block_text(blocks))))
+    return pdf - _comparable(_block_text(restored))
+
+
+def _head_line_first(layout: list, blocks: list) -> list:
+    """API 선 그림이 머리 줄('■ … [별표 N] <개정 …>')을 맨 뒤에 둔 별표는 PDF 처럼 맨 앞에 둔다."""
+    def is_head(block) -> bool:
+        return block.get("kind") == "text" and str(block.get("text") or "").startswith("■")
+    if len(layout) > 1 and is_head(layout[-1]) and blocks and is_head(blocks[0]):
+        return [layout[-1], *layout[:-1]]
+    return layout
+
+
 # ---------------------------------------------------------------------------
 # 복원 판단
 # ---------------------------------------------------------------------------
@@ -511,7 +559,13 @@ NOT_BROKEN = "not_broken"   # 고칠 것이 없다(선 그림 표가 없거나 P
 RESTORED = "restored"       # 선 그림으로 바꿔도 되는 것을 확인했다
 HELD = "held"               # 깨졌거나 깨진 것 같지만 확인이 안 돼 PDF 결과를 그대로 둔다
 
-MIN_CONTENT_RATIO = 0.9
+# PDF 와 선 그림이 서로 다르게 쓰는 가운뎃점. 대조할 때만 하나로 본다.
+_MIDDLE_DOTS = str.maketrans({dot: "ㆍ" for dot in "ᆞ·・‧∙•ᆢ․･"})
+_MARKDOWN_SYNTAX = re.compile(r"<br>|-{3,}|\\?\|")
+# 표가 다음 쪽으로 넘어갈 때 PDF 에 되풀이되는 머리 줄(Markdown 머리 행 + 구분 행)과 그 칸 이름.
+_MARKDOWN_HEADER = re.compile(r"^\|(?P<cells>[^\n]*)\|[ \t]*\n\|(?:---\|)+[ \t]*$", re.MULTILINE)
+_HEADER_LABEL = re.compile(r"위반(?:행위|내용)|구분|(?:근거)(?:법)?(?:조문)?|과태료(?:금액)?(?:\(단위:만원\)|\(만원\))?"
+                           r"|[1-4]차(?:이상)?(?:위반|처분)?(?:시)?")
 
 
 @dataclass(frozen=True)
@@ -532,7 +586,8 @@ def restore_broken_table(content: str, blocks: list, layout_text: str, reference
     다음을 모두 확인해야 복원한다. 하나라도 어긋나면 HELD(PDF 결과 유지)다.
     - 선 그림을 칸으로 확정했고, 원문 글자가 하나도 빠지거나 늘지 않았다.
     - 줄을 이으며 새로 생긴 숫자는 따로 읽은 PDF 본문에도 있다(금액이 서로 붙지 않았다).
-    - 새 본문이 PDF 본문보다 크게 짧지 않고, PDF 에만 있는 그림 설명을 버리지 않는다.
+    - PDF 의 글(머리 줄·표 앞뒤 문단·'비고'·각주 포함)이 한 글자도 빠지지 않고(dropped_pdf_text),
+      PDF 에만 있는 그림 설명을 버리지 않는다.
     """
     if not any(line.strip()[:1] in TOP_LEFT for line in str(layout_text or "").splitlines() if line.strip()):
         return TableRestore(NOT_BROKEN)
@@ -559,8 +614,8 @@ def _restore_suspicious_table(content: str, blocks: list, layout_text: str, refe
         return TableRestore(HELD, f"PDF 본문에 없는 숫자: {', '.join(sorted(unconfirmed)[:5])}")
     if any(block.get("kind") == "image" for block in blocks):
         return TableRestore(HELD, "PDF 결과에 그림 설명이 있음")
-    restored = blocks_markdown(layout)
-    if len(squeeze(restored.replace("|", "").replace("<br>", ""))) < MIN_CONTENT_RATIO * len(
-            squeeze(content.replace("|", "").replace("<br>", "").replace("---", ""))):
-        return TableRestore(HELD, "선 그림 글이 PDF 본문보다 크게 짧음")
-    return TableRestore(RESTORED, content=restored, blocks=layout)
+    layout = _head_line_first(layout, blocks)
+    dropped = sum(dropped_pdf_text(content, blocks, layout).values())
+    if dropped:
+        return TableRestore(HELD, f"PDF 글 {dropped:,}자가 복원본에 없음(표 밖 글·각주·깨진 글자)")
+    return TableRestore(RESTORED, content=blocks_markdown(layout), blocks=layout)

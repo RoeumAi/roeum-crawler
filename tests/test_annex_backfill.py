@@ -125,7 +125,7 @@ def test_long_annex_search_parts_are_rebuilt(db, tmp_path, monkeypatch):
 
 
 def test_annex_that_stops_being_split_loses_the_old_part_count(db, tmp_path, monkeypatch):
-    monkeypatch.setattr("scripts.core.annex_search_chunks.MAX_PASSAGE_CHARS", 900)
+    monkeypatch.setattr("scripts.core.annex_search_chunks.MAX_PASSAGE_CHARS", 100)
     old_rows = search_documents(copy.deepcopy(db["law"].docs[1]))
     parts = [dict(child, _id=index) for index, child in enumerate(old_rows[1:], 10)]
     db["law"].docs = [db["law"].docs[0], dict(old_rows[0], _id=2), *parts]

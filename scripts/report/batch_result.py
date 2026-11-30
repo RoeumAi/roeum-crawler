@@ -22,6 +22,7 @@ EXIT_FATAL = 1
 EXIT_LISTING_FAILURE = 2
 MAX_FAILED_TARGETS = 50
 ANNEX_SUMMARY = (("missing", "누락"), ("filled", "채움"), ("failed", "실패"), ("check_failed", "대조 실패"),
+                 ("check_skipped", "대조 건너뜀"), ("list_page_failed", "목록 쪽 실패"),
                  ("unmatched", "번호 불일치"),
                  ("extract_failed", "추출 실패"), ("table_held", "표 복원 보류"))
 

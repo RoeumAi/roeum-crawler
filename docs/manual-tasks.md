@@ -111,6 +111,7 @@ python3 manual.py pdf-reparse --include-complete --apply     # complete 였던 �
 
 - 빠진 별표: 일일 대조와 같은 경로로 별표 행만 새로 넣는다. 추출 서버가 필요하므로 ECS 태스크로 돌린다.
 - 깨진 표: 저장된 별표 행의 본문·`content_hash`·`source_version_id`·`metadata.document_blocks`·`extraction_quality` 만 제자리에서 바꾼다(`is_active`·`is_upcoming`·`version`·`previous_version_id`·`update_summary`·`updated_at`·임베딩 칸은 그대로). 야간 임베딩 작업은 `content_hash` 가 `embedding_hash` 와 달라진 행을 다시 임베딩한다. 긴 별표는 검색 조각을 새 본문으로 다시 나누고, 짧아져 더 나누지 않으면 `metadata.search_part_count` 를 지운다. 추출 서버가 필요 없어 로컬에서 돌릴 수 있고, `--backup` 파일(바꾸기 전 행, 벡터 포함)이 필수다.
+- 복원 보류: PDF 추출 결과의 글자(머리 줄·표 앞뒤 문단·'비고'·각주 포함)가 복원본에 하나라도 없으면 그 별표는 고치지 않는다(쪽마다 되풀이된 표 머리 줄과 가운뎃점 모양 차이는 제외). 미리 보기의 '복원 보류' 줄에 사유가 나온다.
 - 반영하면 공개 법률 페이지 갱신 신호(`LEGALDB_DISPATCH_TOKEN`)를 보낸다. 토큰이 없으면 건너뛰었다고 출력하며, 다음 일일 실행이 같은 신호를 보낸다.
 - 표를 고친 뒤 다음 일일 실행의 시행 버전 재계산이 시행 예정본의 신구 대비(`update_summary`)를 새 본문으로 다시 만든다. 현행본과 예정본을 함께 고쳐야 가짜 '개정'이 생기지 않는다(문서를 고르지 않으면 함께 고쳐진다).
 

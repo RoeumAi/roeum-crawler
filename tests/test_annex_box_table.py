@@ -115,9 +115,7 @@ def broken_pdf():
               paragraph("가. 법 제13조에 따른 요구가 있는 법 제116조 경우에 1) 보고 50 100 200 2) 거짓 300 300 300"),
               paragraph("나. 법 제14조에 따른 게시 법 제116조 30 50 100 타. 500 1000 1000 300 200 500")]
     numbers = " ".join(sorted(box.numbers_of(LSA7).elements()))
-    content = blocks_markdown(blocks) + "\n\n" + " ".join(
-        line.strip() for line in LSA7.splitlines() if not line.strip().startswith(("┌", "├", "└", "│"))) + " " + numbers
-    return content + "\n\n" + "본문" * 100, blocks
+    return blocks_markdown(blocks), blocks
 
 
 class TestBrokenDetection:
@@ -140,7 +138,7 @@ class TestBrokenDetection:
 class TestRestore:
     def test_broken_table_is_restored_from_layout(self):
         content, blocks = broken_pdf()
-        result = box.restore_broken_table(content[:1500], blocks, LSA7)
+        result = box.restore_broken_table(content, blocks, LSA7)
         assert result.status == box.RESTORED, result.reason
         assert "| 1) 보고 또는 출석을 하지 않은 경우 |  | 50 | 100 | 200 |" in result.content
         assert any(b["kind"] == "table" and len(b["cells"]) > 20 for b in result.blocks)
@@ -194,9 +192,68 @@ class TestRestore:
     def test_image_description_is_not_thrown_away(self):
         content, blocks = broken_pdf()
         image = {"kind": "image", "text": "그림", "source_pages": [3]}
-        assert box.restore_broken_table(content[:1500], [*blocks, image], LSA7).status == box.HELD
+        assert box.restore_broken_table(content, [*blocks, image], LSA7).status == box.HELD
 
     def test_much_shorter_layout_is_held(self):
         content, blocks = broken_pdf()
         result = box.restore_broken_table(content + "이유 " * 3000, blocks, LSA7)
-        assert (result.status, "짧음" in result.reason) == (box.HELD, True)
+        assert (result.status, "복원본에 없음" in result.reason) == (box.HELD, True)
+
+
+NOTE = "비고: 위 표의 금액은 사업장 규모에 따라 달리 정할 수 있다."
+
+
+def with_text_after_table(text):
+    content, blocks = broken_pdf()
+    return content + "\n\n" + text, [*blocks, paragraph(text)]
+
+
+class TestTextOutsideTheTable:
+    def test_note_after_the_table_stays_when_the_drawing_has_it(self):
+        content, blocks = with_text_after_table(NOTE)
+        result = box.restore_broken_table(content, blocks, LSA7 + "\n\n" + NOTE + "\n")
+        assert result.status == box.RESTORED, result.reason
+        assert result.content.endswith(NOTE) and result.blocks[-1]["text"] == NOTE
+
+    @pytest.mark.parametrize("lost", [
+        NOTE,
+        "주) C : 유해ㆍ위험물질별 규정량과 비교하여 하루 동안 취급할 수 있는 최대치",
+        "■ 시험법 시행령 [별표 99] <개정 2030. 1. 1.>",
+        "law00534820250620_000200E.hwp 2023. 6. 19 오후 5:35 3쪽 중 3쪽",
+    ])
+    def test_pdf_text_missing_from_the_drawing_holds_the_restore(self, lost):
+        content, blocks = with_text_after_table(lost)
+        result = box.restore_broken_table(content, blocks, LSA7)
+        assert (result.status, result.content) == (box.HELD, "") and "복원본에 없음" in result.reason
+
+    def test_pdf_block_that_is_not_in_the_content_also_counts(self):
+        content, blocks = broken_pdf()
+        assert box.restore_broken_table(content, [*blocks, paragraph(NOTE)], LSA7).status == box.HELD
+
+    def test_one_missing_character_is_enough(self):
+        content, blocks = broken_pdf()
+        assert box.restore_broken_table(content + "뷁", blocks, LSA7).status == box.HELD
+
+    def test_header_repeated_on_the_next_page_is_not_lost_text(self):
+        header = "| 위반행위 | 근거 법조문 | 1차 | 2차 | 3차 |\n|---|---|---|---|---|"
+        content, blocks = with_text_after_table(header)
+        result = box.restore_broken_table(content, blocks, LSA7)
+        assert result.status == box.RESTORED, result.reason
+
+    def test_a_header_like_row_with_other_text_is_not_ignored(self):
+        row = "| 근거 법조문 | 뷁 서식 |\n|---|---|"
+        content, blocks = with_text_after_table(row)
+        assert box.restore_broken_table(content, blocks, LSA7).status == box.HELD
+
+    def test_middle_dot_variants_are_the_same_character_but_a_question_mark_is_not(self):
+        assert not box.dropped_pdf_text("가ᆞ나·다․라", [], [paragraph("가ㆍ나ㆍ다ㆍ라")])
+        assert box.dropped_pdf_text("제16조ㆍ제19조", [], [paragraph("제16조?제19조")]) == {"ㆍ": 1}
+
+    def test_head_line_that_the_drawing_puts_last_moves_to_the_front(self):
+        head = "■ 시험법 시행령 [별표 7] <개정 2030. 1. 1.>"
+        content, blocks = broken_pdf()
+        layout = "\n".join(line for line in LSA7.splitlines() if not line.startswith("■"))
+        pdf_head = {**paragraph(head), "role": "heading"}
+        result = box.restore_broken_table(head + "\n\n" + content, [pdf_head, *blocks], layout + "\n\n" + head)
+        assert result.status == box.RESTORED, result.reason
+        assert result.content.startswith(head) and result.content.count(head) == 1

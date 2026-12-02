@@ -10,6 +10,12 @@ from scripts.utils.text_cleanup import clean_text
 
 
 def sha256_content(content: Any) -> str:
+    """크롤러가 쓰는 content_hash = sha256(content). 행정규칙(adrule)에는 다른 식도 섞여 있다(crawler#70):
+    2026-07-21 맥미니 임베딩(remote_embedding embed_perrow --mode all)이 쓴 5,405행은
+    sha256(norm(title + "\n" + sub_title + "\n" + content))이고 source_version_id가 없다.
+    손상이 아니며 2026-12-03 결정으로 그대로 둔다. 이 행들의 content_hash를 이 식으로 다시 쓰면
+    embedding_hash와 어긋나 대량 재임베딩되고, 서버 인용 확인이 옛 답변 인용을 '내용 바뀜'으로 본다.
+    """
     normalized = str(content or "")
     if not normalized.strip():
         return ""

@@ -12,8 +12,9 @@ import pytest
 from scripts.adrule.logic import scraper as adrule_scraper
 from scripts.core import annex_audit, lawgokr_annex
 from scripts.core.annex_box_table import (
-    NOT_BROKEN, RESTORED, TableRestore, layout_blocks, restore_broken_table, same_annex_text,
+    NOT_BROKEN, RESTORED, TableRestore, layout_blocks, restore_broken_table,
 )
+from scripts.core.annex_compare import same_annex_text
 from scripts.core.database.change_detector import ArticleDiffBuilder
 from scripts.core.database.upcoming_diff_sync import sync_collection_upcoming_diffs
 from scripts.core.flows.refresh_current_status_flow import refresh_collection

@@ -101,15 +101,19 @@ def base_number(article_number: str) -> str:
     return re.sub(r"-\d+$", "", str(article_number))
 
 
+LIST_SEQ_FIELDS = ("관련법령일련번호", "관련행정규칙일련번호")
+
+
 def listed_annexes(rows) -> dict[str, Counter]:
     """별표 목록 API 행 → {문서 번호: 번호별 개수}. 서식·별지는 빼고, 번호는 저장 행과 같은 모양으로 바꾼다."""
     result: dict[str, Counter] = {}
-    for seq_field in ("관련법령일련번호", "관련행정규칙일련번호"):
-        for row in rows:
+    for row in rows:
+        if (row.get("별표종류") or "별표") != "별표":
+            continue
+        for seq_field in LIST_SEQ_FIELDS:
             seq = str(row.get(seq_field) or "")
-            if not seq or (row.get("별표종류") or "별표") != "별표":
-                continue
-            result.setdefault(seq, Counter())[f"별표{list_row_number(row)}"] += 1
+            if seq:
+                result.setdefault(seq, Counter())[f"별표{list_row_number(row)}"] += 1
     return result
 
 
@@ -442,49 +446,45 @@ def repair_order(gaps: list, today: date) -> list:
         f"{today.isoformat()}:{gap.document.doc_id}".encode()).hexdigest())
 
 
-def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional[Callable] = None,
-                  get=None, extract: Optional[Callable] = None,
-                  max_documents: int = MAX_REPAIR_DOCUMENTS, today: Optional[date] = None,
-                  time_limit_seconds: float = ANNEX_TIME_LIMIT_SECONDS,
-                  clock: Callable[[], float] = time.monotonic,
-                  stop_at: Optional[float] = None, pause_seconds: Optional[float] = None,
-                  sleep: Callable[[float], None] = time.sleep) -> list[str]:
-    """update 모드가 건너뛴 목록 항목의 별표를 대조하고 빠진 것을 채운다. 채우지 못한 대상을 돌려준다.
+@dataclass
+class ListOutcome:
+    """별표 목록 조회 단계의 결과."""
+    listed: Optional[dict]                          # 목록 전체가 실패하면 None
+    failed: list = field(default_factory=list)      # 남긴 실패 기록 키
+    cut_short: bool = False                         # 시간 제한으로 목록을 다 받지 못했다
+    has_page_errors: bool = False                   # 일부 쪽을 못 받았다
 
-    stop_at: 이 시각(epoch 초)부터는 새 일을 시작하지 않는다(일일 실행 상한 보호).
-    건수는 실행 보고의 annex_counts 에, 실패는 annex_failures 에 남긴다. 예외를 밖으로 올리지 않는 것은
-    호출하는 쪽(crawl.py)이 맡는다.
-    """
-    kind = KINDS[collection_name]
-    if pause_seconds is None:
-        pause_seconds = 0 if get else LIST_PAUSE_SECONDS   # get 은 시험용 가짜 목록 API
-    fetch = paced(fetch or fetch_record, pause_seconds, sleep)
-    if db is None:
-        from scripts.core.database.mongo_client import get_mongo_db
-        db = get_mongo_db()
-    by_url = {item["url"]: item for item in items if isinstance(item, dict) and item.get("url")}
-    if not by_url:
-        return []
-    ends_at = clock() + time_limit_seconds
+    @property
+    def incomplete(self) -> str:
+        """목록을 다 받지 못했을 때 '판단 못 함' 문서를 세는 건수 이름."""
+        return "unchecked" if self.cut_short else "list_unknown" if self.has_page_errors else ""
 
+
+@dataclass
+class FillOutcome:
+    """채우기 단계의 결과(건수 집계와 실패 목록)."""
+    failed: list = field(default_factory=list)
+    unsynced: list = field(default_factory=list)   # (doc_id, 문서명) — total_articles 맞추기가 실패한 문서
+    attempted: int = 0
+    unmatched: int = 0
+    capped: int = 0
+    missing: int = 0
+    missing_documents: int = 0
+    deferred: int = 0
+    partly_deferred: int = 0
+
+
+def make_out_of_time(clock: Callable[[], float], ends_at: float, stop_at: Optional[float]) -> Callable[[], bool]:
     def out_of_time() -> bool:
         """수집 시간 예산(있으면)·대조 몫·일일 실행 마감 가운데 하나를 넘겼는가."""
         return time_budget_exhausted() or clock() >= ends_at or (stop_at is not None and time.time() >= stop_at)
+    return out_of_time
 
-    collection = db[kind.collection]
-    documents = stored_documents(collection, {"metadata.source_url": {"$in": list(by_url)}})
-    if not documents:
-        return []
-    upcoming = {str(d.doc_id) for d in documents
-                if by_url.get((d.template.get("metadata") or {}).get("source_url"), {}).get("is_upcoming")}
-    if out_of_time():
-        note_annex("check_skipped")
-        note_annex("unchecked", len(documents))
-        logger.warning(f"별표 대조 건너뜀(시간 부족): 문서 {len(documents)}건은 다음 실행")
-        return []
-    failed: list = []
+
+def list_phase(kind: Kind, get, pause_seconds: float, out_of_time: Callable[[], bool]) -> ListOutcome:
+    """별표 목록을 받는다. 목록을 못 받아도 예외를 올리지 않고 실패를 기록해 돌려준다(시행 예정본은 대조한다)."""
+    outcome = ListOutcome(listed=None)
     page_errors: list = []   # (부처, 쪽, 상세)
-    cut_short: list = []
 
     def page_failed(org: str, page: int, error: Exception) -> None:
         detail = f"law.go.kr Open API 별표 목록 {page}쪽 조회 실패(org={org}): {type(error).__name__}: {error}"
@@ -493,58 +493,57 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
 
     def stop_listing() -> bool:
         if out_of_time():
-            cut_short.append(True)
-        return bool(cut_short)
+            outcome.cut_short = True
+        return outcome.cut_short
 
     try:
-        listed = fetch_listed_annexes(kind, get=get, pause_seconds=pause_seconds,
-                                      on_page_error=page_failed, should_stop=stop_listing)
+        outcome.listed = fetch_listed_annexes(kind, get=get, pause_seconds=pause_seconds,
+                                              on_page_error=page_failed, should_stop=stop_listing)
         # 목록 전체가 실패하면 쪽 실패는 세지 않는다(장애 하나를 한 번만 — 아래 'annex-list' 에 원인이 담긴다).
         for org, page, detail in page_errors:
             note_annex("list_page_failed")
-            failed.append(note_annex_failure(f"annex-list:{org}:list-page:{page}", "", LAWGOKR_API_ERROR, detail))
+            outcome.failed.append(
+                note_annex_failure(f"annex-list:{org}:list-page:{page}", "", LAWGOKR_API_ERROR, detail))
     except Exception as e:  # noqa: BLE001 - 목록을 못 받아도 시행 예정본은 대조한다
         logger.error(f"별표 목록 조회 실패: {type(e).__name__}: {e}")
         note_annex("check_failed")
-        failed.append(note_annex_failure("annex-list", "", LAWGOKR_API_ERROR,
-                                         f"law.go.kr Open API 별표 목록 조회 실패: {type(e).__name__}: {e}"))
-        listed = None
+        outcome.failed.append(note_annex_failure(
+            "annex-list", "", LAWGOKR_API_ERROR,
+            f"law.go.kr Open API 별표 목록 조회 실패: {type(e).__name__}: {e}"))
+        outcome.listed = None
+    outcome.has_page_errors = bool(page_errors)
+    return outcome
 
-    incomplete = "unchecked" if cut_short else "list_unknown" if page_errors else ""
-    gaps, checked, unreadable = find_gaps(kind, documents, upcoming, listed, fetch, should_stop=out_of_time,
-                                          incomplete=incomplete)
-    note_annex("checked", checked)
-    logger.info(f"📎 별표 대조 {checked}건: 빠진 것으로 보이는 문서 {len(gaps)}건 · "
-                f"별표 {sum(g.missing for g in gaps)}개")
 
-    titles = {str(d.doc_id): d.template.get("title", "") for d in documents}
+def note_unreadable(unreadable: list, titles: dict) -> list[str]:
+    """상세를 못 받은 시행 예정본. 채우기 실패가 아니라 대조를 못 한 것이다(일일 요약 WARN)."""
+    failed = []
     for doc_id in unreadable:
-        # 채우기 실패가 아니라 대조를 못 한 것이다(일일 요약 WARN).
         note_annex("upcoming_unreadable")
         failed.append(note_annex_failure(f"annex:doc:{doc_id}", titles.get(str(doc_id), ""), LAWGOKR_API_ERROR,
                                          "별표 대조용 상세 조회 실패(시행 예정본)"))
-    if not gaps:
-        return failed
+    return failed
 
-    from scripts.core.database.unified_repository import UnifiedDocumentRepository
-    repo = UnifiedDocumentRepository(db, collection_name=kind.collection)
-    ordered = repair_order(gaps, today or date.today())
-    attempted = unmatched = capped = missing = missing_documents = deferred = partly_deferred = 0
-    unsynced: list = []   # (doc_id, 문서명) — 별표는 넣었으나 total_articles 맞추기가 실패한 문서
+
+def fill_phase(repo, kind: Kind, gaps: list, titles: dict, fetch: Callable, extract: Optional[Callable],
+               max_documents: int, today: date, out_of_time: Callable[[], bool]) -> FillOutcome:
+    """빠진 별표가 있는 문서를 날마다 섞인 순서로 채운다. 상한·시간 제한에 닿으면 남은 문서는 다음 실행이다."""
+    ordered = repair_order(gaps, today)
+    out = FillOutcome()
 
     def skip_as_mismatch(gap: Gap) -> bool:
-        return unmatched >= MAX_UNMATCHED_DOCUMENTS and gap.numbering_only
+        return out.unmatched >= MAX_UNMATCHED_DOCUMENTS and gap.numbering_only
 
     for position, gap in enumerate(ordered):
         if skip_as_mismatch(gap):
-            capped += 1
+            out.capped += 1
             continue
-        if attempted >= max_documents or out_of_time():
+        if out.attempted >= max_documents or out_of_time():
             rest = [g for g in ordered[position:] if not skip_as_mismatch(g)]
-            capped += len(ordered) - position - len(rest)
-            deferred = len(rest)
-            missing_documents += deferred
-            missing += sum(g.missing for g in rest)
+            out.capped += len(ordered) - position - len(rest)
+            out.deferred = len(rest)
+            out.missing_documents += out.deferred
+            out.missing += sum(g.missing for g in rest)
             break
         document = gap.document
         title = titles.get(str(document.doc_id), "")
@@ -561,33 +560,97 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
                                              f"{type(e).__name__}: {e}")])
         if result.unmatched:
             # 추출하지 않았으므로 채우기 상한은 쓰지 않고, 번호 불일치 상한으로 따로 센다.
-            unmatched += 1
+            out.unmatched += 1
             note_annex("unmatched")
             logger.warning(f"별표 번호 불일치: {document.doc_id} — 목록에는 있으나 상세 응답에는 빠진 별표가 없음")
             continue
-        attempted += 1
-        missing_documents += 1
-        missing += count
+        out.attempted += 1
+        out.missing_documents += 1
+        out.missing += count
         note_annex("filled", len(result.filled))
         if result.deferred:
-            partly_deferred += 1
+            out.partly_deferred += 1
             note_annex("deferred_annexes", len(result.deferred))
             logger.warning(f"별표 {len(result.deferred)}개는 다음 실행(시간 제한): {document.doc_id} "
                            f"{', '.join(result.deferred)}")
         if result.filled:
             logger.info(f"📎 {document.doc_id} 별표 채움: {', '.join(result.filled)}")
         if result.failures:
-            failed.append(_fail(document.doc_id, title, result.failures[0][0],
-                                "; ".join(detail for _, detail in result.failures)))
+            out.failed.append(_fail(document.doc_id, title, result.failures[0][0],
+                                    "; ".join(detail for _, detail in result.failures)))
         if result.sync_error:
-            unsynced.append((document.doc_id, title))
-    failed += resync_totals(repo, unsynced)
-    note_annex("missing_documents", missing_documents)
-    note_annex("missing", missing)
-    note_annex("deferred_documents", deferred + partly_deferred)
-    note_annex("unmatched_capped", capped)
-    if capped:
-        logger.warning(f"번호 불일치 상한 {MAX_UNMATCHED_DOCUMENTS}건: 불일치 후보 {capped}건은 확인하지 않음")
-    if deferred:
-        logger.warning(f"별표 채우기 {deferred}건은 다음 실행(한 번 실행 상한 {max_documents}건·시간 제한)")
+            out.unsynced.append((document.doc_id, title))
+    return out
+
+
+def note_fill_totals(out: FillOutcome, max_documents: int) -> None:
+    """채우기 단계의 합계를 실행 보고에 남긴다."""
+    note_annex("missing_documents", out.missing_documents)
+    note_annex("missing", out.missing)
+    note_annex("deferred_documents", out.deferred + out.partly_deferred)
+    note_annex("unmatched_capped", out.capped)
+    if out.capped:
+        logger.warning(f"번호 불일치 상한 {MAX_UNMATCHED_DOCUMENTS}건: 불일치 후보 {out.capped}건은 확인하지 않음")
+    if out.deferred:
+        logger.warning(f"별표 채우기 {out.deferred}건은 다음 실행(한 번 실행 상한 {max_documents}건·시간 제한)")
+
+
+def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional[Callable] = None,
+                  get=None, extract: Optional[Callable] = None,
+                  max_documents: int = MAX_REPAIR_DOCUMENTS, today: Optional[date] = None,
+                  time_limit_seconds: float = ANNEX_TIME_LIMIT_SECONDS,
+                  clock: Callable[[], float] = time.monotonic,
+                  stop_at: Optional[float] = None, pause_seconds: Optional[float] = None,
+                  sleep: Callable[[float], None] = time.sleep) -> list[str]:
+    """update 모드가 건너뛴 목록 항목의 별표를 대조하고 빠진 것을 채운다. 채우지 못한 대상을 돌려준다.
+
+    단계: 목록 조회(list_phase) → 대조(find_gaps) → 채우기(fill_phase) → 개수 다시 맞추기(resync_totals).
+    stop_at: 이 시각(epoch 초)부터는 새 일을 시작하지 않는다(일일 실행 상한 보호).
+    건수는 실행 보고의 annex_counts 에, 실패는 annex_failures 에 남긴다. 예외를 밖으로 올리지 않는 것은
+    호출하는 쪽(crawl.py)이 맡는다.
+    """
+    kind = KINDS[collection_name]
+    if pause_seconds is None:
+        pause_seconds = 0 if get else LIST_PAUSE_SECONDS   # get 은 시험용 가짜 목록 API
+    fetch = paced(fetch or fetch_record, pause_seconds, sleep)
+    if db is None:
+        from scripts.core.database.mongo_client import get_mongo_db
+        db = get_mongo_db()
+    by_url = {item["url"]: item for item in items if isinstance(item, dict) and item.get("url")}
+    if not by_url:
+        return []
+    out_of_time = make_out_of_time(clock, clock() + time_limit_seconds, stop_at)
+
+    collection = db[kind.collection]
+    documents = stored_documents(collection, {"metadata.source_url": {"$in": list(by_url)}})
+    if not documents:
+        return []
+    upcoming = {str(d.doc_id) for d in documents
+                if by_url.get((d.template.get("metadata") or {}).get("source_url"), {}).get("is_upcoming")}
+    if out_of_time():
+        note_annex("check_skipped")
+        note_annex("unchecked", len(documents))
+        logger.warning(f"별표 대조 건너뜀(시간 부족): 문서 {len(documents)}건은 다음 실행")
+        return []
+
+    listing = list_phase(kind, get, pause_seconds, out_of_time)
+    failed = list(listing.failed)
+    gaps, checked, unreadable = find_gaps(kind, documents, upcoming, listing.listed, fetch,
+                                          should_stop=out_of_time, incomplete=listing.incomplete)
+    note_annex("checked", checked)
+    logger.info(f"📎 별표 대조 {checked}건: 빠진 것으로 보이는 문서 {len(gaps)}건 · "
+                f"별표 {sum(g.missing for g in gaps)}개")
+
+    titles = {str(d.doc_id): d.template.get("title", "") for d in documents}
+    failed += note_unreadable(unreadable, titles)
+    if not gaps:
+        return failed
+
+    from scripts.core.database.unified_repository import UnifiedDocumentRepository
+    repo = UnifiedDocumentRepository(db, collection_name=kind.collection)
+    filled = fill_phase(repo, kind, gaps, titles, fetch, extract, max_documents, today or date.today(),
+                        out_of_time)
+    failed += filled.failed
+    failed += resync_totals(repo, filled.unsynced)
+    note_fill_totals(filled, max_documents)
     return failed

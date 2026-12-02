@@ -1,7 +1,7 @@
 """깨진 별표 표를 저장된 행에서 제자리로 되살린다. 수동 도구 `manual.py fix:annex` 만 쓴다.
 
 일일 실행은 저장된 별표 행의 표를 고치지 않는다. 한쪽 판본만 되살린 표가 신구 대비에서 '개정'이 되지 않게 하는 것은
-비교 쪽이 맡는다(annex_box_table.same_annex_text).
+비교 쪽이 맡는다(annex_compare.same_annex_text).
 """
 from datetime import datetime
 

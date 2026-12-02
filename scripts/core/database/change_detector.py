@@ -12,7 +12,7 @@ import hashlib
 from typing import Dict, List, Optional
 from datetime import datetime
 
-from scripts.core.annex_box_table import same_annex_text
+from scripts.core.annex_compare import same_annex_text
 
 
 class ChangeDetector:

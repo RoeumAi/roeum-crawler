@@ -229,7 +229,7 @@ def _article_doc_builder(unified_doc: Dict, base_doc_id: str, law_id: str, dept_
         # 시행예정 여부
         article_doc["metadata"]["is_upcoming"] = unified_doc.get("is_upcoming", False)
         article_doc["metadata"].update(annex_metadata(article))
-        if idx == 0 and document_meta:
+        if idx == 1 and document_meta:  # save_articles 가 1부터 센다
             # 문서 단위 정보(부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문)는 대표 행(첫 조문 행) 하나에만 둔다.
             article_doc["metadata"].update(document_meta)
         return article_doc

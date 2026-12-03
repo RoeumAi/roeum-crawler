@@ -89,9 +89,56 @@ class DailyBuilderTest(unittest.TestCase):
         doc = {"title": "t", "sub_title": "", "metadata": {"effective": "2026-01-01"}}
         build = _article_doc_builder(doc, "1", "L", None, {"abbreviation": "약"})
         article = {"article_number": "1", "article_number_numeric": 1.0, "article_title": "제1조(a)", "content": "c"}
-        self.assertEqual(build(0, article, 2)["metadata"]["abbreviation"], "약")
-        self.assertNotIn("abbreviation", build(1, article, 2)["metadata"])
-        self.assertNotIn("abbreviation", _article_doc_builder(doc, "1", "L", None)(0, article, 1)["metadata"])
+        self.assertEqual(build(1, article, 2)["metadata"]["abbreviation"], "약")
+        self.assertNotIn("abbreviation", build(2, article, 2)["metadata"])
+        self.assertNotIn("abbreviation", _article_doc_builder(doc, "1", "L", None)(1, article, 1)["metadata"])
+
+
+class SaveIntegrationTest(unittest.TestCase):
+    """저장 경로(save_to_mongodb → save_articles)를 실제로 거쳐 대표 행에만 칸이 붙는지."""
+
+    def test_first_article_row_only_gets_meta_and_annex_does_not(self):
+        from unittest.mock import Mock, patch
+        from scripts.law.logic import scraper as law_scraper
+        repo = Mock()
+        repo.collection.find_one.return_value = None
+        repo.collection.find.return_value = []
+        repo.upsert_with_change_detection.side_effect = lambda doc: (
+            doc["doc_id"], {"action": "insert", "version": 1, "changed_fields": []})
+        content = "[제1조(목적)]\n가\n\n[제2조(정의)]\n나"
+        doc = {"doc_id": "law-1", "title": "테스트법", "sub_title": "", "content": content,
+               "metadata": {"source_url": "https://example.invalid"}}
+        annex = {"article_number": "별표1", "article_number_numeric": None, "article_title": "[별표 1] 기준",
+                 "content": "| a |", "annex": {"source_file": "a.pdf", "pdf_extraction_status": "complete"}}
+        record = {"법령": {"기본정보": {"법령ID": "L1", "법령명약칭": "테스트"},
+                          "조문": {"조문단위": [unit("3", "제3조 삭제 <2001.2.3>")]}}}
+        with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \
+             patch.object(law_scraper, "UnifiedDocumentRepository", return_value=repo), \
+             patch.object(law_scraper, "fetch_record", return_value=record), \
+             patch.object(law_scraper, "collect_annex_articles", return_value=([annex], 0)):
+            self.assertEqual(law_scraper.save_to_mongodb(doc), "new_version")
+        saved = [c.args[0] for c in repo.upsert_with_change_detection.call_args_list]
+        self.assertEqual([r["article_number"] for r in saved], ["1", "2", "별표1"])
+        self.assertEqual([r["metadata"].get("abbreviation") for r in saved], ["테스트", None, None])
+        self.assertEqual(saved[0]["metadata"]["deleted_articles"], [{"article_number": "3", "deleted_on": "2001-02-03"}])
+        self.assertNotIn("deleted_articles", saved[1]["metadata"])
+
+    def test_meta_parse_failure_does_not_block_save(self):
+        from unittest.mock import Mock, patch
+        from scripts.law.logic import scraper as law_scraper
+        repo = Mock()
+        repo.collection.find_one.return_value = None
+        repo.collection.find.return_value = []
+        repo.upsert_with_change_detection.side_effect = lambda doc: (
+            doc["doc_id"], {"action": "insert", "version": 1, "changed_fields": []})
+        doc = {"doc_id": "law-1", "title": "t", "sub_title": "", "content": "[제1조(목적)]\n가",
+               "metadata": {"source_url": "https://example.invalid"}}
+        with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \
+             patch.object(law_scraper, "UnifiedDocumentRepository", return_value=repo), \
+             patch.object(law_scraper, "fetch_record", return_value={"법령": {}}), \
+             patch.object(law_scraper, "law_document_meta", side_effect=ValueError("boom")), \
+             patch.object(law_scraper, "collect_annex_articles", return_value=([], 0)):
+            self.assertEqual(law_scraper.save_to_mongodb(doc), "new_version")
 
 
 def law_row(_id, doc_id, number, index, **meta):

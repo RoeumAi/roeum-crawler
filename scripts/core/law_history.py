@@ -1,0 +1,310 @@
+"""법령 과거 시행본(행위시법)을 `law` 옛 판본 행으로 만드는 순수 함수(#69).
+
+네트워크·DB 없이 법제처 Open API 응답(`target=eflaw` 목록·상세)을 `law` 행 모양으로 바꾼다. 호출·저장은
+`scripts/migrations/law_history_backfill.py`(`manual.py import:law-history`)가 맡는다. 설계: `docs/law-history-backfill.md`.
+
+행 규칙(일일 수집이 저장하는 `law` 조 단위 행과 같은 칸):
+- doc_id = `<MST>-<시행일 YYYYMMDD>` (`version_doc_id` 규칙). 같은 MST 가 시행일을 나눠 갖는 경우도 키가 겹치지 않는다.
+- chunk_id = `law:<doc_id>:article:<조번호>`, 별표는 `별표N`. 조번호는 '5', 가지 조는 '5.2'.
+- metadata.is_active=false, is_upcoming=false, history=true. 임베딩 칸(`embedding`·`is_searchable`)은 쓰지 않는다.
+- content_hash·source_version_id·metadata.updated_at 을 반드시 채운다(임베딩 작업이 변경을 알아보는 칸).
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from scripts.core import provenance as prov
+from scripts.core.database.source_versioning import enrich_source_document
+from scripts.core.identifiers import article_chunk_id
+from scripts.core.law_meta import iso_day, law_document_meta
+from scripts.core.lawgokr_annex import annexes_from_units
+from scripts.law.logic.version_doc_id import version_doc_id
+
+SOURCE_ID = "lawgokr-eflaw-history"
+SOURCE_NAME = "국가법령정보센터 (법령 연혁)"
+LICENSE_NOTE = "저작권법 제7조 비보호 저작물(법령). 국가법령정보 공동활용 Open API 이용(OC 신청)"
+DETAIL_URL = "https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq={mst}&efYd={ef}"
+DEPT_CODE = "1492000"
+DEFAULT_SINCE_YEAR = 2015
+
+# 1단계 핵심 18건: 법률 6개와 각 시행령·시행규칙
+BASE_LAWS = ("근로기준법", "최저임금법", "근로자퇴직급여 보장법", "남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률",
+             "고용보험법", "산업안전보건법")
+CORE_LAW_NAMES = tuple(name for base in BASE_LAWS for name in (base, f"{base} 시행령", f"{base} 시행규칙"))
+
+_NAME_NOISE = re.compile(r"[\sㆍ·・]")
+
+
+def normalize_name(name: str) -> str:
+    """법령 이름 비교용(띄어쓰기·가운뎃점 모양 차이 무시)."""
+    return _NAME_NOISE.sub("", name or "")
+
+
+@dataclass(frozen=True)
+class Version:
+    """한 시행본(MST + 시행일)."""
+    law_id: str
+    name: str
+    mst: str
+    ef_ymd: str                      # 20240701
+    promulgation_date: Optional[str]  # 2024-06-25
+    promulgation_number: Optional[str]
+    revision_kind: Optional[str]
+
+    @property
+    def effective(self) -> str:
+        return f"{self.ef_ymd[:4]}-{self.ef_ymd[4:6]}-{self.ef_ymd[6:]}"
+
+    @property
+    def doc_id(self) -> str:
+        return version_doc_id(self.mst, self.ef_ymd)
+
+    @property
+    def source_url(self) -> str:
+        return DETAIL_URL.format(mst=self.mst, ef=self.ef_ymd)
+
+
+def pick_law_id(rows: Iterable[dict], name: str) -> Optional[str]:
+    """이름이 정확히 같은 법령의 법령ID(목록 행들에서). 같은 이름이 여럿이면 None(사람이 정한다)."""
+    ids = {str(r.get("법령ID") or "") for r in rows if normalize_name(str(r.get("법령명한글") or "")) == normalize_name(name)}
+    ids.discard("")
+    return ids.pop() if len(ids) == 1 else None
+
+
+def _promulgation_key(row: dict) -> Tuple[str, int, int]:
+    number = str(row.get("공포번호") or "")
+    mst = str(row.get("법령일련번호") or "")
+    return (str(row.get("공포일자") or ""), int(number) if number.isdigit() else 0, int(mst) if mst.isdigit() else 0)
+
+
+def plan_versions(rows: Iterable[dict], law_id: str, since_year: int = DEFAULT_SINCE_YEAR) -> Tuple[List[Version], dict]:
+    """연혁 목록(`nw=1`) → 넣을 시행본(시행일 오름차순)과 센 값.
+
+    - since_year 이전 시행본은 뺀다.
+    - 같은 (법령ID, 시행일)에 공포본이 둘 이상이면 나중에 공포된 것 하나만 둔다. 먼저 공포된 것은 그 시행일에 이미 개정된 글이라
+      시행된 적이 없다(AI 시점 조회 키 `(law_id, 조번호, 시행일)` 이 겹치지 않게 하는 규칙이기도 하다).
+    - 같은 MST 가 시행일을 나눠 가지면 시행일마다 한 시행본이다(조항별 분할 시행).
+    """
+    stats = {"listed": 0, "before_since": 0, "same_day_superseded": 0, "not_history": 0}
+    best: Dict[str, dict] = {}
+    for row in rows:
+        if str(row.get("법령ID") or "") != str(law_id):
+            continue
+        stats["listed"] += 1
+        ef = str(row.get("시행일자") or "")
+        mst = str(row.get("법령일련번호") or "")
+        if not re.fullmatch(r"\d{8}", ef) or not mst:
+            continue
+        if row.get("현행연혁코드") not in (None, "", "연혁"):
+            stats["not_history"] += 1   # 현행·시행예정은 일일 수집이 맡는다
+            continue
+        if int(ef[:4]) < since_year:
+            stats["before_since"] += 1
+            continue
+        kept = best.get(ef)
+        if kept is None:
+            best[ef] = row
+        elif _promulgation_key(row) > _promulgation_key(kept):
+            best[ef] = row
+            stats["same_day_superseded"] += 1
+        else:
+            stats["same_day_superseded"] += 1
+    versions = [Version(law_id=str(law_id), name=str(r.get("법령명한글") or "").strip(), mst=str(r["법령일련번호"]),
+                        ef_ymd=ef, promulgation_date=iso_day(r.get("공포일자")),
+                        promulgation_number=str(r.get("공포번호") or "").lstrip("0") or None,
+                        revision_kind=str(r.get("제개정구분명") or "").strip() or None)
+                for ef, r in sorted(best.items())]
+    return versions, stats
+
+
+# ---------------------------------------------------------------------------
+# 상세 응답 → 조문 행
+# ---------------------------------------------------------------------------
+
+def _as_list(value: Any) -> list:
+    if value in (None, "", {}):
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+_CONTENT_KEYS = (("항", "항내용", "항번호"), ("호", "호내용", "호번호"), ("목", "목내용", "목번호"))
+
+
+def _walk(node: dict, level: int = 0) -> List[str]:
+    """항 → 호 → 목을 위에서 아래로 한 줄씩 편다(각 줄의 번호 표기는 응답의 '…내용'에 이미 들어 있다).
+
+    응답이 단계를 건너뛰어 항 없이 호를 바로 달기도 해서, 이 단계에 칸이 없으면 다음 단계를 본다."""
+    for current in range(level, len(_CONTENT_KEYS)):
+        key, text_key, number_key = _CONTENT_KEYS[current]
+        items = [i for i in _as_list(node.get(key)) if isinstance(i, dict)]
+        if not items:
+            continue
+        lines: List[str] = []
+        for item in items:
+            text = item.get(text_key)
+            if isinstance(text, list):
+                text = "\n".join(str(t) for t in text)
+            text = str(text or "").strip() or str(item.get(number_key) or "").strip()
+            if text:
+                lines.append(text)
+            lines.extend(_walk(item, current + 1))
+        return lines
+    return []
+
+
+def article_units(record: Optional[dict]) -> List[dict]:
+    law = (record or {}).get("법령")
+    units = ((law or {}).get("조문") or {}).get("조문단위") if isinstance(law, dict) else None
+    return [u for u in _as_list(units) if isinstance(u, dict)]
+
+
+def parse_articles(record: Optional[dict]) -> Tuple[List[dict], dict]:
+    """상세 응답의 조문 → [{article_number, article_number_numeric, article_title, content}].
+
+    일일 수집(split_articles_by_number)과 같은 규칙: 제목 있는 '조문'만 행이 된다(장·절 제목 '전문'과 제목 없는 삭제 조는 뺀다).
+    같은 조번호가 다시 나오면 앞의 것만 둔다.
+    """
+    articles: List[dict] = []
+    stats = {"chapter_titles": 0, "untitled": 0, "duplicate_numbers": 0}
+    seen = set()
+    for unit in article_units(record):
+        if unit.get("조문여부") != "조문":
+            stats["chapter_titles"] += 1
+            continue
+        number = str(unit.get("조문번호") or "").strip()
+        branch = str(unit.get("조문가지번호") or "").strip()
+        title = str(unit.get("조문제목") or "").strip()
+        if not number.isdigit() or not title:
+            stats["untitled"] += 1
+            continue
+        key = f"{int(number)}.{int(branch)}" if branch.isdigit() and int(branch) else str(int(number))
+        if key in seen:
+            stats["duplicate_numbers"] += 1
+            continue
+        seen.add(key)
+        head = re.sub(r"\s+", " ", str(unit.get("조문내용") or "")).strip()
+        lines = [head] + _walk(unit)
+        label = f"제{int(number)}조의{int(branch)}" if "." in key else f"제{int(number)}조"
+        articles.append({"article_number": key, "article_number_numeric": float(key),
+                         "article_title": f"{label}({title})",
+                         "content": "\n".join(line for line in lines if line)})
+    return articles, stats
+
+
+def parse_annexes(record: Optional[dict]) -> Tuple[List[dict], dict]:
+    """상세 응답의 별표 → [{article_number, article_title, content}]. 응답의 `별표내용` 글만 쓴다(PDF 추출 없음, 설계 P1-3).
+
+    글이 없는 별표(파일만 있음)는 넣지 않고 센다. 별지 서식은 빈 양식이라 넣지 않는다(일일 수집과 같다).
+    """
+    annexes, stats = [], {"annex_without_text": 0}
+    for annex in annexes_from_units((((record or {}).get("법령") or {}).get("별표") or {}).get("별표단위")):
+        text = annex.layout.strip()
+        if not text:
+            stats["annex_without_text"] += 1
+            continue
+        annexes.append({"article_number": annex.article_number, "article_number_numeric": None,
+                        "article_title": annex.title, "content": text})
+    return annexes, stats
+
+
+def sub_title(record: Optional[dict], version: Version) -> str:
+    """부제(공포 표기). 예: '대통령령 제28711호, 2018. 3. 20., 일부개정'. 읽을 수 없는 칸은 뺀다."""
+    basic = (((record or {}).get("법령") or {}).get("기본정보")) or {}
+    kind = basic.get("법종구분")
+    kind = str(kind.get("content") if isinstance(kind, dict) else kind or "").strip()
+    if kind == "부령":
+        ministry = basic.get("소관부처")
+        ministry = str(ministry.get("content") if isinstance(ministry, dict) else ministry or "").strip()
+        kind = f"{ministry}령" if ministry else kind
+    parts = []
+    if version.promulgation_number:
+        parts.append(f"{kind} 제{version.promulgation_number}호".strip())
+    if version.promulgation_date:
+        y, m, d = version.promulgation_date.split("-")
+        parts.append(f"{y}. {int(m)}. {int(d)}.")
+    if version.revision_kind:
+        parts.append(version.revision_kind)
+    return ", ".join(parts)
+
+
+def build_rows(record: dict, version: Version, *, now: Optional[datetime] = None, doc_meta: bool = True,
+               effective_to: Optional[str] = None, superseded_by: Optional[str] = None,
+               run_id: Optional[str] = None) -> Tuple[List[dict], dict]:
+    """한 시행본의 `law` 행 목록(조문 → 별표 순)과 센 값. `_id`·`version`·`previous_version_id` 는 사슬을 이을 때 붙인다."""
+    now = now or datetime.now()
+    articles, stats = parse_articles(record)
+    annexes, annex_stats = parse_annexes(record)
+    stats.update(annex_stats)
+    entries = articles + annexes
+    if not entries:
+        return [], stats
+
+    basic = (((record or {}).get("법령") or {}).get("기본정보")) or {}
+    law_id = str(basic.get("법령ID") or version.law_id)
+    ministry = basic.get("소관부처")
+    ministry_name = str(ministry.get("content") if isinstance(ministry, dict) else ministry or "").strip() or "고용노동부"
+    title = str(basic.get("법령명_한글") or version.name).strip()
+    subtitle = sub_title(record, version)
+    source = prov.provenance(source_id=SOURCE_ID, source_name=SOURCE_NAME, source_url=version.source_url,
+                             method=prov.OPENAPI, query=f"eflaw:MST={version.mst}&efYd={version.ef_ymd}", now=now)
+    source["license_note"] = LICENSE_NOTE
+    meta_extra = law_document_meta(record) if doc_meta else {}
+
+    rows = []
+    for idx, entry in enumerate(entries, 1):
+        metadata = {
+            **source,
+            "effective": version.effective, "created_at": now.strftime("%Y-%m-%d"), "updated_at": now.isoformat(),
+            "is_active": False, "is_upcoming": False, "history": True,
+            "law_id": law_id, "dept_name": ministry_name, "dept_code": DEPT_CODE,
+            "article_index": idx, "total_articles": len(entries),
+        }
+        for key, value in (("promulgation_date", version.promulgation_date),
+                           ("promulgation_number", version.promulgation_number),
+                           ("revision_kind", version.revision_kind),
+                           ("effective_to", effective_to), ("superseded_by", superseded_by),
+                           ("history_run_id", run_id)):
+            if value:
+                metadata[key] = value
+        if entry["article_number"].startswith("별표"):
+            metadata.update({"is_annex": True, "annex_source": "lawgokr-eflaw-text"})
+        if idx == 1 and meta_extra:
+            metadata.update(meta_extra)
+        row = {
+            "chunk_id": article_chunk_id("law", version.doc_id, entry["article_number"]),
+            "doc_id": version.doc_id, "doc_type": "법령",
+            "article_number": entry["article_number"], "article_number_numeric": entry["article_number_numeric"],
+            "article_title": entry["article_title"], "title": title, "sub_title": subtitle,
+            "content": entry["content"], "metadata": metadata,
+        }
+        rows.append(enrich_source_document(row, "law"))
+    stats["rows"], stats["article_rows"], stats["annex_rows"] = len(rows), len(articles), len(annexes)
+    return rows, stats
+
+
+def link_chain(rows: List[dict], previous_ids: Dict[str, Any], ids: Optional[Dict[str, Any]] = None,
+               new_id=None) -> None:
+    """같은 조문(조번호)의 앞 시행본 행을 `previous_version_id` 로 잇고 `version` 을 매긴다.
+
+    previous_ids: 조번호 → 앞 시행본 행의 `_id`(이 함수가 이번 시행본 행의 `_id` 로 갱신한다).
+    ids: chunk_id → 이미 저장된 행의 `_id`(다시 실행할 때 같은 `_id` 를 쓴다). version 은 이 법령 연혁 안의 순서(1부터)다.
+    """
+    from bson import ObjectId
+    new_id = new_id or ObjectId
+    for row in rows:
+        row["_id"] = (ids or {}).get(row["chunk_id"]) or new_id()
+        previous = previous_ids.get(row["article_number"])
+        meta = row["metadata"]
+        meta["version"] = meta["current_version"] = (previous["version"] + 1) if previous else 1
+        meta["previous_version_id"] = previous["_id"] if previous else None
+        previous_ids[row["article_number"]] = {"_id": row["_id"], "version": meta["version"]}
+
+
+def effective_to_of(next_effective: Optional[str]) -> Optional[str]:
+    """다음 시행본 시행일 전날(없으면 None)."""
+    if not next_effective:
+        return None
+    return (date.fromisoformat(next_effective) - timedelta(days=1)).isoformat()

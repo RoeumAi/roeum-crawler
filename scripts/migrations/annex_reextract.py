@@ -43,7 +43,7 @@ class StdoutBackup:
     """
 
     def write(self, text: str) -> None:
-        for line in text.splitlines():
+        for line in text.split("\n"):  # splitlines 는 JSON 안의 U+2028 도 갈라 놓는다
             if line:
                 sys.stdout.write(BACKUP_LINE_PREFIX + line + "\n")
 

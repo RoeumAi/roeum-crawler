@@ -192,6 +192,16 @@ class RunTest(unittest.TestCase):
             h.flush()
         self.assertEqual(buf.getvalue(), 'BACKUP_JSONL {"a": 1}\nBACKUP_JSONL {"b": 2}\n')
 
+    def test_stdout_backup_keeps_unicode_line_separator(self):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        row = json.dumps({"c": "앞\u2028뒤\u2029끝"}, ensure_ascii=False)
+        with redirect_stdout(buf):
+            m.StdoutBackup().write(row + "\n")
+        (line,) = buf.getvalue().split("\n")[:-1]
+        self.assertEqual(json.loads(line[len(m.BACKUP_LINE_PREFIX):])["c"], "앞\u2028뒤\u2029끝")
+
     def test_dash_backup_is_accepted(self):
         self.assertEqual(m.parse_args(["--apply", "--backup", "-"]).backup, "-")
 

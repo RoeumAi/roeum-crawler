@@ -135,6 +135,10 @@ def run(db, args, *, fetch: Optional[Callable] = None, extract: Optional[Callabl
             verdict = judge(row, article)
             line = (f"깨진 기호 {verdict.old_private}→{verdict.new_private} · 못 읽은 쪽 {verdict.old_unread}→"
                     f"{verdict.new_unread} · 재검토 {verdict.old_review}→{verdict.new_review} · 비용 ${sum(cost):.4f}")
+            if verdict.new_review:
+                projection = (((article.get("annex") or {}).get("extraction_quality") or {}).get("paragraph_projection") or {})
+                line += (f" · 재검토 이유: 문단 확인 실패 쪽 {projection.get('failed_page_numbers') or []}"
+                         f"(못 읽은 쪽이 아니어도 쪽 구조 미확인이면 남는다)")
             if not verdict.ok:
                 stat["held"] += 1
                 out(f"    ? 보류({verdict.reason}): {line}")

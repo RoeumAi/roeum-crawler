@@ -11,6 +11,7 @@ scrapy-playwright==0.0.36
 playwright==1.46.0
 pymongo>=4.6.0
 pydantic>=2.0.0
+pymupdf>=1.24.0
 
 # Tokenizer for text chunking (토크나이저만 쓰므로 torch 불필요)
 transformers>=4.30.0

@@ -152,6 +152,30 @@ class RunTest(unittest.TestCase):
         self.assertAlmostEqual(totals["cost_usd"], 0.01)
         self.assertEqual(db["law"].updates, [])
 
+    def test_glyph_repair_runs_on_broken_symbols_and_reader_uses_extract_server(self):
+        seen = {}
+
+        def fake_repair(article, pdf, reader):
+            seen["text"] = reader(b"png")
+            return dict(article, content=article["content"].replace("\uf000", "“")), mock.Mock(mapping={"\uf000": "“"}, skipped={})
+
+        def fake_extract(data, name):
+            if name == "glyph.png":
+                return {"structured_text": "읽은 글", "cost_usd": 0.001}
+            return extraction(GOOD + " \uf000")
+
+        db = {"law": FakeCollection([stored_row()])}
+        out = []
+        args = Namespace(collections=["law"], doc_id=[], extract=True, apply=False, backup=None)
+        with mock.patch("scripts.core.lawgokr_annex.download_and_extract",
+                        lambda url, name, extract=None: __import__(
+                            "scripts.utils.document_extraction", fromlist=["x"]).usable_document(extract(b"pdf", name))), \
+                mock.patch.object(m, "repair_article", fake_repair):
+            totals = m.run(db, args, fetch=lambda t, s: FAKE_RECORD, extract=fake_extract, interval=0, out=out.append)["law"]
+        self.assertEqual(seen["text"], "읽은 글")
+        self.assertAlmostEqual(totals["cost_usd"], 0.011)
+        self.assertTrue(any("깨진 기호 글자 읽기 1종" in line for line in out))
+
     def test_apply_writes_parent_and_backup(self):
         db = {"law": FakeCollection([stored_row()])}
         args = Namespace(collections=["law"], doc_id=[], extract=False, apply=True, backup=None)

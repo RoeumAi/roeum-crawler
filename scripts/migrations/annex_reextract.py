@@ -26,6 +26,8 @@ from scripts.core.annex_audit import KINDS, document_seq  # noqa: E402
 from scripts.core.annex_reextract import (  # noqa: E402
     EST_USD_PER_PAGE, apply_reextract, estimated_pages, judge, needs_review, pick_annex, reasons,
 )
+from scripts.core.annex_glyph_repair import repair_article  # noqa: E402
+from scripts.utils.annex_text import private_use_count  # noqa: E402
 from scripts.core.lawgokr_annex import TABLE_RESTORED_QUALITY, annex_articles, record_reference_text  # noqa: E402
 from scripts.core.lawgokr_stable_id import fetch_record  # noqa: E402
 from scripts.migrations.annex_backfill import write_backup  # noqa: E402
@@ -115,12 +117,19 @@ def run(db, args, *, fetch: Optional[Callable] = None, extract: Optional[Callabl
                 stat["held"] += 1
                 out("    ? 보류: 원본 파일 없음(API 글만 있는 별표)")
                 continue
-            cost = []
+            cost, pdf = [], []
 
-            def measured(data, file_name, _cost=cost):
+            def measured(data, file_name, _cost=cost, _pdf=pdf):
                 result = (extract or _default_extract)(data, file_name)
                 _cost.append(float(result.get("cost_usd") or 0))
+                if not _pdf:
+                    _pdf.append(data)  # 원본 PDF(깨진 기호 글자 읽기에 다시 쓴다)
                 return result
+
+            def read_glyph_image(png, _cost=cost):
+                result = (extract or _default_extract)(png, "glyph.png")
+                _cost.append(float(result.get("cost_usd") or 0))
+                return result.get("structured_text") or result.get("full_text") or ""
 
             stored_table = ((row.get("metadata") or {}).get("extraction_quality") or {}).get("table_source")
             keep = () if stored_table == TABLE_RESTORED_QUALITY["table_source"] else (number,)
@@ -131,10 +140,20 @@ def run(db, args, *, fetch: Optional[Callable] = None, extract: Optional[Callabl
                 stat["errors"] += 1
                 out(f"    ! 다시 추출 실패: {type(e).__name__}: {e}")
                 continue
+            glyph_note = ""
+            if pdf and private_use_count(article.get("content") or ""):
+                try:
+                    article, glyphs = repair_article(article, pdf[0], read_glyph_image)
+                except Exception as e:  # noqa: BLE001 - 글자 읽기 실패는 재추출 결과를 막지 않는다
+                    glyph_note = f" · 깨진 기호 글자 읽기 실패 {type(e).__name__}: {e}"
+                else:
+                    stat["glyph_read"] = stat.get("glyph_read", 0) + len(glyphs.mapping)
+                    glyph_note = (f" · 깨진 기호 글자 읽기 {len(glyphs.mapping)}종 바꿈 {glyphs.mapping!r}"
+                                  f"{' · 못 읽음 ' + repr(glyphs.skipped) if glyphs.skipped else ''}")
             stat["cost_usd"] += sum(cost)
             verdict = judge(row, article)
             line = (f"깨진 기호 {verdict.old_private}→{verdict.new_private} · 못 읽은 쪽 {verdict.old_unread}→"
-                    f"{verdict.new_unread} · 재검토 {verdict.old_review}→{verdict.new_review} · 비용 ${sum(cost):.4f}")
+                    f"{verdict.new_unread} · 재검토 {verdict.old_review}→{verdict.new_review} · 비용 ${sum(cost):.4f}{glyph_note}")
             if verdict.new_review:
                 projection = (((article.get("annex") or {}).get("extraction_quality") or {}).get("paragraph_projection") or {})
                 line += (f" · 재검토 이유: 문단 확인 실패 쪽 {projection.get('failed_page_numbers') or []}"

@@ -1,0 +1,337 @@
+"""법령 과거 시행본 → law 옛 판본 행(crawler#69): 계획 규칙·행 모양·사슬·미리 보기/저장(가짜 DB, 가짜 Open API)."""
+import json
+import tempfile
+import unittest
+from argparse import Namespace
+from datetime import datetime
+from pathlib import Path
+
+from scripts.core import law_history as lh
+from scripts.migrations import law_history_backfill as backfill
+
+NOW = datetime(2026, 12, 3, 10, 0, 0)
+
+
+def row(mst, ef, law_id="005247", promulgated="20180101", number="100", status="연혁", name="최저임금법 시행령"):
+    return {"현행연혁코드": status, "법령일련번호": mst, "법령명한글": name, "법령ID": law_id, "시행일자": ef,
+            "공포일자": promulgated, "공포번호": number, "제개정구분명": "일부개정"}
+
+
+def record(articles=None, annexes=None, law_id="005247", with_addenda=True):
+    law = {"기본정보": {"법령ID": law_id, "법령명_한글": "최저임금법 시행령", "소관부처": {"content": "고용노동부"},
+                       "법종구분": {"content": "대통령령"}, "공포번호": "100"},
+           "조문": {"조문단위": articles if articles is not None else [
+               {"조문번호": "1", "조문여부": "조문", "조문제목": "목적", "조문내용": "제1조(목적) 이 영은 목적을 정한다."},
+               {"조문번호": "2", "조문여부": "조문", "조문제목": "", "조문내용": "제2조 삭제 <2005.8.31>"}]},
+           "별표": {"별표단위": annexes or []}}
+    if with_addenda:
+        law["부칙"] = {"부칙단위": {"부칙키": "k", "부칙공포일자": "20180101", "부칙내용": [["부칙", "이 영은 공포한 날부터 시행한다."]]}}
+    return {"법령": law}
+
+
+class PlanVersionsTest(unittest.TestCase):
+    def test_keeps_history_since_year_only_and_latest_promulgation_per_day(self):
+        rows = [row("1", "20141231"),                                              # since 이전
+                row("2", "20150101", promulgated="20141209", number="5"),          # 같은 시행일 먼저 공포 → 제외
+                row("3", "20150101", promulgated="20141231", number="7"),
+                row("4", "20200101", status="현행"), row("5", "20270101", status="시행예정"),
+                row("6", "20200101", law_id="999")]                                # 다른 법령
+        versions, stats = lh.plan_versions(rows, "005247", 2015)
+        self.assertEqual([(v.mst, v.ef_ymd) for v in versions], [("3", "20150101")])
+        self.assertEqual(stats["same_day_superseded"], 1)
+        self.assertEqual(stats["before_since"], 1)
+        self.assertEqual(stats["not_history"], 2)
+
+    def test_same_mst_with_several_effective_dates_is_one_version_each(self):
+        versions, _ = lh.plan_versions([row("10", "20210101"), row("10", "20220101")], "005247", 2015)
+        self.assertEqual([v.doc_id for v in versions], ["10-20210101", "10-20220101"])
+        self.assertEqual(versions[0].source_url, "https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq=10&efYd=20210101")
+
+    def test_pick_law_id_requires_exactly_one_exact_name(self):
+        rows = [row("1", "20200101", law_id="A", name="고용보험법"), row("2", "20200101", law_id="B", name="고용보험법 시행령")]
+        self.assertEqual(lh.pick_law_id(rows, "고용보험법"), "A")
+        self.assertIsNone(lh.pick_law_id(rows + [row("3", "20200101", law_id="C", name="고용보험법")], "고용보험법"))
+        self.assertEqual(lh.pick_law_id([row("1", "20200101", law_id="X", name="남녀고용평등과 일·가정 양립 지원에 관한 법률")],
+                                        "남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률"), "X")
+
+    def test_core_list_is_18(self):
+        self.assertEqual(len(lh.CORE_LAW_NAMES), 18)
+
+
+class ParseTest(unittest.TestCase):
+    def test_articles_flatten_paragraph_item_subitem_and_skip_untitled_and_chapter(self):
+        units = [
+            {"조문번호": "1", "조문여부": "전문", "조문내용": "제1장 총칙"},
+            {"조문번호": "4", "조문여부": "조문", "조문제목": "협조 요청", "조문내용": "제4조(협조 요청)",
+             "항": [{"항번호": "①", "항내용": "① 다음과 같다.",
+                    "호": [{"호번호": "1.", "호내용": "1. 가", "목": [{"목번호": "가.", "목내용": "가. 세부"}]},
+                          {"호번호": "2.", "호내용": "2. 나"}]},
+                   {"항번호": "②", "항내용": "② 둘째"}]},
+            {"조문번호": "5", "조문가지번호": "2", "조문여부": "조문", "조문제목": "신설", "조문내용": "제5조의2(신설) 내용"},
+            {"조문번호": "6", "조문여부": "조문", "조문제목": "", "조문내용": "제6조 삭제 <2020.1.1>"},
+            {"조문번호": "7", "조문여부": "조문", "조문제목": "호만", "조문내용": "제7조(호만)", "호": {"호번호": "1.", "호내용": "1. 항 없이 호"}},
+        ]
+        articles, stats = lh.parse_articles(record(units))
+        self.assertEqual([a["article_number"] for a in articles], ["4", "5.2", "7"])
+        self.assertEqual(articles[0]["content"], "제4조(협조 요청)\n① 다음과 같다.\n1. 가\n가. 세부\n2. 나\n② 둘째")
+        self.assertEqual(articles[1]["article_title"], "제5조의2(신설)")
+        self.assertEqual(articles[1]["article_number_numeric"], 5.2)
+        self.assertEqual(articles[2]["content"], "제7조(호만)\n1. 항 없이 호")
+        self.assertEqual((stats["chapter_titles"], stats["untitled"]), (1, 1))
+
+    def test_duplicate_article_numbers_keep_first(self):
+        unit = {"조문번호": "1", "조문여부": "조문", "조문제목": "목적", "조문내용": "제1조(목적) 처음"}
+        articles, stats = lh.parse_articles(record([unit, {**unit, "조문내용": "제1조(목적) 둘째"}]))
+        self.assertEqual(len(articles), 1)
+        self.assertIn("처음", articles[0]["content"])
+        self.assertEqual(stats["duplicate_numbers"], 1)
+
+    def test_annexes_use_text_only_and_count_missing_text(self):
+        units = [{"별표번호": "0001", "별표가지번호": "00", "별표구분": "별표", "별표제목": "과태료", "별표내용": [["[별표 1]", "내용  "]]},
+                 {"별표번호": "0002", "별표가지번호": "00", "별표구분": "별표", "별표제목": "파일만", "별표서식PDF파일링크": "/x.pdf"},
+                 {"별표번호": "0003", "별표구분": "서식", "별표제목": "양식", "별표내용": "빈 양식"}]
+        annexes, stats = lh.parse_annexes(record(annexes=units))
+        self.assertEqual([a["article_number"] for a in annexes], ["별표1"])
+        self.assertEqual(annexes[0]["content"], "[별표 1]\n내용")
+        self.assertEqual(stats["annex_without_text"], 1)
+
+
+class BuildRowsTest(unittest.TestCase):
+    def setUp(self):
+        self.version = lh.Version("005247", "최저임금법 시행령", "202828", "20180320", "2018-03-20", "28711", "일부개정")
+
+    def test_row_shape_and_required_fields(self):
+        rows, stats = lh.build_rows(record(), self.version, now=NOW, effective_to="2019-01-01", superseded_by="x-1", run_id="r1")
+        self.assertEqual(stats["rows"], 1)
+        r = rows[0]
+        self.assertEqual((r["doc_id"], r["chunk_id"]), ("202828-20180320", "law:202828-20180320:article:1"))
+        self.assertEqual(r["sub_title"], "대통령령 제28711호, 2018. 3. 20., 일부개정")
+        m = r["metadata"]
+        self.assertIs(m["is_active"], False)
+        self.assertIs(m["history"], True)
+        self.assertEqual((m["effective"], m["law_id"], m["source_id"]), ("2018-03-20", "005247", "lawgokr-eflaw-history"))
+        self.assertEqual(m["source_url"], self.version.source_url)
+        self.assertTrue(r["content_hash"])
+        self.assertTrue(r["source_version_id"].startswith("law:law:202828-20180320:article:1:"))
+        self.assertEqual(m["updated_at"], NOW.isoformat())
+        self.assertEqual((m["effective_to"], m["superseded_by"], m["history_run_id"]), ("2019-01-01", "x-1", "r1"))
+        self.assertNotIn("embedding", r)
+        self.assertNotIn("is_searchable", m)
+        self.assertIn("addenda", m)            # 대표 행(첫 행)에만
+        self.assertEqual(m["total_articles"], 1)
+
+    def test_doc_meta_only_on_first_row_and_can_be_skipped(self):
+        units = [{"조문번호": str(i), "조문여부": "조문", "조문제목": "t", "조문내용": f"제{i}조(t) 내용"} for i in (1, 2)]
+        rows, _ = lh.build_rows(record(units), self.version, now=NOW)
+        self.assertIn("addenda", rows[0]["metadata"])
+        self.assertNotIn("addenda", rows[1]["metadata"])
+        rows, _ = lh.build_rows(record(units), self.version, now=NOW, doc_meta=False)
+        self.assertNotIn("addenda", rows[0]["metadata"])
+
+    def test_annex_rows_follow_articles(self):
+        units = [{"별표번호": "0001", "별표구분": "별표", "별표제목": "표", "별표내용": "표 내용"}]
+        rows, stats = lh.build_rows(record(annexes=units), self.version, now=NOW)
+        self.assertEqual([r["article_number"] for r in rows], ["1", "별표1"])
+        self.assertIs(rows[1]["metadata"]["is_annex"], True)
+        self.assertEqual((stats["article_rows"], stats["annex_rows"]), (1, 1))
+
+    def test_no_rows_when_no_articles(self):
+        rows, _ = lh.build_rows(record([]), self.version, now=NOW)
+        self.assertEqual(rows, [])
+
+
+class LinkChainTest(unittest.TestCase):
+    def test_versions_chain_by_article_and_reuse_saved_ids(self):
+        def rows_for(ef):
+            version = lh.Version("005247", "n", "1", ef, None, None, None)
+            return lh.build_rows(record(), version, now=NOW)[0]
+        previous = {}
+        first, second = rows_for("20180101"), rows_for("20190101")
+        counter = iter(range(1, 100))
+        lh.link_chain(first, previous, new_id=lambda: next(counter))
+        lh.link_chain(second, previous, ids={second[0]["chunk_id"]: 77}, new_id=lambda: next(counter))
+        self.assertEqual((first[0]["_id"], first[0]["metadata"]["version"], first[0]["metadata"]["previous_version_id"]), (1, 1, None))
+        self.assertEqual((second[0]["_id"], second[0]["metadata"]["version"], second[0]["metadata"]["previous_version_id"]), (77, 2, 1))
+
+    def test_effective_to_is_day_before_next(self):
+        self.assertEqual(lh.effective_to_of("2019-01-01"), "2018-12-31")
+        self.assertIsNone(lh.effective_to_of(None))
+
+
+# ---------------------------------------------------------------------------
+# 가짜 DB·가짜 Open API
+# ---------------------------------------------------------------------------
+
+def _get(doc, path):
+    cur = doc
+    for part in path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def _match(filter_, doc):
+    for key, cond in filter_.items():
+        value = _get(doc, key)
+        if isinstance(cond, dict):
+            for op, arg in cond.items():
+                if op == "$ne" and value == arg:
+                    return False
+                if op == "$gt" and not (value is not None and value > arg):
+                    return False
+        elif value != cond:
+            return False
+    return True
+
+
+class FakeLaw:
+    def __init__(self, docs=None):
+        self.docs = list(docs or [])
+        self.inserted = 0
+
+    def find(self, filter_, projection=None):
+        return [d for d in self.docs if _match(filter_, d)]
+
+    def find_one(self, filter_, projection=None, sort=None):
+        found = self.find(filter_)
+        if sort:
+            found.sort(key=lambda d: _get(d, sort[0][0]))
+        return found[0] if found else None
+
+    def insert_many(self, docs, ordered=True):
+        self.docs.extend(docs)
+        self.inserted += len(docs)
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.payload
+
+
+class FakeApi:
+    """eflaw 목록(현행 이름 검색·연혁)과 상세. 호출 횟수를 센다."""
+
+    def __init__(self):
+        self.detail_calls = 0
+        self.history = [row("101", "20160101", promulgated="20151201", number="1"),
+                        row("102", "20180320", promulgated="20180320", number="2"),
+                        row("103", "20200101", status="현행")]
+
+    def __call__(self, url, params=None, timeout=None):
+        if params["target"] == "eflaw" and "MST" in params:
+            self.detail_calls += 1
+            return FakeResponse(record())
+        if "LID" in params:
+            rows = self.history
+        else:
+            rows = [row("103", "20200101", status="현행")]
+        return FakeResponse({"LawSearch": {"totalCnt": str(len(rows)), "law": rows}})
+
+
+def args(**kw):
+    base = dict(law=["최저임금법 시행령"], since_year=2015, limit_versions=0, cache_dir=None, pause=0, skip_doc_meta=False,
+                samples=3, no_db=False, apply=False, backup=None, run_id="run-1")
+    base.update(kw)
+    return Namespace(**base)
+
+
+class RunTest(unittest.TestCase):
+    def run_it(self, collection, api=None, **kw):
+        lines = []
+        result = backfill.run(args(**kw), collection, out=lines.append, get=api or FakeApi())
+        return result, lines
+
+    def test_preview_counts_without_writing(self):
+        law = FakeLaw()
+        api = FakeApi()
+        result, lines = self.run_it(law, api)
+        self.assertEqual(law.inserted, 0)
+        self.assertEqual(result["total"]["versions"], 2)
+        self.assertEqual(result["total"]["new_rows"], 2)
+        self.assertIn("미리 보기만 했다", lines[-1])
+        self.assertTrue(any("previous=" in line for line in lines))
+
+    def test_chain_links_second_version_to_first_and_next_live(self):
+        live = {"doc_id": "103", "metadata": {"law_id": "005247", "effective": "2020-01-01"}}
+        result, _ = self.run_it(FakeLaw([live]))
+        first, second = (item["rows"][0] for item in result["plans"][0]["versions"])
+        self.assertEqual(second["metadata"]["previous_version_id"], first["_id"])
+        self.assertEqual(first["metadata"]["superseded_by"], "102-20180320")
+        self.assertEqual(first["metadata"]["effective_to"], "2018-03-19")
+        self.assertEqual((second["metadata"]["superseded_by"], second["metadata"]["effective_to"]), ("103", "2019-12-31"))
+
+    def test_apply_inserts_writes_backup_and_second_run_adds_nothing(self):
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            backup = Path(tmp) / "backup.jsonl"
+            result, _ = self.run_it(law, apply=True, backup=str(backup))
+            self.assertEqual(law.inserted, 2)
+            lines = [json.loads(line) for line in backup.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(lines[0]["run_id"], "run-1")
+            self.assertEqual({line["_id"] for line in lines[1:]}, {str(d["_id"]) for d in law.docs})
+            again, _ = self.run_it(law, apply=True, backup=str(Path(tmp) / "backup2.jsonl"))
+            self.assertEqual(law.inserted, 2)
+            self.assertEqual(again["total"]["new_rows"], 0)
+            self.assertEqual(again["total"]["existing_rows"], 2)
+
+    def test_partial_version_is_completed_with_same_ids(self):
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, apply=True, backup=str(Path(tmp) / "b.jsonl"))
+            lost = law.docs.pop()          # 마지막 시행본 행이 빠졌다고 치자
+            kept_ids = {d["chunk_id"]: d["_id"] for d in law.docs}
+            self.run_it(law, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
+            self.assertEqual(len(law.docs), 2)
+            self.assertEqual({d["chunk_id"]: d["_id"] for d in law.docs if d["chunk_id"] in kept_ids}, kept_ids)
+            self.assertEqual(law.docs[-1]["chunk_id"], lost["chunk_id"])
+
+    def test_overlap_with_other_doc_is_skipped_not_written(self):
+        existing = {"doc_id": "102", "chunk_id": "law:102:article:1",
+                    "metadata": {"source_url": "https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq=102&efYd=20180320",
+                                 "law_id": "005247", "effective": "2018-03-20"}}
+        law = FakeLaw([existing])
+        with tempfile.TemporaryDirectory() as tmp:
+            result, _ = self.run_it(law, apply=True, backup=str(Path(tmp) / "b.jsonl"))
+        self.assertEqual(result["total"]["overlap"], 1)
+        self.assertEqual(law.inserted, 1)
+        self.assertEqual(len(law.docs), 2)
+
+    def test_same_law_id_and_effective_under_other_doc_id_is_overlap(self):
+        existing = {"doc_id": "other", "metadata": {"law_id": "005247", "effective": "2016-01-01"}}
+        result, _ = self.run_it(FakeLaw([existing]))
+        self.assertEqual(result["total"]["overlap"], 1)
+
+    def test_cache_dir_reuses_detail_between_runs(self):
+        api = FakeApi()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(FakeLaw(), api, cache_dir=tmp)
+            calls = api.detail_calls
+            self.run_it(FakeLaw(), api, cache_dir=tmp)
+        self.assertEqual(api.detail_calls, calls)
+
+    def test_failed_version_blocks_apply(self):
+        class BrokenApi(FakeApi):
+            def __call__(self, url, params=None, timeout=None):
+                if "MST" in params and params["MST"] == "102":
+                    return FakeResponse({"Law": "일치하는 법령이 없습니다"})
+                return super().__call__(url, params, timeout)
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            result, lines = self.run_it(law, BrokenApi(), apply=True, backup=str(Path(tmp) / "b.jsonl"))
+        self.assertTrue(result.get("aborted"))
+        self.assertEqual(law.inserted, 0)
+
+    def test_apply_requires_backup(self):
+        with self.assertRaises(SystemExit):
+            backfill.parse_args(["--apply"])
+
+
+if __name__ == "__main__":
+    unittest.main()

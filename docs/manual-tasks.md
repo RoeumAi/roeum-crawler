@@ -46,6 +46,7 @@ python3 manual.py <작업> [인자...]    # 실행
 | `pdf-ingest` | 기본=쓰기 | PDF 디렉터리(`--pdf-dir` 또는 환경변수 `PDF_DB_DIR`, 하위 `판례`·`행정해석`·`결정례`)의 PDF를 chat_generation으로 파싱해 넣는다. `--type 판례 --dry-run`으로 먼저 확인 |
 | `pdf-reparse` | 기본=미리보기 | 이미 넣은 PDF 문서를 지금 파서로 다시 파싱(아래 "PDF 다시 파싱") |
 | `import:adrule-history` | 기본=미리보기 | 행정규칙 과거 버전을 `adrule_history`에 넣는다(아래 "행정규칙 과거 버전") |
+| `import:law-history` | 기본=미리보기 | 핵심 법령 18건의 과거 시행본(행위시법)을 `law` 옛 판본 행으로 넣는다(아래 "법령 과거 시행본", 설계 `docs/law-history-backfill.md`) |
 | `fix:adrule-attachment-body` | 기본=미리보기 | 화면 글만 저장된 행정규칙을 첨부 원문으로 다시 넣는다(아래 "본문이 첨부에 있는 행정규칙") |
 
 `pdf-ingest`는 DB에 이미 있는 파일(`metadata.source_file`)은 건너뛴다. 이미 넣은 문서를 고치려면 `pdf-reparse`를 쓴다.
@@ -67,6 +68,20 @@ aws ecs run-task --cluster my-roum-cluster --task-definition roeum-crawler --lau
 ```
 
 추출에 실패했거나 본문 일부를 못 읽은 버전(옛 HWP 첨부 등)은 그 행을 꺼 두고(`is_active: false`) 실패로 센다. 내보내기는 활성 행만 읽으므로 공개되지 않고, 다음 실행에서 다시 시도한다(이미 온전히 넣은 버전만 건너뛴다).
+
+#### 법령 과거 시행본 (`import:law-history`)
+
+핵심 법령 18건(근로기준법·최저임금법·퇴직급여법·남녀고용평등법·고용보험법·산업안전보건법과 각 시행령·시행규칙)의 2015년 이후 과거 시행본을 `law` 컬렉션에 **옛 판본 행**(`is_active=false`, `metadata.history=true`)으로 새로 넣는다. 기존 행은 바꾸지 않는다. 법제처 공식 Open API(`eflaw`)만 쓰며 추출 서버가 필요 없다. 규칙·서버 영향·되돌리기: `docs/law-history-backfill.md`.
+
+- 미리 보기(기본)는 법령별 시행본 수·행 수·문서 크기(벡터 포함 추정)·겹침과 사슬 연결 표본을 출력한다. `--cache-dir` 에 상세 응답을 저장해 두면 저장 실행이 같은 응답을 쓴다. 법제처 호출은 시행본마다 1번(약 420번, 호출 사이 `--pause` 초)이라 수십 분 걸린다.
+- `--apply` 는 `--backup <새 파일>`(넣은 행의 `_id` 목록)이 필수이고, 계획에 실패가 있으면 저장하지 않는다. 다시 실행하면 빠진 행만 채운다.
+
+```bash
+python3 manual.py import:law-history --cache-dir /tmp/law-history-cache                # 미리 보기(운영 DB 읽기만)
+python3 manual.py import:law-history --law "최저임금법 시행령" --limit-versions 2       # 한 법령만 시험
+python3 manual.py import:law-history --no-db --cache-dir /tmp/law-history-cache        # DB 없이 크기만
+python3 manual.py import:law-history --cache-dir /tmp/law-history-cache --apply --backup law-history-backup.jsonl
+```
 
 #### 본문이 첨부에 있는 행정규칙 (`fix:adrule-attachment-body`)
 

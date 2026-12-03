@@ -223,9 +223,10 @@ def apply_mapping(value, mapping: dict, protect: tuple = ()):
         seq = {c: v for c, v in mapping.items() if not c.startswith(SET_MARK)}
         keep = [c for c in protect if not c.startswith(SET_MARK)]
         if seq:
-            alternation = "|".join(re.escape(c) for c in sorted([*seq, *keep], key=len, reverse=True))
+            # 본문에는 묶음 글자 사이에 공백이 끼어 있을 수 있다(`\uf000 * \uf000`): 공백을 건너뛰고 맞춘다
+            alternation = "|".join(r"[ \t]*".join(re.escape(ch) for ch in c) for c in sorted([*seq, *keep], key=len, reverse=True))
             pattern = re.compile(alternation)  # 긴 것 먼저라 건너뛴 긴 묶음이 짧은 묶음보다 먼저 잡힌다
-            value = pattern.sub(lambda m: seq.get(m.group(0), m.group(0)) if _isolated(value, m) else m.group(0), value)
+            value = pattern.sub(lambda m: seq.get(_squash(m.group(0)), m.group(0)) if _isolated(value, m) else m.group(0), value)
         return value
     if isinstance(value, list):
         return [apply_mapping(item, mapping, protect) for item in value]

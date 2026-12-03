@@ -75,3 +75,7 @@ def test_same_context_at_different_places_is_read_separately(monkeypatch):
     reader = lambda png: calls.append(png) or ("가나“다라" if png == b"1" else "가나”다라")
     report = g.build_mapping(b"", reader, sites)
     assert report.mapping == {} and "다르게 읽힘" in report.skipped["\uf000"]
+
+
+def test_cluster_with_spaces_in_text_is_matched():
+    assert g.apply_mapping("3. \uf000 * \uf000 는", {"\uf000*\uf000": "“*”"}) == "3. “*” 는"

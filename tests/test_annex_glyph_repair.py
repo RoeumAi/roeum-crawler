@@ -31,7 +31,7 @@ def test_extract_between_requires_unique_anchors():
 
 
 def test_mapping_needs_agreement(monkeypatch):
-    sites = [g.Site(1, "", "가나", "다라", (0, 0, 1, 1)), g.Site(1, "", "마바", "사아", (0, 0, 1, 1))]
+    sites = [g.Site(1, "", "가나", "다라", (0, 0, 1, 1)), g.Site(1, "", "마바", "사아", (5, 5, 6, 6))]
     monkeypatch.setattr(g, "render_site", lambda pdf, site, scale: f"{site.left}{scale}".encode())
     answers = {"가나": "가나“다라", "마바": "마바”사아"}
     reader = lambda png: answers[png.decode()[:2]]

@@ -54,3 +54,15 @@ def test_repair_article_changes_content_and_blocks_only_for_read_clusters(monkey
     out, _ = g.repair_article(article, b"", None)
     assert out["content"] == "a“b" and out["annex"]["document_blocks"] == [{"text": "“"}] and out["annex"]["x"] == 1
     assert article["content"] == "ab"
+
+
+def test_skipped_longer_cluster_and_embedded_runs_stay_untouched():
+    mapping = {"": "“"}
+    skipped = ("*",)
+    assert g.apply_mapping("* 그리고 ", mapping, skipped) == "* 그리고 “"
+    assert g.apply_mapping("", mapping, skipped) == ""
+
+
+def test_ambiguous_straight_quote_is_rejected():
+    assert g.extract_between('문장의끝"이다', "문장의끝", "이다") is None
+    assert g.extract_between('문장의끝”이다', "문장의끝", "이다") == "”"

@@ -142,7 +142,9 @@ def normalize_reading(text: str) -> str:
 
 
 def _curly(text: str) -> str:
-    """곧은 큰따옴표는 여는·닫는 곡선 따옴표로 번갈아 바꾼다(원문 글꼴 기호가 곡선 따옴표)."""
+    """곧은 큰따옴표는 한 묶음 안에서 여는·닫는 곡선 따옴표로 번갈아 바꾼다. 홀수 개면 방향을 알 수 없어 None."""
+    if text.count('"') % 2:
+        return None
     out, opened = [], False
     for ch in text:
         if ch == '"':
@@ -170,7 +172,7 @@ def extract_between(reading: str, left: str, right: str) -> Optional[str]:
     if len(found) != 1:
         return None
     middle = _curly(found.pop())
-    if (not middle or len(middle) > MAX_REPLACEMENT or PRIVATE.search(middle) or "\ufffd" in middle
+    if (middle is None or not middle or len(middle) > MAX_REPLACEMENT or PRIVATE.search(middle) or "\ufffd" in middle
             or re.search(r"[\\{}$]", middle)):
         return None
     return middle
@@ -211,21 +213,31 @@ def build_mapping(pdf_bytes: bytes, reader: Reader, sites: Optional[list[Site]] 
     return report
 
 
-def apply_mapping(value, mapping: dict):
-    """문자열·사전·목록 안의 깨진 기호 묶음을 바꾼다(긴 묶음 먼저)."""
+def apply_mapping(value, mapping: dict, protect: tuple = ()):
+    """문자열·사전·목록 안의 깨진 기호 묶음을 바꾼다. 못 읽어 건너뛴 더 긴 묶음(protect)은 그대로 두고,
+    깨진 기호 덩어리의 일부만 바꾸지 않는다(앞뒤가 깨진 기호가 아닐 때만)."""
     if isinstance(value, str):
-        for cluster in sorted(mapping, key=len, reverse=True):
-            if not cluster.startswith(SET_MARK):
-                value = value.replace(cluster, mapping[cluster])
-        sets = {cluster[len(SET_MARK):]: mapping[cluster] for cluster in mapping if cluster.startswith(SET_MARK)}
-        if sets:  # 합친 묶음: 본문의 연속한 깨진 기호 덩어리가 같은 글자들로 이뤄졌으면(순서 무관) 바꾼다
+        sets = {c[len(SET_MARK):]: v for c, v in mapping.items() if c.startswith(SET_MARK)}
+        if sets:  # 합친 묶음: 연속한 깨진 기호 덩어리가 같은 글자들로 이뤄졌으면(순서 무관) 바꾼다
             value = re.sub("[\ue000-\uf8ff]+", lambda m: sets.get("".join(sorted(m.group(0))), m.group(0)), value)
+        seq = {c: v for c, v in mapping.items() if not c.startswith(SET_MARK)}
+        keep = [c for c in protect if not c.startswith(SET_MARK)]
+        if seq:
+            alternation = "|".join(re.escape(c) for c in sorted([*seq, *keep], key=len, reverse=True))
+            pattern = re.compile(alternation)  # 긴 것 먼저라 건너뛴 긴 묶음이 짧은 묶음보다 먼저 잡힌다
+            value = pattern.sub(lambda m: seq.get(m.group(0), m.group(0)) if _isolated(value, m) else m.group(0), value)
         return value
     if isinstance(value, list):
-        return [apply_mapping(item, mapping) for item in value]
+        return [apply_mapping(item, mapping, protect) for item in value]
     if isinstance(value, dict):
-        return {key: apply_mapping(item, mapping) for key, item in value.items()}
+        return {key: apply_mapping(item, mapping, protect) for key, item in value.items()}
     return value
+
+
+def _isolated(text: str, match: "re.Match") -> bool:
+    before = text[match.start() - 1:match.start()]
+    after = text[match.end():match.end() + 1]
+    return not (PRIVATE.fullmatch(before or " ") or PRIVATE.fullmatch(after or " "))
 
 
 def repair_article(article: dict, pdf_bytes: bytes, reader: Reader) -> tuple[dict, RepairReport]:
@@ -234,6 +246,7 @@ def repair_article(article: dict, pdf_bytes: bytes, reader: Reader) -> tuple[dic
     if not report.mapping:
         return article, report
     annex = article.get("annex") or {}
-    repaired = {**article, "content": apply_mapping(article.get("content") or "", report.mapping),
-                "annex": {**annex, "document_blocks": apply_mapping(annex.get("document_blocks") or [], report.mapping)}}
+    protect = tuple(report.skipped)
+    repaired = {**article, "content": apply_mapping(article.get("content") or "", report.mapping, protect),
+                "annex": {**annex, "document_blocks": apply_mapping(annex.get("document_blocks") or [], report.mapping, protect)}}
     return repaired, report

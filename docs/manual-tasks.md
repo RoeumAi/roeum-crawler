@@ -152,9 +152,27 @@ python3 manual.py fix:annex-text                                   # 미리 보�
 python3 manual.py fix:annex-text --apply --backup annex-text-backup.jsonl
 ```
 
+#### 깨진 기호·못 읽은 쪽 다시 추출 (`fix:annex-reextract`)
+
+`law`·`adrule` 활성 별표 중 본문에 깨진 기호(U+E000~F8FF)가 있거나 못 읽은 쪽(`unread_page_numbers`·`page_recovery`)이 있는 것을 원본 PDF(Open API 별표 파일)에서 다시 추출해 제자리에서 고친다. 글자 대응표(코드 → 글자)는 만들 수 없다: 한글 문서 프로그램 글꼴이 글자 대응 정보 없는 부분집합 글꼴이라 같은 `U+F000` 이 여는·닫는 따옴표처럼 서로 다른 글자이고 코드의 뜻도 글꼴 부분집합마다 다르다(자세한 설명은 `scripts/core/annex_reextract.py`). 그래서 추출 서버의 이미지 인식으로 다시 읽는다.
+
+- 기본은 **목록만**(DB 읽기, 서버·API 호출 없음): 대상 별표·이유·읽을 쪽 어림·비용 어림·재검토 필요(`needs_review`) 행 수.
+- `--extract`: 원본을 받아 다시 읽고 별표마다 깨진 기호·못 읽은 쪽·재검토 표시 전후와 실제 비용을 보인다. DB 쓰기 없음. 이미지 인식은 Anthropic 유료 API(haiku, 쪽당 약 $0.002 어림)라 `--doc-id` 로 좁혀 먼저 본다.
+- `--apply --backup <새 파일>`: 같은 읽기 뒤 **저장 대상만** 반영한다. 깨진 기호·못 읽은 쪽이 줄고 어느 쪽도 늘지 않으며 본문이 절반 아래로 줄지 않은 별표만 저장 대상이고, 나머지는 보류다. 본문·`content_hash`·`document_blocks`·`extraction_quality`·`unread_page_numbers`·`pdf_extraction_status`·`updated_at`·검색 조각을 바꾸고 `is_searchable`·`is_active`·`version`·임베딩 칸은 그대로다(야간 임베딩이 다시 임베딩).
+- 추출 서버가 필요하다(`DOCUMENT_EXTRACTION_URL`). 운영 ECS 의 추출 컨테이너가 쓰는 이미지와 같은 버전인지 확인한다.
+
+```bash
+python3 manual.py fix:annex-reextract                              # 목록
+python3 manual.py fix:annex-reextract --extract --doc-id <doc_id>  # 한 문서 미리 보기(유료 호출)
+python3 manual.py fix:annex-reextract --apply --backup annex-reextract-backup.jsonl
+```
+
+ECS 일회성 실행(`aws ecs run-task` 명령 덮어쓰기)은 끝나면 파일이 사라지고 크롤러 태스크에 태스크 역할(S3 권한)이 없으므로 `--backup -` 를 쓴다. 저장 전 행이 로그 그룹 `/ecs/roeum-crawler` 크롤러 스트림에 `BACKUP_JSONL <json>` 줄로 남는다(행마다 한 줄, 벡터 포함, 로그 보존 30일 — 적용 뒤 바로 내려받아 보관). 복원용 파일: `grep -h BACKUP_JSONL <내려받은 로그> | sed 's/^.*BACKUP_JSONL //' > backup.jsonl`.
+
 ### 데이터 정비 (문단·텍스트 정리)
 | 작업 | 등급 | 하는 일 |
 |---|---|---|
+| `fix:annex-reextract` | 기본=목록 | 깨진 기호·못 읽은 쪽 별표를 원본에서 다시 추출(위 "깨진 기호·못 읽은 쪽 다시 추출") |
 | `fix:annex-text` | 기본=미리보기 | 별표 본문의 `<br>` 흔적 정리와 못 고치는 품질 문제 건수 확인(위 "별표 본문 `<br>` 정리") |
 | `fix:annex` | 기본=미리보기 | 빠진 법령·행정규칙 별표를 채우고 깨진 표를 법령 API 선 그림으로 되살린다(위 "빠진 별표·깨진 표") |
 | `fix:law-meta` | 기본=미리보기 | 법령(`law`) 켜진 문서마다 상세 API(`target=law&MST=`)를 한 번 불러 **대표 행**(별표 아닌 조문 행 중 `article_index` 가 가장 앞선 행, 문서당 하나)의 `metadata` 에 `addenda`(부칙)·`revision_reason`(제개정이유)·`abbreviation`(약칭)·`contact_departments`(담당부서·전화)·`article_effective_dates`(문서 시행일과 다른 조문 시행일)·`deleted_articles`(삭제 조 `article_number`·`deleted_on`, 시행 전이면 `effective`)를 넣는다. 본문·`content_hash`·`embedding_hash` 는 그대로(재임베딩 없음), 값이 바뀐 대표 행만 `updated_at` 갱신. 일일 수집은 새로 저장하는 문서에 같은 칸을 넣고 이미 저장된 문서는 이 도구로 한 번 채운다. 되돌리기: 대표 행에서 위 여섯 칸을 지운다. `--doc-id`·`--limit`·`--samples` |

@@ -177,8 +177,9 @@ def run(args, db, out=print) -> dict:
     backup = StdoutBackupWriter() if args.backup == STDOUT_BACKUP else open(args.backup, "x", encoding="utf-8")
     try:
         backup.write(json.dumps({"run_id": run_id, "created_at": datetime.now().isoformat(), "collection": TARGET,
-                                 "note": "넣은 행의 _id 목록(되돌릴 때 adrule 에서 이 _id·metadata.moved_from=adrule_history 인 행만 지운다). "
-                                         "기존 행·adrule_history 는 바꾸지 않았다."}, ensure_ascii=False) + "\n")
+                                 "note": "되돌릴 때: `relink` 표시가 없는 줄의 _id 는 이번에 넣은 행이라 adrule 에서 metadata.moved_from=adrule_history 인 것만 지운다. "
+                                         "`relink: true` 줄은 이미 있던 행이라 지우지 말고 `before` 의 version·current_version·previous_version_id 로 되돌린다. "
+                                         "현행 adrule 행·adrule_history 는 바꾸지 않았다."}, ensure_ascii=False) + "\n")
         inserted = 0
         for start in range(0, len(new_rows), BATCH):
             batch = new_rows[start:start + BATCH]

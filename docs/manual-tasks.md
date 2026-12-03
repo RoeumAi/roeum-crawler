@@ -92,7 +92,7 @@ python3 manual.py import:law-history --cache-dir /tmp/law-history-cache --apply 
 - `_id`·`doc_id`(행정규칙일련번호)·`chunk_id`·본문·`content_hash`·`source_version_id`·`effective_to`·`superseded_by` 는 그대로다. 같은 `_id` 를 쓰므로 다시 실행하면 빠진 행만 채운다. 임베딩 칸(`embedding`·`embedding_hash`·`embed_recipe`·`embedding_updated_at`·`is_searchable`)은 비운다. `metadata.moved_from="adrule_history"`·`history_run_id` 를 더한다.
 - 사슬: 같은 행정규칙ID 안에서 시행일 순으로 같은 칸(chunk_id 에서 doc_id 를 뺀 것)의 앞 행 `_id` 를 `previous_version_id`, 순서를 `version`·`current_version`(1부터)로 매긴다. **현행 `adrule` 행은 바꾸지 않는다**(법령과 같은 안전 조건). 시간 순서는 `effective` 로 읽는다. 앞 판본이 나중에 옮겨지거나(추출을 고친 뒤) 더 옛 연혁이 더해지면, 이미 옮겨 둔 행(`moved_from=adrule_history`)의 `version`·`previous_version_id` 만 다시 잇는다(바꾸기 전 값은 백업에 남긴다).
 - 일일 흐름 보호: 현행 판정(`refresh_current_status_flow`)·시행예정 비교(`upcoming_diff_sync`)는 `is_active=true` 행만 읽고, 승격은 `is_active != false` 행만 켜므로 옮긴 행을 건드리지 않는다(시험: `tests/test_adrule_history_to_adrule.py`). 일일 수집의 "이미 수집" 판단(`get_crawled_effective_dates`)은 꺼진 행도 존재로 본다.
-- `adrule_history` 는 지우지 않는다(서버·내보내기·MCP 가 아직 읽는다). 되돌리기: 백업의 `_id` 중 `adrule` 에서 `metadata.moved_from=adrule_history` 인 행만 지운다(별도 승인).
+- `adrule_history` 는 지우지 않는다(서버·내보내기·MCP 가 아직 읽는다). 되돌리기(별도 승인): 백업에서 `relink` 표시가 없는 줄의 `_id` 는 이번에 넣은 행이라 `adrule` 에서 `metadata.moved_from=adrule_history` 인 것만 지운다. `relink: true` 줄은 이미 있던 행이라 **지우지 않고** `before` 의 `version`·`current_version`·`previous_version_id` 로 되돌린다.
 - `--apply` 는 `--backup <새 파일 | ->` 이 필수다(`-` 는 ECS 일회성 실행용 `BACKUP_JSONL` 로그 줄).
 
 ```bash

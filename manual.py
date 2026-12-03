@@ -60,6 +60,8 @@ TASKS = [
          "PDF 로 넣은 판례·행정해석·결정례를 지금 파서로 다시 파싱(--apply 로 저장)"),
     Task("import:law-history", "scripts.migrations.law_history_backfill", "자료 넣기", DRY_RUN_DEFAULT,
          "핵심 법령 18건의 과거 시행본(행위시법)을 law 옛 판본 행으로 넣기(--apply --backup 으로 저장, 기본 미리 보기)"),
+    Task("move:adrule-history", "scripts.migrations.adrule_history_to_adrule", "자료 넣기", DRY_RUN_DEFAULT,
+         "고시 연혁(adrule_history)을 adrule 옛 판본 행으로 옮기기(--apply --backup 으로 저장, 기본 미리 보기)"),
     Task("import:adrule-history", "scripts.adrule.history_import", "자료 넣기", DRY_RUN_DEFAULT,
          "행정규칙 과거 버전(예: 지난 해 최저임금 고시)을 adrule_history 에 넣기(--apply 로 저장)"),
 

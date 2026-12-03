@@ -108,6 +108,24 @@ def plan_chain(docs: Dict[str, List[dict]], run_id: str) -> List[dict]:
     return planned
 
 
+def relink_changes(planned: List[dict], existing: Dict[str, dict]) -> List[Tuple[dict, dict]]:
+    """이미 옮겨 둔 행(`moved_from`=adrule_history) 중 새 계획의 사슬 칸과 다른 것 → (계획 행, 지금 값).
+
+    앞 판본이 나중에 옮겨지거나(추출을 고친 뒤) 더 옛 연혁이 더해지면 뒤 판본의 `previous_version_id`·`version` 이 달라진다."""
+    changed = []
+    for row in planned:
+        have = existing.get(str(row["_id"]))
+        meta = (have or {}).get("metadata") or {}
+        if not have or meta.get("moved_from") != SOURCE:
+            continue
+        now = {"version": meta.get("version"), "current_version": meta.get("current_version"),
+               "previous_version_id": meta.get("previous_version_id")}
+        want = {k: row["metadata"][k] for k in now}
+        if now != want:
+            changed.append((row, now))
+    return changed
+
+
 def row_bytes(row: dict) -> int:
     import bson
     return len(bson.encode(row))
@@ -119,7 +137,9 @@ def run(args, db, out=print) -> dict:
     docs, skipped = split_documents(source_rows)
     target = db[TARGET]
     # 겹침: 같은 doc_id 가 adrule 에 이미 있으면(우리가 넣은 행이 아닌 것) 그 문서는 건너뛴다. 우리 행(같은 _id)은 다시 실행으로 본다.
-    existing = {str(r["_id"]): r for r in target.find({"doc_id": {"$in": list(docs)}}, {"doc_id": 1})}
+    existing = {str(r["_id"]): r for r in target.find({"doc_id": {"$in": list(docs)}},
+                                                      {"doc_id": 1, "metadata.moved_from": 1, "metadata.version": 1,
+                                                       "metadata.current_version": 1, "metadata.previous_version_id": 1})}
     overlapping = {}
     for doc_id, doc_rows in list(docs.items()):
         ours = {str(r["_id"]) for r in doc_rows}
@@ -129,9 +149,10 @@ def run(args, db, out=print) -> dict:
             del docs[doc_id]
     planned = plan_chain(docs, run_id)
     new_rows = [r for r in planned if str(r["_id"]) not in existing]
+    relink = relink_changes(planned, existing)
 
     out(f"adrule_history 행 {len(source_rows)}개 → 옮길 문서 {len(docs)}건·행 {len(planned)}개 "
-        f"(이미 옮긴 행 {len(planned) - len(new_rows)}, 새로 넣을 행 {len(new_rows)})")
+        f"(이미 옮긴 행 {len(planned) - len(new_rows)}, 새로 넣을 행 {len(new_rows)}, 사슬을 다시 이을 행 {len(relink)})")
     out(f"건너뛸 문서 {len(skipped) + len(overlapping)}건" + ("" if skipped or overlapping else ": 없음"))
     for doc_id, why in {**skipped, **overlapping}.items():
         out(f"  {doc_id}: {why}")
@@ -149,7 +170,7 @@ def run(args, db, out=print) -> dict:
             f"v{m['version']} _id={sample['_id']} previous={m['previous_version_id']} superseded_by={m.get('superseded_by')} "
             f"is_active={m['is_active']} history={m['history']}")
     result = {"source_rows": len(source_rows), "docs": len(docs), "rows": len(planned), "new_rows": len(new_rows),
-              "skipped": {**skipped, **overlapping}, "planned": planned}
+              "relink": len(relink), "skipped": {**skipped, **overlapping}, "planned": planned}
     if not args.apply:
         out("미리 보기만 했다. 저장하려면 --apply --backup <새 파일 | ->")
         return result
@@ -167,10 +188,18 @@ def run(args, db, out=print) -> dict:
             backup.flush()
             target.insert_many(batch, ordered=False)
             inserted += len(batch)
+        for row, before in relink:   # 먼저 옮긴 행 중 앞 판본이 뒤늦게 옮겨져 사슬이 달라진 것만 사슬 칸을 고친다(현행 adrule 행은 건드리지 않는다)
+            backup.write(json.dumps({"collection": TARGET, "relink": True, "_id": str(row["_id"]), "before": before},
+                                    ensure_ascii=False, default=str) + "\n")
+            backup.flush()
+            meta = row["metadata"]
+            target.update_one({"_id": row["_id"], "metadata.moved_from": SOURCE},
+                              {"$set": {"metadata.version": meta["version"], "metadata.current_version": meta["current_version"],
+                                        "metadata.previous_version_id": meta["previous_version_id"]}})
     finally:
         backup.close()
-    result["inserted"] = inserted
-    out(f"저장 {inserted}행")
+    result["inserted"], result["relinked"] = inserted, len(relink)
+    out(f"저장 {inserted}행, 사슬 다시 이은 행 {len(relink)}")
     return result
 
 

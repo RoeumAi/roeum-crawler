@@ -42,6 +42,12 @@ class FakeCollection:
                 out.append(d)
         return out
 
+    def update_one(self, flt, update):
+        for d in self.find(flt):
+            for k, v in update["$set"].items():
+                d["metadata"][k.split(".", 1)[1]] = v
+            return
+
     def insert_many(self, docs, ordered=True):
         self.docs.extend(docs)
         self.inserted.extend(docs)
@@ -113,6 +119,18 @@ class RunTest(unittest.TestCase):
         self.assertEqual(0, again["new_rows"])
         self.assertEqual(2, len(db["adrule"].docs))
         self.assertEqual(3, len(db["adrule_history"].docs))   # 원본은 그대로
+
+    def test_later_moved_earlier_version_relinks_previous_rows_only(self):
+        history = [hrow("A", "2024-01-01", is_active=False), hrow("B", "2025-01-01")]
+        db = {"adrule_history": FakeCollection(history), "adrule": FakeCollection()}
+        move.run(args(apply=True, backup="-"), db, out=lambda *_: None)
+        self.assertEqual((1, None), (db["adrule"].docs[0]["metadata"]["version"], db["adrule"].docs[0]["metadata"]["previous_version_id"]))
+        history[0]["metadata"]["is_active"] = True   # A 의 추출을 고쳐 켬
+        again = move.run(args(apply=True, backup="-"), db, out=lambda *_: None)
+        self.assertEqual((1, 1), (again["new_rows"], again["relink"]))
+        by_doc = {d["doc_id"]: d["metadata"] for d in db["adrule"].docs}
+        self.assertEqual((2, "A-1"), (by_doc["B"]["version"], by_doc["B"]["previous_version_id"]))
+        self.assertEqual(0, move.run(args(), db, out=lambda *_: None)["relink"])
 
     def test_existing_current_row_is_not_touched_and_overlap_is_skipped(self):
         current = {"_id": "cur", "doc_id": "CUR", "metadata": {"adrule_id": "2002374", "is_active": True}}

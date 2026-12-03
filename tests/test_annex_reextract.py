@@ -172,6 +172,20 @@ class RunTest(unittest.TestCase):
         self.assertNotIn("", update["$set"]["content"])
         self.assertTrue(update["$set"]["metadata.is_searchable"])  # 저장된 값 그대로
 
+    def test_stdout_backup_prefixes_lines(self):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            h = m.StdoutBackup()
+            h.write('{"a": 1}\n')
+            h.write('{"b": 2}\n')
+            h.flush()
+        self.assertEqual(buf.getvalue(), 'BACKUP_JSONL {"a": 1}\nBACKUP_JSONL {"b": 2}\n')
+
+    def test_dash_backup_is_accepted(self):
+        self.assertEqual(m.parse_args(["--apply", "--backup", "-"]).backup, "-")
+
     def test_apply_requires_backup(self):
         with self.assertRaises(SystemExit):
             m.parse_args(["--apply"])

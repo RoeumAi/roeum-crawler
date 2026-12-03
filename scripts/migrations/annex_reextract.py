@@ -7,7 +7,7 @@
 1. 기본(목록): DB 만 읽는다. 대상 별표·이유·읽을 쪽 수·비용 어림·재검토 필요 행 수를 보인다. 추출 서버·API 를 부르지 않는다.
 2. `--extract`: 원본 PDF 를 받아 추출 서버(이미지 인식은 유료 API)로 다시 읽고 고쳐질 내용을 보인다. DB 에는 쓰지 않는다.
    보이는 건수는 '저장될 것'(깨진 기호·못 읽은 쪽이 줄고 늘지 않으며 글이 빠지지 않은 것)과 '보류'다. 실제 비용도 보인다.
-3. `--apply --backup <새 파일>`: 2단계와 같이 읽어 저장될 것만 제자리에서 고친다(바꾸기 전 행·검색 조각을 백업).
+3. `--apply --backup <새 파일>`(`-` 이면 표준 출력에 `BACKUP_JSONL <json>` 줄로 — ECS 일회성 실행용): 2단계와 같이 읽어 저장될 것만 제자리에서 고친다(바꾸기 전 행·검색 조각을 백업).
    `content`·`content_hash`·`source_version_id`·`metadata.document_blocks`·`extraction_quality`·`unread_page_numbers`·
    `pdf_extraction_status`·`updated_at` 과 검색 조각을 바꾼다. `is_searchable`·`is_active`·`version`·임베딩 칸은 그대로다.
    야간 임베딩 작업이 `content_hash` ≠ `embedding_hash` 인 행을 다시 임베딩한다.
@@ -31,6 +31,27 @@ from scripts.core.lawgokr_stable_id import fetch_record  # noqa: E402
 from scripts.migrations.annex_backfill import write_backup  # noqa: E402
 
 REQUEST_INTERVAL_SECONDS = 1.2
+STDOUT_BACKUP = "-"
+BACKUP_LINE_PREFIX = "BACKUP_JSONL "
+
+
+class StdoutBackup:
+    """`--backup -`: 백업 줄을 표준 출력(ECS 에서는 CloudWatch 로그)에 `BACKUP_JSONL <json>` 으로 남긴다.
+
+    일회성 ECS 태스크는 끝나면 파일이 사라지고 태스크 역할도 없어서 S3 에 못 쓰므로 로그가 유일한 영속 경로다.
+    복원용 파일은 로그에서 접두어를 떼어 만든다: grep -h BACKUP_JSONL <로그> | sed 's/^.*BACKUP_JSONL //' > backup.jsonl
+    """
+
+    def write(self, text: str) -> None:
+        for line in text.splitlines():
+            if line:
+                sys.stdout.write(BACKUP_LINE_PREFIX + line + "\n")
+
+    def flush(self) -> None:
+        sys.stdout.flush()
+
+    def close(self) -> None:
+        self.flush()
 COLLECTIONS = ("law", "adrule")
 ACTIVE_ANNEX = {"metadata.is_annex": True, "metadata.is_active": {"$ne": False}}
 
@@ -128,7 +149,7 @@ def run(db, args, *, fetch: Optional[Callable] = None, extract: Optional[Callabl
                 from scripts.core.database.unified_repository import UnifiedDocumentRepository
                 repo = UnifiedDocumentRepository(db, collection_name=name)
             if backup_file is None:
-                backup_file = open(args.backup, "x", encoding="utf-8")
+                backup_file = StdoutBackup() if args.backup == STDOUT_BACKUP else open(args.backup, "x", encoding="utf-8")
             write_backup(backup_file, collection, name, row)
             try:
                 apply_reextract(repo, row, article)
@@ -164,11 +185,11 @@ def parse_args(argv=None):
     parser.add_argument("--doc-id", action="append", default=[], help="이 문서만(여러 번 줄 수 있다)")
     parser.add_argument("--extract", action="store_true", help="원본을 다시 추출해 결과를 보인다(DB 쓰기 없음, 유료 호출)")
     parser.add_argument("--apply", action="store_true", help="다시 추출해 저장 대상을 운영 DB 에 반영")
-    parser.add_argument("--backup", help="저장 전 행을 남길 새 파일 경로(--apply 에 필수)")
+    parser.add_argument("--backup", help="저장 전 행을 남길 새 파일 경로(--apply 에 필수). `-` 이면 표준 출력(로그)에 BACKUP_JSONL 줄로 남긴다")
     args = parser.parse_args(argv)
     if args.apply and not args.backup:
         parser.error("--apply 에는 --backup <새 파일> 이 필요하다")
-    if args.backup and os.path.exists(args.backup):
+    if args.backup and args.backup != STDOUT_BACKUP and os.path.exists(args.backup):
         parser.error(f"백업 파일이 이미 있다: {args.backup}")
     return args
 

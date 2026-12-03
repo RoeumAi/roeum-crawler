@@ -152,6 +152,8 @@ python3 manual.py fix:annex-reextract --extract --doc-id <doc_id>  # 한 문서 
 python3 manual.py fix:annex-reextract --apply --backup annex-reextract-backup.jsonl
 ```
 
+ECS 일회성 실행(`aws ecs run-task` 명령 덮어쓰기)은 끝나면 파일이 사라지고 크롤러 태스크에 태스크 역할(S3 권한)이 없으므로 `--backup -` 를 쓴다. 저장 전 행이 로그 그룹 `/ecs/roeum-crawler` 크롤러 스트림에 `BACKUP_JSONL <json>` 줄로 남는다(행마다 한 줄, 벡터 포함, 로그 보존 30일 — 적용 뒤 바로 내려받아 보관). 복원용 파일: `grep -h BACKUP_JSONL <내려받은 로그> | sed 's/^.*BACKUP_JSONL //' > backup.jsonl`.
+
 ### 데이터 정비 (문단·텍스트 정리)
 | 작업 | 등급 | 하는 일 |
 |---|---|---|

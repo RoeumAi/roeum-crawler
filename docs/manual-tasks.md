@@ -124,9 +124,23 @@ python3 manual.py fix:annex --only tables --apply --backup annex-tables-backup.j
 python3 manual.py fix:annex --only missing --apply                 # ECS run-task (위 import:adrule-history 와 같은 방식)
 ```
 
+#### 별표 본문 `<br>` 정리 (`fix:annex-text`)
+
+`law`·`adrule` 활성 별표 행(대표 행과 검색 조각)의 본문에 남은 `<br>`을 걷어 낸다. 표 칸 안은 공백 하나, 표 밖은 줄바꿈이다(`scripts/utils/annex_text.py`, 새로 저장하는 별표에도 같은 함수를 쓴다). 글자·숫자는 그대로이고 `document_blocks` 표 구조는 건드리지 않는다. API·추출 서버 호출이 없어 DB만 읽고 쓴다.
+
+- 바뀐 행은 `content`·`content_hash`·`source_version_id`·`metadata.updated_at` 을 갱신한다. 야간 임베딩 작업이 `content_hash` ≠ `embedding_hash` 인 행을 다시 임베딩한다(미리 보기에 재임베딩 대상 검색 행 수가 나온다). 인용 영향은 `fix:annex` 와 같다(`contentHash` 가 바뀜).
+- 미리 보기는 고치지 못하는 것의 건수도 센다: 깨진 수식 글자(U+E000~F8FF, 원본 PDF 글꼴 문제), 문단 추출 `needs_review`, 못 읽은 쪽(`unread_page_numbers`). 지우거나 숨기지 않는다.
+- `--apply` 에는 바꾸기 전 본문을 남길 `--backup <새 파일>` 이 필수다.
+
+```bash
+python3 manual.py fix:annex-text                                   # 미리 보기
+python3 manual.py fix:annex-text --apply --backup annex-text-backup.jsonl
+```
+
 ### 데이터 정비 (문단·텍스트 정리)
 | 작업 | 등급 | 하는 일 |
 |---|---|---|
+| `fix:annex-text` | 기본=미리보기 | 별표 본문의 `<br>` 흔적 정리와 못 고치는 품질 문제 건수 확인(위 "별표 본문 `<br>` 정리") |
 | `fix:annex` | 기본=미리보기 | 빠진 법령·행정규칙 별표를 채우고 깨진 표를 법령 API 선 그림으로 되살린다(위 "빠진 별표·깨진 표") |
 | `fix:law-meta` | 기본=미리보기 | 법령(`law`) 켜진 문서마다 상세 API(`target=law&MST=`)를 한 번 불러 **대표 행**(별표 아닌 조문 행 중 `article_index` 가 가장 앞선 행, 문서당 하나)의 `metadata` 에 `addenda`(부칙)·`revision_reason`(제개정이유)·`abbreviation`(약칭)·`contact_departments`(담당부서·전화)·`article_effective_dates`(문서 시행일과 다른 조문 시행일)·`deleted_articles`(삭제 조 `article_number`·`deleted_on`, 시행 전이면 `effective`)를 넣는다. 본문·`content_hash`·`embedding_hash` 는 그대로(재임베딩 없음), 값이 바뀐 대표 행만 `updated_at` 갱신. 일일 수집은 새로 저장하는 문서에 같은 칸을 넣고 이미 저장된 문서는 이 도구로 한 번 채운다. 되돌리기: 대표 행에서 위 여섯 칸을 지운다. `--doc-id`·`--limit`·`--samples` |
 | `fix:rescrape-paragraphs` | 기본=미리보기 | 문단 없이 한 줄로 저장된 행정심판재결례·헌재결정례·법제처해석례·판례(웹 수집분)를 원문에서 다시 받아 문단을 살린다. `--collection admin_decc --limit 20`으로 먼저 확인 |

@@ -1,6 +1,7 @@
 """Keep the display document intact; index bounded, source-addressable passages."""
 from copy import deepcopy
 from collections import Counter
+from scripts.utils.annex_text import clean_annex_text
 from scripts.utils.document_blocks import blocks_markdown
 
 MAX_PASSAGE_CHARS = 3500  # Leaves title/subtitle room under the embedding input cap.
@@ -36,11 +37,11 @@ def search_documents(document):
         return [original]
     blocks = meta.get('document_blocks') or []
     chars = lambda value: Counter(c for c in value if not c.isspace())
-    if chars(blocks_markdown(blocks)) != chars(content):
+    if chars(clean_annex_text(blocks_markdown(blocks))) != chars(clean_annex_text(content)):
         blocks = [{'kind': 'text', 'text': content}]
     parts = []
     for block in blocks:
-        rendered = blocks_markdown([block])
+        rendered = clean_annex_text(blocks_markdown([block]))
         if not rendered.strip():
             continue
         for text, start, end in split_text(rendered):

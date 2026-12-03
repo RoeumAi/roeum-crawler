@@ -23,6 +23,7 @@ from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestor
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
 )
+from scripts.utils.annex_text import clean_annex_text, private_use_count
 from scripts.utils.document_extraction import ExtractServerUnavailable, call_extract_text, usable_document
 
 logger = logging.getLogger(__name__)
@@ -207,6 +208,10 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
             elif table.status == HELD:
                 logger.warning("%s %s: 표가 깨진 것으로 보이나 복원 보류(%s)", annex.article_number, annex.title, table.reason)
                 note_annex("table_held")
+            content = clean_annex_text(content)
+            if private_use_count(content):
+                logger.warning("%s %s: 깨진 글자(사용자 정의 영역 문자) %d개 — 원본 PDF 의 글꼴 문제라 그대로 저장",
+                               annex.article_number, annex.title, private_use_count(content))
         else:
             # 원본 파일이 없는 별표: Open API 가 준 글(선 그림 표)을 그대로 쓴다.
             content, status, source, blocks, failed_pages, quality = annex.text.strip(), "api_text", "", [], [], {}

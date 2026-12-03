@@ -189,7 +189,7 @@ def build_mapping(pdf_bytes: bytes, reader: Reader, sites: Optional[list[Site]] 
     report = RepairReport(sites=len(sites))
     unique, seen = [], set()
     for site in sites:
-        key = (site.key, site.left, site.right)
+        key = (site.key, site.page, site.rect)  # 앞뒤 글자가 같아도 곳이 다르면 각각 읽는다(글꼴 부분집합이 다를 수 있다)
         if key not in seen:
             seen.add(key)
             unique.append(site)

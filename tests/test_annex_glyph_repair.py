@@ -66,3 +66,12 @@ def test_skipped_longer_cluster_and_embedded_runs_stay_untouched():
 def test_ambiguous_straight_quote_is_rejected():
     assert g.extract_between('문장의끝"이다', "문장의끝", "이다") is None
     assert g.extract_between('문장의끝”이다', "문장의끝", "이다") == "”"
+
+
+def test_same_context_at_different_places_is_read_separately(monkeypatch):
+    sites = [g.Site(1, "\uf000", "가나", "다라", (0, 0, 1, 1)), g.Site(2, "\uf000", "가나", "다라", (0, 0, 1, 1))]
+    calls = []
+    monkeypatch.setattr(g, "render_site", lambda pdf, site, scale: f"{site.page}".encode())
+    reader = lambda png: calls.append(png) or ("가나“다라" if png == b"1" else "가나”다라")
+    report = g.build_mapping(b"", reader, sites)
+    assert report.mapping == {} and "다르게 읽힘" in report.skipped["\uf000"]

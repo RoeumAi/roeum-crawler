@@ -72,6 +72,18 @@ class SearchChunksTest(unittest.TestCase):
         self.assertTrue(all("<br" not in r["content"] for r in rows))
 
 
+    def test_uncleaned_content_still_keeps_typed_blocks(self):
+        from scripts.core.annex_search_chunks import search_documents
+        from scripts.utils.document_blocks import blocks_markdown
+        cells = [{"row": 0, "column": 0, "text": "가\n나"}, {"row": 0, "column": 1, "text": "다"}]
+        blocks = [{"kind": "table", "cells": cells, "source_pages": [1]},
+                  {"kind": "text", "text": "가" * 3600, "source_pages": [2]}]
+        content = blocks_markdown(blocks)  # 복원 경로처럼 <br> 이 남은 본문
+        rows = search_documents({"chunk_id": "x:1", "content": content,
+                                 "metadata": {"is_annex": True, "document_blocks": blocks}})
+        self.assertEqual(rows[1]["metadata"]["document_blocks"][0]["kind"], "table")
+
+
 class FakeCollection:
     def __init__(self, rows):
         self.rows, self.written = rows, []

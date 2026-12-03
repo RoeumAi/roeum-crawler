@@ -37,7 +37,7 @@ def search_documents(document):
         return [original]
     blocks = meta.get('document_blocks') or []
     chars = lambda value: Counter(c for c in value if not c.isspace())
-    if chars(clean_annex_text(blocks_markdown(blocks))) != chars(content):
+    if chars(clean_annex_text(blocks_markdown(blocks))) != chars(clean_annex_text(content)):
         blocks = [{'kind': 'text', 'text': content}]
     parts = []
     for block in blocks:

@@ -58,6 +58,33 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(core.judge(row, article(content="정상 " * 20, failed=[1, 2])).reason, "못 읽은 쪽이 늘어남")
 
 
+    def test_recovery_reported_unreadable_page_is_counted_in_new_result(self):
+        row = stored_row(content="정상 " * 20, metadata={"extraction_quality": {"page_recovery": [
+            {"page": 2, "coverage": "unreadable"}]}, "unread_page_numbers": []})
+        same = article(content="정상 " * 20)
+        same["annex"]["extraction_quality"]["page_recovery"] = [{"page": 2, "coverage": "unreadable"}]
+        verdict = core.judge(row, same)
+        self.assertEqual((verdict.old_unread, verdict.new_unread, verdict.ok), (1, 1, False))
+        worse = article(content="정상 " * 20)
+        worse["annex"]["extraction_quality"]["page_recovery"] = [
+            {"page": 2, "coverage": "unreadable"}, {"page": 3, "coverage": "unreadable"}]
+        self.assertEqual(core.judge(row, worse).reason, "못 읽은 쪽이 늘어남")
+
+    def test_existing_children_get_refreshed_extraction_status(self):
+        class Repo(FakeRepo):
+            def __init__(self):
+                self.collection = FakeCollection([])
+                self.collection.find_one = lambda q: {"_id": 9, "content": "옛"}
+        parent = stored_row(content="가" * 3600 + "\uf000")
+        repo = Repo()
+        long_article = article(content="가" * 3600 + "\n\n" + "나" * 3600)
+        core.apply_reextract(repo, parent, long_article)
+        child_updates = [u for f, u in repo.collection.updates if f.get("_id") == 9]
+        self.assertTrue(child_updates)
+        self.assertIn("metadata.unread_page_numbers", child_updates[0]["$set"])
+        self.assertIn("metadata.pdf_extraction_status", child_updates[0]["$set"])
+
+
 class FakeCollection:
     def __init__(self, rows):
         self.rows, self.updates = rows, []

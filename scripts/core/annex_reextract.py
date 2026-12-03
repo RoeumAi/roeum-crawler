@@ -32,9 +32,13 @@ def unread_pages(row: dict) -> list:
     return list((row.get("metadata") or {}).get("unread_page_numbers") or [])
 
 
-def unreadable_recovery_pages(row: dict) -> list:
-    return [p.get("page") for p in _quality(row).get("page_recovery") or []
+def _recovery_unreadable(quality: dict) -> list:
+    return [p.get("page") for p in (quality or {}).get("page_recovery") or []
             if isinstance(p, dict) and p.get("coverage") not in {"read", "blank", None}]
+
+
+def unreadable_recovery_pages(row: dict) -> list:
+    return _recovery_unreadable(_quality(row))
 
 
 def needs_review(row: dict) -> bool:
@@ -79,7 +83,7 @@ def judge(row: dict, article: dict) -> Verdict:
         ok=False, reason="",
         old_private=private_use_count(row.get("content") or ""), new_private=private_use_count(new_content),
         old_unread=len(set(unread_pages(row)) | set(unreadable_recovery_pages(row))),
-        new_unread=len(set(annex.get("failed_pages") or [])),
+        new_unread=len(set(annex.get("failed_pages") or []) | set(_recovery_unreadable(new_quality))),
         old_review=needs_review(row),
         new_review=(new_quality.get("paragraph_projection") or {}).get("status") == "needs_review")
     old_len = len((row.get("content") or "").strip())
@@ -124,7 +128,7 @@ def apply_reextract(repo, parent: dict, article: dict) -> dict:
         if existing:
             update = {f"metadata.{k}": child["metadata"][k]
                       for k in ("document_blocks", "source_pages", "search_part_index", "search_part_count",
-                                "extraction_quality") if k in child["metadata"]}
+                                "extraction_quality", "unread_page_numbers", "pdf_extraction_status") if k in child["metadata"]}
             if existing.get("content") != child["content"]:
                 update.update({key: child[key] for key in ("content", "content_hash", "source_version_id")})
                 update["metadata.updated_at"] = datetime.now().isoformat()

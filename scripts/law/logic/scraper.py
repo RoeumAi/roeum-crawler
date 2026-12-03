@@ -16,6 +16,7 @@ from scripts.utils.logger_config import get_logger
 from scripts.core.lawgokr_markup import SUBTITLE_SELECTOR, TITLE_SELECTOR
 from scripts.core.database.unified_repository import UnifiedDocumentRepository
 from scripts.core.identifiers import article_chunk_id
+from scripts.core.law_meta import law_document_meta
 from scripts.law.logic.version_doc_id import resolve_version_doc_id
 from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_articles_by_number 는 기존 import 경로 유지
     run_in_executor_with_context, save_articles, save_to_file as save_json_lines, split_articles_by_number,
@@ -194,7 +195,8 @@ def save_to_file(data, filename):
     save_json_lines(data, filename, logger)
 
 
-def _article_doc_builder(unified_doc: Dict, base_doc_id: str, law_id: str, dept_code: Optional[str]):
+def _article_doc_builder(unified_doc: Dict, base_doc_id: str, law_id: str, dept_code: Optional[str],
+                         document_meta: Optional[Dict] = None):
     def build_doc(idx: int, article: Dict, total: int) -> Dict:
         # doc_id는 법령 기본 ID (lsiSeq) 유지, article_number 필드로 조문 구분
         article_doc = {
@@ -227,6 +229,9 @@ def _article_doc_builder(unified_doc: Dict, base_doc_id: str, law_id: str, dept_
         # 시행예정 여부
         article_doc["metadata"]["is_upcoming"] = unified_doc.get("is_upcoming", False)
         article_doc["metadata"].update(annex_metadata(article))
+        if idx == 1 and document_meta:  # save_articles 가 1부터 센다
+            # 문서 단위 정보(부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문)는 대표 행(첫 조문 행) 하나에만 둔다.
+            article_doc["metadata"].update(document_meta)
         return article_doc
     return build_doc
 
@@ -293,6 +298,12 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             logger.warning(f"법령ID API 조회 실패, title 기반 law_id로 대체: doc_id={base_doc_id}")
 
         # 1. 조별로 분리
+        try:
+            document_meta = law_document_meta(record)  # 이미 받은 응답을 쓴다(추가 호출 없음). 못 읽어도 저장은 계속한다.
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"문서 단위 정보 파싱 실패(건너뜀): doc_id={base_doc_id}: {e}")
+            document_meta = {}
+
         articles = split_articles_by_number(unified_doc["content"])
 
         if not articles:
@@ -313,7 +324,7 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
         # 2. 각 조마다 독립 문서 생성 및 저장
         return save_articles(
             repo, articles,
-            build_doc=_article_doc_builder(unified_doc, base_doc_id, law_id, dept_code),
+            build_doc=_article_doc_builder(unified_doc, base_doc_id, law_id, dept_code, document_meta),
             log_action=_log_action,
             source_url=unified_doc.get("metadata", {}).get("source_url"),
             annex_failed=annex_failed,

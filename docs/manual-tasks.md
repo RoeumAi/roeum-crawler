@@ -128,6 +128,7 @@ python3 manual.py fix:annex --only missing --apply                 # ECS run-tas
 | 작업 | 등급 | 하는 일 |
 |---|---|---|
 | `fix:annex` | 기본=미리보기 | 빠진 법령·행정규칙 별표를 채우고 깨진 표를 법령 API 선 그림으로 되살린다(위 "빠진 별표·깨진 표") |
+| `fix:law-meta` | 기본=미리보기 | 법령(`law`) 켜진 문서마다 상세 API(`target=law&MST=`)를 한 번 불러 **대표 행**(별표 아닌 조문 행 중 `article_index` 가 가장 앞선 행, 문서당 하나)의 `metadata` 에 `addenda`(부칙)·`revision_reason`(제개정이유)·`abbreviation`(약칭)·`contact_departments`(담당부서·전화)·`article_effective_dates`(문서 시행일과 다른 조문 시행일)·`deleted_articles`(삭제 조 `article_number`·`deleted_on`, 시행 전이면 `effective`)를 넣는다. 본문·`content_hash`·`embedding_hash` 는 그대로(재임베딩 없음), 값이 바뀐 대표 행만 `updated_at` 갱신. 일일 수집은 새로 저장하는 문서에 같은 칸을 넣고 이미 저장된 문서는 이 도구로 한 번 채운다. 되돌리기: 대표 행에서 위 여섯 칸을 지운다. `--doc-id`·`--limit`·`--samples` |
 | `fix:rescrape-paragraphs` | 기본=미리보기 | 문단 없이 한 줄로 저장된 행정심판재결례·헌재결정례·법제처해석례·판례(웹 수집분)를 원문에서 다시 받아 문단을 살린다. `--collection admin_decc --limit 20`으로 먼저 확인 |
 | `fix:split-paragraphs` | 기본=미리보기 | 원문을 다시 받을 수 없는 한 줄 본문(옛 CSV로 넣은 판례 등)을 판결문 번호(1. 가. 1) 가) (1) ○) 앞에서 문단으로 나눈다. 공백만 빈 줄로 바꿔 임베딩은 그대로. `--collection case --samples 5`로 먼저 확인 |
 | `fix:law-current-version` | 기본=미리보기 | 같은 `doc_id`에 시행일이 둘 이상인 법령을 버전별 `doc_id`로 나누고(현행본은 유지), 그 때문에 꺼진 현행본을 되살린다. 본문·임베딩은 그대로. `--apply`에는 새 `--backup` 파일 필수. 적용 뒤 `refresh_current_status`가 겹친 현행본을 정리한다. | `python3 manual.py fix:law-current-version` |

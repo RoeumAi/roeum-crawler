@@ -1,0 +1,153 @@
+"""법령 대표 행 metadata 에 부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문을 채운다(manage fix:law-meta, 기본 미리 보기).
+
+대상은 `law` 의 켜진 문서 전부(현행·시행 예정, 일일 목록에 없는 문서 포함). 문서마다 상세 API(`target=law&MST=`)를 한 번 부른다.
+칸의 뜻과 대표 행 고르는 법은 `scripts/core/law_meta.py`. 일일 수집은 새로 저장하는 문서에만 같은 칸을 넣으므로,
+이미 저장된 문서는 이 도구로 한 번 채운다.
+
+본문(`content`)·`content_hash`·`embedding_hash`·임베딩은 건드리지 않는다. 값이 바뀐 대표 행만 `metadata.updated_at` 을 갱신한다.
+되돌리려면 대표 행에서 `law_meta.META_KEYS` 여섯 칸을 지우면 된다(옛 값이 없던 칸이라 따로 백업하지 않는다).
+
+    python3 manual.py fix:law-meta                       # 미리 보기(운영 DB 읽기만 + 상세 API 호출)
+    python3 manual.py fix:law-meta --samples 3           # 표본 diff 를 더 보기
+    python3 manual.py fix:law-meta --doc-id 285279       # 이 문서만
+    python3 manual.py fix:law-meta --apply               # 운영 DB 에 쓴다
+"""
+import argparse
+import json
+import os
+import sys
+import time
+from datetime import datetime
+from typing import Callable, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
+
+project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+
+from scripts.core.law_meta import META_KEYS, law_document_meta  # noqa: E402
+from scripts.core.lawgokr_stable_id import fetch_record  # noqa: E402
+
+REQUEST_INTERVAL_SECONDS = 1.2
+PROJECTION = {"doc_id": 1, "article_number": 1, "metadata.article_index": 1, "metadata.source_url": 1,
+              "metadata.effective": 1, "metadata.is_upcoming": 1, **{f"metadata.{k}": 1 for k in META_KEYS}}
+
+
+def representative(rows: List[dict]) -> Optional[dict]:
+    """문서의 대표 행: 별표가 아닌 조문 행 중 article_index 가 가장 앞선 행(없으면 별표 포함 전체에서)."""
+    def index(row):
+        value = (row.get("metadata") or {}).get("article_index")
+        return value if isinstance(value, (int, float)) else float("inf")
+    articles = [r for r in rows if not str(r.get("article_number") or "").startswith("별표")]
+    pool = articles or rows
+    return min(pool, key=lambda r: (index(r), str(r.get("_id")))) if pool else None
+
+
+def law_mst(doc_id: str, source_url: Optional[str]) -> Optional[str]:
+    """상세 API 의 MST(법령일련번호). 주소의 lsiSeq 가 정본이고 없으면 doc_id 의 시행일 꼬리표를 뗀 값."""
+    if source_url:
+        value = (parse_qs(urlparse(source_url).query).get("lsiSeq") or [None])[0]
+        if value:
+            return value
+    base = str(doc_id or "").split("-")[0]
+    return base if base.isdigit() else None
+
+
+def plan_row(row: dict, wanted: Dict[str, object]) -> Dict[str, object]:
+    """저장된 칸과 달라진 칸만 {칸: 값}."""
+    stored = row.get("metadata") or {}
+    return {key: value for key, value in wanted.items() if stored.get(key) != value}
+
+
+def stored_documents(collection, doc_ids: Optional[set] = None) -> Dict[str, List[dict]]:
+    query = {"metadata.is_active": True, "metadata.search_only": {"$ne": True}}
+    if doc_ids:
+        query["doc_id"] = {"$in": sorted(doc_ids)}
+    documents: Dict[str, List[dict]] = {}
+    for row in collection.find(query, PROJECTION):
+        documents.setdefault(str(row["doc_id"]), []).append(row)
+    return documents
+
+
+def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int = 2, limit: int = 0,
+        fetch: Callable = fetch_record, sleep: Callable = time.sleep, out=print) -> dict:
+    collection = db["law"]
+    documents = stored_documents(collection, doc_ids)
+    stat = {"documents": len(documents), "fetch_failed": 0, "no_law_body": 0, "unchanged": 0, "to_write": 0,
+            "written": 0, "no_representative": 0, "no_mst": 0, "keys": {k: 0 for k in META_KEYS},
+            "deleted_total": 0, "docs_with_deleted": 0, "docs_with_later_deleted": 0, "max_meta_bytes": 0,
+            "total_meta_bytes": 0}
+    shown = 0
+    for number, (doc_id, rows) in enumerate(sorted(documents.items()), start=1):
+        if limit and number > limit:
+            break
+        rep = representative(rows)
+        if not rep:
+            stat["no_representative"] += 1
+            continue
+        mst = law_mst(doc_id, (rep.get("metadata") or {}).get("source_url"))
+        if not mst:
+            stat["no_mst"] += 1
+            continue
+        record = fetch("law", mst)
+        sleep(REQUEST_INTERVAL_SECONDS)
+        if record is None:
+            stat["fetch_failed"] += 1
+            out(f"  조회 실패: {doc_id} (MST {mst})")
+            continue
+        wanted = law_document_meta(record)
+        if not wanted:
+            stat["no_law_body"] += 1
+            out(f"  법령 본체 없음: {doc_id} (MST {mst})")
+            continue
+        size = len(json.dumps(wanted, ensure_ascii=False).encode())
+        stat["max_meta_bytes"] = max(stat["max_meta_bytes"], size)
+        stat["total_meta_bytes"] += size
+        deleted = wanted.get("deleted_articles") or []
+        stat["deleted_total"] += len(deleted)
+        stat["docs_with_deleted"] += bool(deleted)
+        stat["docs_with_later_deleted"] += any(d.get("effective") for d in deleted)
+        for key in wanted:
+            stat["keys"][key] += 1
+        changed = plan_row(rep, wanted)
+        if not changed:
+            stat["unchanged"] += 1
+            continue
+        stat["to_write"] += 1
+        if shown < samples:
+            shown += 1
+            out(f"  [표본] doc_id={doc_id} MST={mst} 대표 행 {rep.get('article_number')} 새 칸: "
+                + ", ".join(f"{k}({len(json.dumps(v, ensure_ascii=False))}자)" for k, v in changed.items()))
+            for key in ("abbreviation", "deleted_articles", "article_effective_dates"):
+                if key in changed:
+                    out(f"      {key}: {json.dumps(changed[key], ensure_ascii=False)[:400]}")
+        if apply:
+            update = {f"metadata.{k}": v for k, v in changed.items()}
+            update["metadata.updated_at"] = datetime.now().isoformat()
+            stat["written"] += collection.update_one({"_id": rep["_id"]}, {"$set": update}).modified_count
+    return stat
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--doc-id", action="append", default=[], help="이 문서만(여러 번 줄 수 있다)")
+    parser.add_argument("--samples", type=int, default=2, help="미리 보기에서 보여 줄 문서 수")
+    parser.add_argument("--limit", type=int, default=0, help="앞에서 이 수만큼만(0=전부)")
+    parser.add_argument("--dry-run", action="store_true", help="미리 보기(기본값)")
+    parser.add_argument("--apply", action="store_true", help="운영 DB 에 쓴다")
+    args = parser.parse_args(argv)
+    if args.apply and args.dry_run:
+        parser.error("--apply 와 --dry-run 은 함께 쓰지 않는다")
+    from scripts.core.database.mongo_client import get_mongo_db
+    from scripts.core.run_report import start_run_report
+    start_run_report("law-meta-backfill")
+    stat = run(get_mongo_db(), doc_ids=set(args.doc_id) or None, apply=args.apply, samples=args.samples,
+               limit=args.limit)
+    print("\n" + json.dumps(stat, ensure_ascii=False, indent=1))
+    if not args.apply:
+        print("미리 보기만 했다. 반영하려면 --apply")
+    return 1 if stat["fetch_failed"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,207 @@
+"""법령 대표 행 metadata(부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문): 파서와 백필 도구."""
+import unittest
+
+from scripts.core.law_meta import (
+    law_document_meta, parse_article_effective_dates, parse_deleted_articles, parse_addenda, _lines,
+)
+from scripts.law.logic.scraper import _article_doc_builder
+from scripts.migrations import law_meta_backfill as tool
+from tests.fakes import FakeDB
+
+
+def unit(number, text, kind="조문", branch=None, **extra):
+    u = {"조문번호": number, "조문내용": text, "조문여부": kind, **extra}
+    if branch:
+        u["조문가지번호"] = branch
+    return u
+
+
+RECORD = {"법령": {
+    "기본정보": {
+        "법령명약칭": "근기법",
+        "연락부서": {"부서단위": [{"부서명": "근로기준정책과 - 임금", "부서연락처": "044-202-7548"},
+                                  {"부서명": "여성고용정책과", "부서연락처": ""}]},
+        "조문시행일자문자열": "20261208:제13조,제102조,제102조의2,제110조제1호20270101:제44조의4",
+    },
+    "부칙": {"부칙단위": [{"부칙키": "2007041108372", "부칙공포일자": "20070411",
+                          "부칙내용": [["부칙 <제8372호,2007.4.11>", "제1조 (시행일) 이 법은 공포한 날부터 시행한다.  "]]},
+                         {"부칙키": "x", "부칙공포일자": "20200101", "부칙내용": [[""]]}]},
+    "제개정이유": {"제개정이유내용": [["[일부개정]", "◇ 개정이유", "  본문"]]},
+    "조문": {"조문단위": [
+        unit("1", "제1장 총칙", kind="전문"),
+        unit("1", "제1조(목적) 이 법은 목적이다."),
+        unit("35", "제35조 삭제 <2019.1.15>"),
+        unit("102", "제102조 삭제 <2026.4.7>"),
+        unit("102", "제102조의2  삭제  <2026.4.7>", branch="2"),
+        unit("60", "", **{"항": [{"항번호": "③", "항내용": "③ 삭제 <2017.11.28>"}]}),
+        unit("9", "제9조 삭제"),
+        unit("5", "제5조(삭제된 것처럼 보이는 제목) 삭제 <2020.1.1>이 아니다"),
+    ]},
+}}
+
+
+class ParserTest(unittest.TestCase):
+    def test_fields(self):
+        meta = law_document_meta(RECORD)
+        self.assertEqual(meta["abbreviation"], "근기법")
+        self.assertEqual(meta["contact_departments"],
+                         [{"name": "근로기준정책과 - 임금", "phone": "044-202-7548"}, {"name": "여성고용정책과"}])
+        self.assertEqual(meta["revision_reason"], "[일부개정]\n◇ 개정이유\n  본문")
+        self.assertEqual(meta["addenda"], [{"key": "2007041108372", "promulgated_on": "2007-04-11",
+                                            "text": "부칙 <제8372호,2007.4.11>\n제1조 (시행일) 이 법은 공포한 날부터 시행한다."}])
+        self.assertEqual(meta["article_effective_dates"], [
+            {"effective": "2026-12-08", "articles": ["제13조", "제102조", "제102조의2", "제110조제1호"]},
+            {"effective": "2027-01-01", "articles": ["제44조의4"]}])
+
+    def test_deleted_articles(self):
+        self.assertEqual(law_document_meta(RECORD)["deleted_articles"], [
+            {"article_number": "9", "deleted_on": None},
+            {"article_number": "35", "deleted_on": "2019-01-15"},
+            {"article_number": "102", "deleted_on": "2026-04-07", "effective": "2026-12-08"},
+            {"article_number": "102.2", "deleted_on": "2026-04-07", "effective": "2026-12-08"},
+        ])
+
+    def test_empty_values_make_no_keys_but_deleted_list_stays(self):
+        meta = law_document_meta({"법령": {"기본정보": {"법령명약칭": " "}, "조문": {"조문단위": [unit("1", "제1조(목적) 가")]}}})
+        self.assertEqual(meta, {"deleted_articles": []})
+
+    def test_singletons_not_lists(self):
+        meta = law_document_meta({"법령": {"기본정보": {}, "조문": {"조문단위": unit("3", "제3조 삭제 <2001.2.3>")},
+                                           "부칙": {"부칙단위": {"부칙키": "k", "부칙내용": "한 줄"}}}})
+        self.assertEqual(meta["deleted_articles"], [{"article_number": "3", "deleted_on": "2001-02-03"}])
+        self.assertEqual(meta["addenda"], [{"key": "k", "text": "한 줄"}])
+
+    def test_no_law_body(self):
+        for record in (None, {}, {"법령": "없음"}, {"Law": {}}):
+            self.assertEqual(law_document_meta(record), {})
+
+    def test_effective_string_garbage(self):
+        self.assertEqual(parse_article_effective_dates(""), [])
+        self.assertEqual(parse_article_effective_dates("제13조"), [])
+        self.assertEqual(parse_article_effective_dates("2026120:제13조"), [])
+
+    def test_lines_flatten(self):
+        self.assertEqual(_lines([["a ", ["b"]], "", None, {"x": "c"}]), ["a", "b", "c"])
+
+
+class DailyBuilderTest(unittest.TestCase):
+    def test_only_first_row_gets_document_meta(self):
+        doc = {"title": "t", "sub_title": "", "metadata": {"effective": "2026-01-01"}}
+        build = _article_doc_builder(doc, "1", "L", None, {"abbreviation": "약"})
+        article = {"article_number": "1", "article_number_numeric": 1.0, "article_title": "제1조(a)", "content": "c"}
+        self.assertEqual(build(1, article, 2)["metadata"]["abbreviation"], "약")
+        self.assertNotIn("abbreviation", build(2, article, 2)["metadata"])
+        self.assertNotIn("abbreviation", _article_doc_builder(doc, "1", "L", None)(1, article, 1)["metadata"])
+
+
+class SaveIntegrationTest(unittest.TestCase):
+    """저장 경로(save_to_mongodb → save_articles)를 실제로 거쳐 대표 행에만 칸이 붙는지."""
+
+    def test_first_article_row_only_gets_meta_and_annex_does_not(self):
+        from unittest.mock import Mock, patch
+        from scripts.law.logic import scraper as law_scraper
+        repo = Mock()
+        repo.collection.find_one.return_value = None
+        repo.collection.find.return_value = []
+        repo.upsert_with_change_detection.side_effect = lambda doc: (
+            doc["doc_id"], {"action": "insert", "version": 1, "changed_fields": []})
+        content = "[제1조(목적)]\n가\n\n[제2조(정의)]\n나"
+        doc = {"doc_id": "law-1", "title": "테스트법", "sub_title": "", "content": content,
+               "metadata": {"source_url": "https://example.invalid"}}
+        annex = {"article_number": "별표1", "article_number_numeric": None, "article_title": "[별표 1] 기준",
+                 "content": "| a |", "annex": {"source_file": "a.pdf", "pdf_extraction_status": "complete"}}
+        record = {"법령": {"기본정보": {"법령ID": "L1", "법령명약칭": "테스트"},
+                          "조문": {"조문단위": [unit("3", "제3조 삭제 <2001.2.3>")]}}}
+        with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \
+             patch.object(law_scraper, "UnifiedDocumentRepository", return_value=repo), \
+             patch.object(law_scraper, "fetch_record", return_value=record), \
+             patch.object(law_scraper, "collect_annex_articles", return_value=([annex], 0)):
+            self.assertEqual(law_scraper.save_to_mongodb(doc), "new_version")
+        saved = [c.args[0] for c in repo.upsert_with_change_detection.call_args_list]
+        self.assertEqual([r["article_number"] for r in saved], ["1", "2", "별표1"])
+        self.assertEqual([r["metadata"].get("abbreviation") for r in saved], ["테스트", None, None])
+        self.assertEqual(saved[0]["metadata"]["deleted_articles"], [{"article_number": "3", "deleted_on": "2001-02-03"}])
+        self.assertNotIn("deleted_articles", saved[1]["metadata"])
+
+    def test_meta_parse_failure_does_not_block_save(self):
+        from unittest.mock import Mock, patch
+        from scripts.law.logic import scraper as law_scraper
+        repo = Mock()
+        repo.collection.find_one.return_value = None
+        repo.collection.find.return_value = []
+        repo.upsert_with_change_detection.side_effect = lambda doc: (
+            doc["doc_id"], {"action": "insert", "version": 1, "changed_fields": []})
+        doc = {"doc_id": "law-1", "title": "t", "sub_title": "", "content": "[제1조(목적)]\n가",
+               "metadata": {"source_url": "https://example.invalid"}}
+        with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \
+             patch.object(law_scraper, "UnifiedDocumentRepository", return_value=repo), \
+             patch.object(law_scraper, "fetch_record", return_value={"법령": {}}), \
+             patch.object(law_scraper, "law_document_meta", side_effect=ValueError("boom")), \
+             patch.object(law_scraper, "collect_annex_articles", return_value=([], 0)):
+            self.assertEqual(law_scraper.save_to_mongodb(doc), "new_version")
+
+
+def law_row(_id, doc_id, number, index, **meta):
+    return {"_id": _id, "doc_id": doc_id, "article_number": number, "content": "본문", "content_hash": "h",
+            "metadata": {"is_active": True, "article_index": index, "updated_at": "2026-10-01",
+                         "source_url": f"https://www.law.go.kr/lsInfoP.do?lsiSeq={doc_id.split('-')[0]}", **meta}}
+
+
+class BackfillTest(unittest.TestCase):
+    def setUp(self):
+        self.db = FakeDB()
+        self.db["law"].docs += [
+            law_row(1, "285279-20261008", "별표1", 0), law_row(2, "285279-20261008", "2", 2),
+            law_row(3, "285279-20261008", "1", 1),
+            law_row(4, "285279-20261008", "1", 1, search_only=True),
+            law_row(5, "111", "1", 0, is_active=False),
+            law_row(6, "222", "1", 0),
+        ]
+        self.calls = []
+
+        def fetch(target, mst):
+            self.calls.append((target, mst))
+            return RECORD if mst == "285279" else None
+        self.fetch = fetch
+
+    def run_tool(self, **kw):
+        return tool.run(self.db, fetch=self.fetch, sleep=lambda s: None, out=lambda *a: None, **kw)
+
+    def test_representative_is_first_article_row_not_annex(self):
+        rows = [r for r in self.db["law"].docs if r["doc_id"] == "285279-20261008"]
+        self.assertEqual(tool.representative(rows)["_id"], 3)
+
+    def test_mst_from_url_then_doc_id(self):
+        self.assertEqual(tool.law_mst("285279-20261008", "https://x/?lsiSeq=999"), "999")
+        self.assertEqual(tool.law_mst("285279-20261008", None), "285279")
+        self.assertIsNone(tool.law_mst("abc", None))
+
+    def test_preview_writes_nothing_and_counts(self):
+        before = [dict(r, metadata=dict(r["metadata"])) for r in self.db["law"].docs]
+        stat = self.run_tool()
+        self.assertEqual(self.db["law"].docs, before)
+        self.assertEqual((stat["documents"], stat["to_write"], stat["fetch_failed"]), (2, 1, 1))
+        self.assertEqual(sorted(self.calls), [("law", "222"), ("law", "285279")])  # 꺼진 문서·검색 조각은 부르지 않는다
+
+    def test_apply_sets_only_meta_on_representative_and_is_idempotent(self):
+        stat = self.run_tool(apply=True)
+        self.assertEqual(stat["written"], 1)
+        rep = self.db["law"].docs[2]
+        self.assertEqual(rep["metadata"]["abbreviation"], "근기법")
+        self.assertNotEqual(rep["metadata"]["updated_at"], "2026-10-01")
+        self.assertEqual((rep["content"], rep["content_hash"]), ("본문", "h"))
+        for other in (0, 1, 3, 4, 5):
+            self.assertNotIn("abbreviation", self.db["law"].docs[other]["metadata"])
+            self.assertEqual(self.db["law"].docs[other]["metadata"].get("updated_at"), "2026-10-01")
+        stamp = rep["metadata"]["updated_at"]
+        again = self.run_tool(apply=True)
+        self.assertEqual((again["to_write"], again["unchanged"], again["written"]), (0, 1, 0))
+        self.assertEqual(rep["metadata"]["updated_at"], stamp)
+
+    def test_doc_id_filter(self):
+        self.run_tool(doc_ids={"222"})
+        self.assertEqual(self.calls, [("law", "222")])
+
+
+if __name__ == "__main__":
+    unittest.main()

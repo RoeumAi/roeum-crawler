@@ -13,6 +13,7 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..
 sys.path.append(project_root)
 
 from scripts.utils.logger_config import get_logger
+from scripts.core.extra_targets import EXTRA_ADRULE_NAMES, is_extra_adrule, normalize_name
 from scripts.core.lawgokr_openapi import search
 from scripts.core.run_report import record_failure
 
@@ -29,17 +30,18 @@ def _is_valid_dept(dept: str) -> bool:
     return "고용노동부" in dept or dept in {"노동부", "중앙노동위원회", "노동위원회"}
 
 
-def collect_items(max_pages_arg: int | None = None, get=None) -> list:
+def collect_items(max_pages_arg: int | None = None, get=None, extra_names=EXTRA_ADRULE_NAMES) -> list:
     today = date.today().strftime("%Y%m%d")
 
     def page_failed(page: int, exc: Exception) -> None:
         logger.error(f"페이지 {page} 조회 실패: {exc}")
         record_failure(f"list-page:{page}", exc)
 
-    urls_found, seen = [], set()
+    urls_found, seen, extra_found = [], set(), set()
     for item in search("admrul", {"query": ""}, row_keys=("admrul",), max_pages=max_pages_arg,
                        get=get, on_page_error=page_failed, pause_seconds=0.3):
-        if not _is_valid_dept(item.get("소관부처명", "")):
+        extra = is_extra_adrule(item.get("행정규칙명", ""), extra_names)
+        if not extra and not _is_valid_dept(item.get("소관부처명", "")):
             continue
         seq = item.get("행정규칙일련번호", "")
         if not seq:
@@ -51,12 +53,21 @@ def collect_items(max_pages_arg: int | None = None, get=None) -> list:
         efy = item.get("시행일자", "")
         name = item.get("행정규칙명", "").strip()
         safe_name = re.sub(r'[\\/*?:"<>|]', "", name).strip() if name else f"adrule_{seq}"
-        urls_found.append({
+        entry = {
             "name": safe_name,
             "url": url,
             "effective": efy,  # 시행일자 — update 모드 변경 감지에 사용
             "is_upcoming": bool(efy) and efy > today,
-        })
+        }
+        if extra:  # 추가 대상만 소관부처를 적는다(고용노동부 소관 행의 저장 모양은 그대로)
+            entry["dept_name"] = item.get("소관부처명", "").strip()
+            extra_found.add(normalize_name(item.get("행정규칙명", "")))
+        urls_found.append(entry)
+    if not max_pages_arg:  # 시험 실행(쪽 수 제한)에서는 전체를 보지 않으므로 '없음'을 판정하지 않는다
+        for name in extra_names:
+            if normalize_name(name) not in extra_found:
+                logger.error(f"[추가 대상] {name} 목록에 없음")
+                record_failure(f"list-extra:{name}", RuntimeError("추가 대상 행정규칙 이름이 목록에 없음"))
     return urls_found
 
 

@@ -328,6 +328,26 @@ class RunTest(unittest.TestCase):
         self.assertTrue(result.get("aborted"))
         self.assertEqual(law.inserted, 0)
 
+    def test_superseded_by_points_to_existing_doc_when_next_version_overlaps(self):
+        existing = {"doc_id": "102", "chunk_id": "law:102:article:1",
+                    "metadata": {"source_url": "https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq=102&efYd=20180320",
+                                 "law_id": "005247", "effective": "2018-03-20"}}
+        result, _ = self.run_it(FakeLaw([existing]))
+        first = result["plans"][0]["versions"][0]["rows"][0]
+        self.assertEqual(first["metadata"]["superseded_by"], "102")
+
+    def test_failed_insert_stops_later_versions_of_the_law(self):
+        class FailFirst(FakeLaw):
+            def insert_many(self, docs, ordered=True):
+                if docs[0]["doc_id"] == "101-20160101":
+                    raise RuntimeError("write failed")
+                super().insert_many(docs, ordered)
+        law = FailFirst()
+        with tempfile.TemporaryDirectory() as tmp:
+            result, _ = self.run_it(law, apply=True, backup=str(Path(tmp) / "b.jsonl"))
+        self.assertEqual(law.inserted, 0)
+        self.assertEqual(len(result["done"]["failed_versions"]), 1)
+
     def test_apply_requires_backup(self):
         with self.assertRaises(SystemExit):
             backfill.parse_args(["--apply"])

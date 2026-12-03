@@ -116,11 +116,19 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
     run_id = args.run_id
     previous: Dict[str, dict] = {}
     plan = {"law": law, "list_stats": list_stats, "versions": [], "failed": []}
+    # 겹침을 먼저 모두 확인한다. 뒤 시행본이 다른 doc_id 로 이미 있으면 앞 시행본의 superseded_by 는 그 실제 doc_id 를 가리켜야 한다.
+    overlaps: Dict[str, Optional[str]] = {}
+    for version in versions:
+        try:
+            overlaps[version.doc_id] = overlap(collection, version) if collection is not None else None
+        except Exception as exc:  # noqa: BLE001 - 확인하지 못한 시행본은 실패로 센다
+            overlaps[version.doc_id] = None
+            plan["failed"].append(f"{version.doc_id}: {type(exc).__name__}: {exc}")
+            out(f"  ⚠ {law['name']} {version.doc_id} 겹침 확인 실패: {type(exc).__name__}: {exc}")
     for i, version in enumerate(versions):
-        item = {"version": version, "rows": [], "new_rows": [], "overlap": None, "stats": {}}
+        item = {"version": version, "rows": [], "new_rows": [], "overlap": overlaps.get(version.doc_id), "stats": {}}
         nxt = versions[i + 1] if i + 1 < len(versions) else None
         try:
-            item["overlap"] = overlap(collection, version) if collection is not None else None
             if item["overlap"]:
                 plan["versions"].append(item)
                 continue
@@ -129,7 +137,7 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
             built, stats = lh.build_rows(
                 record, version, doc_meta=not args.skip_doc_meta, run_id=run_id,
                 effective_to=lh.effective_to_of(next_effective),
-                superseded_by=nxt.doc_id if nxt else (live_next or {}).get("doc_id"))
+                superseded_by=(overlaps.get(nxt.doc_id) or nxt.doc_id) if nxt else (live_next or {}).get("doc_id"))
             have = existing_rows(collection, version) if collection is not None else {}
             lh.link_chain(built, previous, have)
             item.update(rows=built, stats=stats, new_rows=[r for r in built if r["chunk_id"] not in have],
@@ -221,7 +229,8 @@ def insert_plan(plans: List[dict], collection, backup, out=print) -> dict:
                     done["inserted"] += len(batch)
             except Exception as exc:  # noqa: BLE001 - 한 시행본 실패는 기록하고 다음으로(다시 실행하면 빠진 행만 채운다)
                 done["failed_versions"].append(f"{item['version'].doc_id}: {type(exc).__name__}: {exc}")
-                out(f"  ⚠ {item['version'].doc_id} 저장 실패: {type(exc).__name__}: {exc}")
+                out(f"  ⚠ {item['version'].doc_id} 저장 실패: {type(exc).__name__}: {exc} — 이 법령의 뒤 시행본은 넣지 않는다")
+                break   # 뒤 시행본의 previous_version_id 가 이 시행본의 행을 가리킨다. 다시 실행하면 빠진 행부터 채운다.
     return done
 
 

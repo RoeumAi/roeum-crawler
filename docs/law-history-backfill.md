@@ -71,7 +71,7 @@
 | 내보내기·사이트맵(`LegalDbExportService.filterWithoutCursor`) | `is_active != false` 로 뺌 | 없음 |
 | 현행 문서 조회(`findDocumentsByDocId`)·현행 doc_id 찾기(`findCurrentDocIdByTitle`)·`findCollectionByDocId` | 뺌 | 없음 |
 | 인용 조회(`getCitationDocumentsByDocId`, `includeArchived=true`) | doc_id 로 읽음 | 좋은 영향 — 옛 판본 doc_id 인용이 열린다 |
-| 법률 DB 목록·건수·검색(`LegalCriteria.buildFilterCriteria`, Atlas 검색 `LegalAtlasSearchQueryBuilder`) | **`is_active` 조건이 없어 포함** | **노출 증가** — 옛 판본 시행본 수만큼(1단계 약 400개 문서) 같은 법령 이름의 문서가 목록·건수·검색에 더 나온다. 기존 비활성 옛 버전이 이미 같은 방식으로 나오고 있다면 같은 현상이 늘어나는 것이다. 숨기려면 서버 `buildFilterCriteria`·검색 `$match` 에 `metadata.is_active != false` 를 더해야 한다(서버 작업, 이 PR 범위 밖) |
+| 법률 DB 목록·건수·검색(`LegalCriteria.buildFilterCriteria`, Atlas 검색 `LegalAtlasSearchQueryBuilder`) | `LegalActiveFilter`로 `is_active != false` 만(manage#1110, 운영 반영 — Atlas 검색은 `$search` 뒤 `$match` 후처리) | 없음 |
 | 신구 대비(`update_summary`, `upcoming_diff_sync`)·현행 재계산(`refresh_current_status_flow`) | 활성 행만 읽음 | 없음. `doc_id` 가 `<MST>-<시행일>` 이라 승격이 옛 판본을 켜지 않는다 |
 | chat_generation 기본 벡터 검색 | `is_active != false`·`is_searchable=true` 만 | 기본 검색 결과는 그대로 |
 | `legal_source_recall` 시점 조회(`law_dates`) | `(law_id, article_number, effective)` 로 읽음 | 이 키로 옛 판본 행이 바로 쓰인다 |

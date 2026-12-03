@@ -172,6 +172,15 @@ class RunTest(unittest.TestCase):
         self.assertNotIn("", update["$set"]["content"])
         self.assertTrue(update["$set"]["metadata.is_searchable"])  # 저장된 값 그대로
 
+    def test_unchanged_text_keeps_parent_hash(self):
+        parent = stored_row(content=GOOD, content_hash="legacy-hash")
+        coll = FakeCollection([parent])
+        core.apply_reextract(FakeRepo({"law": coll}), parent, article(GOOD))
+        (flt, update), = coll.updates
+        for key in ("content", "content_hash", "source_version_id"):
+            self.assertNotIn(key, update["$set"])
+        self.assertIn("metadata.extraction_quality", update["$set"])
+
     def test_stdout_backup_prefixes_lines(self):
         import io
         from contextlib import redirect_stdout

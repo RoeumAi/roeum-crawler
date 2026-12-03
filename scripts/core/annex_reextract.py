@@ -139,6 +139,10 @@ def apply_reextract(repo, parent: dict, article: dict) -> dict:
             counts["inserted"] += 1
     repo.retire_annex_search_parts(new_parent["chunk_id"], [child["chunk_id"] for child in children])
     update = parent_update(new_parent)
+    if parent.get("content") == new_parent["content"]:
+        # 글이 그대로면 해시를 다시 쓰지 않는다(행정규칙 옛 행은 제목·부제를 합친 다른 식의 해시라 재계산하면 재임베딩·인용 확인에 영향)
+        for key in ("content", "content_hash", "source_version_id"):
+            update["$set"].pop(key, None)
     for key in ("unread_page_numbers", "pdf_extraction_status", "annex_source_file"):
         if key in new_parent["metadata"]:
             update["$set"][f"metadata.{key}"] = new_parent["metadata"][key]

@@ -57,6 +57,21 @@ def extract_result(extract):
     return extract(b"", "a.pdf")
 
 
+class SearchChunksTest(unittest.TestCase):
+    def test_long_annex_with_cell_br_keeps_typed_blocks_in_children(self):
+        from scripts.core.annex_search_chunks import search_documents
+        cells = [{"row": 0, "column": 0, "text": "가\n나"}, {"row": 0, "column": 1, "text": "다"}]
+        blocks = [{"kind": "table", "cells": cells, "source_pages": [1]}]
+        from scripts.utils.document_blocks import blocks_markdown
+        content = clean_annex_text(blocks_markdown(blocks)) + "\n\n" + "가" * 3600
+        blocks.append({"kind": "text", "text": "가" * 3600, "source_pages": [2]})
+        rows = search_documents({"chunk_id": "x:1", "content": content,
+                                 "metadata": {"is_annex": True, "document_blocks": blocks}})
+        self.assertGreater(len(rows), 1)
+        self.assertEqual(rows[1]["metadata"]["document_blocks"][0]["kind"], "table")
+        self.assertTrue(all("<br" not in r["content"] for r in rows))
+
+
 class FakeCollection:
     def __init__(self, rows):
         self.rows, self.written = rows, []
@@ -118,6 +133,9 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual(db["law"].rows[1]["content"], "수식 ")  # 못 고치는 것은 그대로
         self.assertEqual(len(saved), 2)
         self.assertEqual(saved[0]["content"], "| 1 | 가 <br> 나 |")
+
+    def test_backup_projection_includes_content_hash(self):
+        self.assertEqual(m.PROJECTION.get("content_hash"), 1)
 
     def test_apply_requires_backup(self):
         with self.assertRaises(SystemExit):

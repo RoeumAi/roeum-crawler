@@ -23,7 +23,7 @@ from scripts.utils.annex_text import clean_annex_text, private_use_count  # noqa
 BATCH = 500
 COLLECTIONS = ("law", "adrule")
 ACTIVE_ANNEX = {"metadata.is_annex": True, "metadata.is_active": {"$ne": False}}
-PROJECTION = {"content": 1, "doc_id": 1, "chunk_id": 1, "article_number": 1, "embedding_hash": 1,
+PROJECTION = {"content": 1, "doc_id": 1, "chunk_id": 1, "article_number": 1, "content_hash": 1, "embedding_hash": 1,
               "metadata.is_searchable": 1, "metadata.search_parent": 1, "metadata.search_only": 1,
               "metadata.unread_page_numbers": 1, "metadata.extraction_quality.paragraph_projection": 1}
 

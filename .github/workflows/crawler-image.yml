@@ -26,6 +26,7 @@ on:
       - tests/**
       - requirements-dev.txt
       - .github/workflows/pr-test-checks.yml
+      - .github/workflows/issue-autoassign.yml
   workflow_dispatch:
 
 permissions:

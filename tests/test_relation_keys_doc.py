@@ -88,3 +88,13 @@ def test_needs_rebuild_rules():
     assert needs_rebuild(existing, "9", {"law:2": "6"})         # 하위 법령 판본만 바뀜
     assert needs_rebuild(None, "9", {})
     assert needs_rebuild({**existing, "parser_version": 0}, "9", {"law:2": "5"})
+
+
+def test_same_mst_new_effective_version_rebuilds_and_rewrites():
+    owner = {"key": "law:1", "doc_id": "9-20260101"}
+    edges = [_edge("1", "law:2:1")]
+    old = doc.build_doc("delegation", owner, {"mst": "9", "depends_on": {}}, edges, now="t")
+    assert not needs_rebuild(old, "9", {}, "9-20260101")
+    assert needs_rebuild(old, "9", {}, "9-20261001")                 # MST 는 같고 시행일만 달라진 분할 시행
+    moved = doc.build_doc("delegation", {**owner, "doc_id": "9-20261001"}, {"mst": "9", "depends_on": {}}, edges)
+    assert decide_write(old, moved) == "write"                       # 간선이 같아도 주인 판본 표시는 갱신

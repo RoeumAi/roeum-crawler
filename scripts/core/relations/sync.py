@@ -164,7 +164,7 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 return summary
             target = f"relation:{kind}:{owner.key}"
             depends_on = _dependents(owner, resolver, by_id)
-            if not force and not needs_rebuild(store.get(doc.doc_id(kind, owner.key)), owner.mst, depends_on):
+            if not force and not needs_rebuild(store.get(doc.doc_id(kind, owner.key)), owner.mst, depends_on, owner.doc_id):
                 summary.counts[kind]["unchanged"] += 1
                 continue
             try:

@@ -174,9 +174,35 @@ def test_deadline_stops_early(patched):
     assert summary.stopped_early and not patched
 
 
+def test_level_by_name_not_only_suffix():
+    db = make_db()
+    db["law"].docs += [law_row("003057", "근로감독관규정", "290371"), law_row("006858", "근로감독관증 규칙", "184050"),
+                       law_row("000777", "형법", "1111")]
+    levels = {o.name: o.level for o in sync.load_owners(db, "all")}
+    assert levels["근로감독관규정"] == "기타" and levels["근로감독관증 규칙"] == "기타" and levels["형법"] == "법률"
+    assert [o.kinds() for o in sync.load_owners(db, "all") if o.level == "기타"] == [[], []]
+
+
+def test_resolver_uses_all_laws_even_in_core_scope(patched):
+    db = make_db()
+    db["law"].docs.append(law_row("000777", "노동위원회법", "232203"))      # 핵심 18건 밖이지만 DB에 있는 법령
+    run(db, apply=True, owner_ids=["001872"], kinds=["delegation"])
+    keys_ = RelationStore(db).get("delegation:law:001872")["to_keys"]
+    assert "law:000777" in keys_ and "lawname:노동위원회법" not in keys_
+
+
 def test_scope_core_limits_owners():
     names = {o.name for o in sync.load_owners(make_db(), "core")}
     assert names == {"근로기준법", "근로기준법 시행령", "근로기준법 시행규칙", "최저임금법"}
+
+
+def test_prune_keeps_documents_of_out_of_scope_current_laws(patched, monkeypatch):
+    db = make_db()
+    run(db, apply=True, scope="all", owner_ids=["000129"])
+    assert RelationStore(db).get("delegation:law:000129") is not None
+    monkeypatch.setattr(cli, "_db", lambda: db)
+    assert cli.main(["prune", "--apply"]) == 0                                  # 기본 범위(core)여도 현행 법령 문서는 남는다
+    assert RelationStore(db).get("delegation:law:000129") is not None
 
 
 def test_prune_lists_only_ownerless_documents_and_apply_deletes(patched, monkeypatch, capsys):
@@ -187,9 +213,9 @@ def test_prune_lists_only_ownerless_documents_and_apply_deletes(patched, monkeyp
     live = {o.key for o in sync.load_owners(db, "all")}
     assert store.stale_owners(live) == ["delegation:law:777"]
     monkeypatch.setattr(cli, "_db", lambda: db)
-    assert cli.main(["prune", "--scope", "all"]) == 0
+    assert cli.main(["prune"]) == 0
     assert len(db["law_relation"].docs) == 3                                   # 미리 보기는 지우지 않는다
-    assert cli.main(["prune", "--scope", "all", "--apply"]) == 0
+    assert cli.main(["prune", "--apply"]) == 0
     assert [d["_id"] for d in db["law_relation"].docs if d["_id"] == "delegation:law:777"] == []
 
 

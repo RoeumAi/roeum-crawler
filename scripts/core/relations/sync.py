@@ -43,7 +43,10 @@ class Owner:
         name = strip_abbreviation(self.name)
         if name.endswith("시행규칙"):
             return "시행규칙"
-        return "시행령" if name.endswith("시행령") else "법률"
+        if name.endswith("시행령"):
+            return "시행령"
+        # 법률은 이름이 "법"·"법률"로 끝난다. "…규정"(대통령령)·"…규칙"(부령) 같은 하위 법령은 주인으로 다루지 않는다.
+        return "법률" if name.endswith(("법", "법률")) else "기타"
 
     def kinds(self) -> List[str]:
         """법률은 위임·체계도, 시행령은 위임만, 시행규칙은 없음(설계 5-5)."""
@@ -87,10 +90,14 @@ def load_owners(database, scope: str = "core") -> List[Owner]:
         found.setdefault(law_id, Owner(law_id, str(row.get("title") or ""), doc_id_value.split("-")[0], doc_id_value,
                                        str(meta.get("effective") or ""), str(meta.get("abbreviation") or "")))
     owners = sorted(found.values(), key=lambda o: (o.level != "법률", o.name))
-    if scope == "core":
-        wanted = {keys.normalize_name(n) for n in CORE_LAW_NAMES}
-        owners = [o for o in owners if keys.normalize_name(strip_abbreviation(o.name)) in wanted]
-    return owners
+    return select_scope(owners, scope)
+
+
+def select_scope(owners: List[Owner], scope: str) -> List[Owner]:
+    if scope != "core":
+        return owners
+    wanted = {keys.normalize_name(n) for n in CORE_LAW_NAMES}
+    return [o for o in owners if keys.normalize_name(strip_abbreviation(o.name)) in wanted]
 
 
 def build_resolver(owners: Iterable[Owner]) -> NameResolver:
@@ -122,12 +129,14 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
              get: Optional[Callable] = None, sleep: Callable[[float], None] = time.sleep,
              clock: Callable[[], float] = time.monotonic, owners: Optional[List[Owner]] = None) -> Summary:
     summary = Summary()
-    owners = owners if owners is not None else load_owners(database, scope)
+    # 이름 해석·하위 법령 판본은 범위와 상관없이 현행 법령 전체로 한다. 범위는 계산할 주인만 좁힌다.
+    everyone = load_owners(database, "all") if owners is None else owners
+    owners = select_scope(everyone, scope) if owners is None else owners
     if maintenance and maintenance():
         summary.maintenance = True  # 점검 중에는 단계를 건너뛴다(8절)
         return summary
-    resolver = build_resolver(owners)
-    by_id = {o.law_id: o for o in owners}
+    resolver = build_resolver(everyone)
+    by_id = {o.law_id: o for o in everyone}
     store = RelationStore(database)
     wanted_kinds = set(kinds or KIND_LABELS)
     registries: Dict[str, dict] = {}  # 법률 MST → lsStmd 등록부(행정규칙 일련번호→ID)

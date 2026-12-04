@@ -48,7 +48,7 @@ def cmd_init_indexes(args) -> int:
 
 def cmd_prune(args) -> int:
     db = _db()
-    live = {o.key for o in load_owners(db, args.scope)}
+    live = {o.key for o in load_owners(db, "all")}  # 범위(core)와 무관하게 현행 법령 전체가 주인 후보
     store = RelationStore(db)
     stale = store.stale_owners(live)
     print(f"주인이 현행 범위에 없는 관계 문서 {len(stale)}개")
@@ -94,7 +94,6 @@ def main(argv=None) -> int:
     init.set_defaults(func=cmd_init_indexes)
     prune = sub.add_parser("prune", help="주인이 없어진 관계 문서 정리(기본 미리 보기)")
     prune.add_argument("--apply", action="store_true")
-    prune.add_argument("--scope", choices=("core", "all"), default="core")
     prune.set_defaults(func=cmd_prune)
     sub.add_parser("report", help="검수용 CSV(해석 못 한 대상)").set_defaults(func=cmd_report)
     args = parser.parse_args(argv)

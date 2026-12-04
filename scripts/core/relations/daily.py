@@ -1,0 +1,39 @@
+"""일일 실행의 관계 동기화 단계. `run_daily.sh` 가 재계산 뒤에 부른다.
+
+설정(`config.RELATION_SYNC.enabled`)이 꺼져 있으면 아무것도 하지 않는다. 어떤 실패도 일일 실행의 종료코드를 바꾸지 않는다
+(수집 실패로 세지 않고 일일 요약 줄만 WARN 으로 만든다, 설계 8절). 결과는 `--out` JSON 으로 남겨 일일 요약이 읽는다.
+"""
+import argparse
+import json
+import logging
+import time
+
+from scripts.core.config import RELATION_SYNC
+
+logger = logging.getLogger(__name__)
+
+
+def run(out_path: str = "") -> dict:
+    if not RELATION_SYNC.enabled:
+        return {}
+    try:
+        from scripts.core.database.mongo_client import get_mongo_db
+        from scripts.core.lawgokr_maintenance import probe_maintenance
+        from scripts.core.relations.sync import run_sync
+        summary = run_sync(get_mongo_db(), apply=True, scope=RELATION_SYNC.scope,
+                           pause_seconds=RELATION_SYNC.pause_seconds, maintenance=probe_maintenance,
+                           deadline=time.monotonic() + RELATION_SYNC.time_budget_seconds)
+        result = summary.as_dict()
+    except Exception as exc:  # noqa: BLE001 - 단계 전체 실패도 일일 실행을 막지 않는다
+        logger.warning("관계 동기화 단계 실패: %s", type(exc).__name__)
+        result = {"failed": 1, "failed_targets": ["relation:run"], "updated": {}, "held": 0, "skipped": {}}
+    if out_path:
+        with open(out_path, "w", encoding="utf-8") as handle:
+            json.dump(result, handle, ensure_ascii=False)
+    return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", default="")
+    print("관계 동기화:", run(parser.parse_args().out) or "꺼짐")

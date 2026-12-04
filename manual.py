@@ -65,6 +65,16 @@ TASKS = [
     Task("import:adrule-history", "scripts.adrule.history_import", "자료 넣기", DRY_RUN_DEFAULT,
          "행정규칙 과거 버전(예: 지난 해 최저임금 고시)을 adrule_history 에 넣기(--apply 로 저장)"),
 
+    # 법령 관계 정보(law_relation) — 모두 기본=미리보기, --apply 로만 운영 DB 에 쓴다. 일일 실행 시간(00:00~00:30)을 피한다.
+    Task("relation:sync", "scripts.core.relations.cli", "법령 관계 정보", DRY_RUN_DEFAULT,
+         "법령 위임·체계도를 법제처 API 로 계산해 law_relation 에 넣기(--kind --owner --scope --force, --apply 로 저장)", ("sync",)),
+    Task("relation:init-indexes", "scripts.core.relations.cli", "법령 관계 정보", DRY_RUN_DEFAULT,
+         "law_relation 컬렉션·색인 만들기(1회, --apply 로 생성 — 운영 DB 변경 승인 필요)", ("init-indexes",)),
+    Task("relation:prune", "scripts.core.relations.cli", "법령 관계 정보", DRY_RUN_DEFAULT,
+         "주인(현행 법령)이 없어진 관계 문서 정리(--apply 로 삭제)", ("prune",)),
+    Task("relation:report", "scripts.core.relations.cli", "법령 관계 정보", READ_ONLY,
+         "검수용 CSV: 해석 못 한 위임 대상 목록", ("report",)),
+
     # 데이터 정비(문단·텍스트 정리 — 순서는 docs/manual-tasks.md)
     Task("fix:rescrape-paragraphs", "scripts.migrations.rescrape_paragraphs", "데이터 정비", DRY_RUN_DEFAULT,
          "문단 없이 한 줄로 저장된 재결례·결정례·판례를 원문에서 다시 받아 문단 살리기"),

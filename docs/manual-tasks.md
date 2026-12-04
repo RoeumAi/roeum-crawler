@@ -32,6 +32,23 @@ python3 manual.py <작업> [인자...]    # 실행
 
 이 작업들(`list:*`·`scrape:*`)은 `scripts/manual_runners.py` 한 곳의 종류별 표로 처리한다. 목록이 Open API로 바뀌어 웹 화면 셀렉터를 보던 `check-url:*`(행정규칙·판례·법령·해석례)는 모두 없앴다. 실제 수집 경로가 맞는지는 `crawl.py --pages 1 --concurrent 1 --scraper <이름>`(시험 실행)으로 본다.
 
+### 법령 관계 정보 (`relation:*`, 기본=미리보기, crawler#86)
+
+`original_db.law_relation`에 법령의 위임(3단 비교)·체계도 관계를 **키만** 저장한다(원문은 저장하지 않음). 설계: `meeting/wiki/설계/2026-12-03 법령 관계 정보 저장.md`. 쓰는 주체는 크롤러 하나이고, 서버·AI는 읽기만 한다. 일일 단계(`run_daily.sh`, 설정 `config.RELATION_SYNC.enabled`)는 **기본 꺼짐**이다.
+
+| 작업 | 하는 일 |
+|---|---|
+| `relation:sync` | 법령 위임·체계도를 법제처 Open API(`lsDelegated`·`thdCmp knd=2`·`lsStmd`·`eflaw nw=1`)로 계산해 문서 하나씩 `replace_one`. 기본은 미리 보기(쓰기 0, 문서별 간선 수·크기 출력), `--apply`로 저장. `--kind delegation,hierarchy`, `--owner <법령ID,…>`, `--scope core\|all`(핵심 18건 \| 현행 전체), `--force`(판정·간선 급감 막이 무시) |
+| `relation:init-indexes` | 컬렉션·색인 `idx_kind_to_keys_decided`(`{kind, to_keys, owner.decided_at}`) 생성. 기본 미리 보기, `--apply`는 **운영 DB 변경이라 인웅 님 승인 뒤 1회** |
+| `relation:prune` | 주인(현행 법령)이 없어진 관계 문서 정리. 기본 미리 보기, `--apply`로 삭제. 일일 단계는 지우지 않는다 |
+| `relation:report` | 검수용 CSV: 해석 못 한 위임 대상(`lawname:` 키·키 없는 대상) |
+
+- 일일 실행(00:00~00:30 KST, ECS 태스크 실행 중)과 겹치지 않게 낮에 돌린다(잠금 없음, 같은 입력은 같은 문서라 멱등).
+- 다시 계산하는 때: 문서가 없거나 주인 판본(MST)·하위 법령 판본·파서 판이 바뀐 경우. 새 간선 수가 옛 문서의 50% 미만이면 '관계 급감 보류'로 바꾸지 않는다.
+- 실패(API 오류·모양 이상)는 그 법령만 건너뛰고 옛 문서를 유지한다. 수집 실패(`total_failed`)로 세지 않고 일일 요약 `🔗` 줄만 WARN으로 만든다.
+- 키 없는 대상(제목 없는 "법/영 제N조"·위임자치법규·체계도 자치법규)과 「법령명」 없는 인용은 저장하지 않고 문서 `counts.skipped`와 요약 줄에 건수만 남긴다.
+- 처음 채우는 순서: `init-indexes` 미리 보기 → (승인) `--apply` → `sync` 미리 보기(18건) → 검수 → `sync --apply` → 설정을 켜는 별도 PR.
+
 ### 지정 문서 수집 (기본=쓰기)
 | 작업 | 하는 일 | 예 |
 |---|---|---|

@@ -1,0 +1,227 @@
+"""관계 동기화(위임·체계도) — 설계 5-5. 일일 단계와 `manual.py relation:sync` 가 같은 함수를 쓴다.
+
+흐름: `law` 컬렉션의 현행 법령(주인 후보)을 읽어 이름 해석기를 만들고, 주인마다 판정(`needs_rebuild`)해 필요한 것만
+법제처 Open API 를 불러 문서를 만든 뒤 `RelationStore.write` 로 쓴다. `apply=False` 면 아무것도 쓰지 않는다.
+실패는 그 주인만 건너뛰고 옛 문서를 유지한다(지우지 않는다).
+"""
+import logging
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Callable, Dict, Iterable, List, Optional
+
+from scripts.core.law_history import CORE_LAW_NAMES
+from scripts.core.relations import delegation, doc, fetch, hierarchy, keys
+from scripts.core.relations.delegation import ShapeError
+from scripts.core.relations.name_resolver import NameResolver, strip_abbreviation
+from scripts.core.relations.store import RelationStore
+from scripts.core.relations.sync_plan import needs_rebuild
+
+logger = logging.getLogger(__name__)
+
+KIND_LABELS = {"delegation": "위임", "hierarchy": "체계도"}
+CURRENT_FILTER = {"metadata.is_active": True, "metadata.is_upcoming": {"$ne": True},
+                  "metadata.search_only": {"$ne": True}}
+PROJECTION = {"doc_id": 1, "title": 1, "metadata.law_id": 1, "metadata.effective": 1, "metadata.abbreviation": 1}
+
+
+@dataclass
+class Owner:
+    law_id: str
+    name: str
+    mst: str
+    doc_id: str
+    effective: str
+    abbreviation: str = ""
+
+    @property
+    def key(self) -> str:
+        return keys.law_key(self.law_id)
+
+    @property
+    def level(self) -> str:
+        name = strip_abbreviation(self.name)
+        if name.endswith("시행규칙"):
+            return "시행규칙"
+        return "시행령" if name.endswith("시행령") else "법률"
+
+    def kinds(self) -> List[str]:
+        """법률은 위임·체계도, 시행령은 위임만, 시행규칙은 없음(설계 5-5)."""
+        return {"법률": ["delegation", "hierarchy"], "시행령": ["delegation"]}.get(self.level, [])
+
+    def doc_owner(self, extra: Optional[dict] = None) -> dict:
+        return {"key": self.key, "collection": "law", "law_id": self.law_id, "name": strip_abbreviation(self.name),
+                "doc_id": self.doc_id, "effective": self.effective, **(extra or {})}
+
+
+@dataclass
+class Summary:
+    counts: Dict[str, Counter] = field(default_factory=lambda: {k: Counter() for k in KIND_LABELS})
+    failed_targets: List[str] = field(default_factory=list)
+    held_targets: List[str] = field(default_factory=list)
+    skipped: Counter = field(default_factory=Counter)
+    unresolved: List[str] = field(default_factory=list)
+    previews: List[dict] = field(default_factory=list)
+    maintenance: bool = False
+    stopped_early: bool = False
+
+    def as_dict(self) -> dict:
+        updated = sum(c["updated"] for c in self.counts.values())
+        return {"updated": {k: c["updated"] for k, c in self.counts.items()},
+                "unchanged": sum(c["unchanged"] for c in self.counts.values()),
+                "held": len(self.held_targets), "failed": len(self.failed_targets),
+                "updated_total": updated, "failed_targets": self.failed_targets, "held_targets": self.held_targets,
+                "skipped": dict(self.skipped), "unresolved": len(self.unresolved),
+                "maintenance": self.maintenance, "stopped_early": self.stopped_early}
+
+
+def load_owners(database, scope: str = "core") -> List[Owner]:
+    """`law` 의 현행 판본(법령ID 가 숫자인 것만)을 주인 후보로. scope: "core"(핵심 18건) | "all"."""
+    found: Dict[str, Owner] = {}
+    for row in database["law"].find(CURRENT_FILTER, PROJECTION):
+        meta = row.get("metadata") or {}
+        law_id = str(meta.get("law_id") or "")
+        doc_id_value = str(row.get("doc_id") or "")
+        if not law_id.isdigit() or not doc_id_value:
+            continue  # API 가 준 법령ID 만 키로 쓴다(5-2). 제목 기반 대체값은 제외
+        found.setdefault(law_id, Owner(law_id, str(row.get("title") or ""), doc_id_value.split("-")[0], doc_id_value,
+                                       str(meta.get("effective") or ""), str(meta.get("abbreviation") or "")))
+    owners = sorted(found.values(), key=lambda o: (o.level != "법률", o.name))
+    if scope == "core":
+        wanted = {keys.normalize_name(n) for n in CORE_LAW_NAMES}
+        owners = [o for o in owners if keys.normalize_name(strip_abbreviation(o.name)) in wanted]
+    return owners
+
+
+def build_resolver(owners: Iterable[Owner]) -> NameResolver:
+    resolver = NameResolver()
+    for owner in owners:
+        resolver.add_law(owner.law_id, owner.name, [owner.abbreviation] if owner.abbreviation else [])
+    return resolver
+
+
+def _dependents(owner: Owner, resolver: NameResolver, by_id: Dict[str, Owner]) -> Dict[str, str]:
+    """이 주인의 하위 법령 판본({law:ID: MST}). 하위 법령만 바뀌어도 다시 계산하려고 문서에 남긴다."""
+    if owner.level == "시행규칙":
+        return {}
+    suffixes = ("시행령", "시행규칙") if owner.level == "법률" else ("시행규칙",)
+    base = strip_abbreviation(owner.name)
+    if owner.level == "시행령":
+        base = base[: -len("시행령")].strip()
+    out = {}
+    for suffix in suffixes:
+        child = by_id.get(resolver.resolve(f"{base} {suffix}") or "")
+        if child:
+            out[child.key] = child.mst
+    return out
+
+
+def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope: str = "core",
+             owner_ids: Optional[List[str]] = None, force: bool = False, pause_seconds: float = 1.0,
+             deadline: Optional[float] = None, maintenance: Optional[Callable[[], Optional[str]]] = None,
+             get: Optional[Callable] = None, sleep: Callable[[float], None] = time.sleep,
+             clock: Callable[[], float] = time.monotonic, owners: Optional[List[Owner]] = None) -> Summary:
+    summary = Summary()
+    owners = owners if owners is not None else load_owners(database, scope)
+    if maintenance and maintenance():
+        summary.maintenance = True  # 점검 중에는 단계를 건너뛴다(8절)
+        return summary
+    resolver = build_resolver(owners)
+    by_id = {o.law_id: o for o in owners}
+    store = RelationStore(database)
+    wanted_kinds = set(kinds or KIND_LABELS)
+    registries: Dict[str, dict] = {}  # 법률 MST → lsStmd 등록부(행정규칙 일련번호→ID)
+
+    def call(fn, *args):
+        sleep(pause_seconds)
+        return fn(*args, get)
+
+    def hierarchy_registry(law: Owner):
+        if law.mst not in registries:
+            _, _, reg = hierarchy.parse_hierarchy(call(fetch.fetch_hierarchy, law.mst))
+            registries[law.mst] = reg
+            for name, law_id in reg["laws"]:
+                resolver.add(name, law_id)
+        return registries[law.mst]
+
+    for owner in owners:
+        if owner_ids and owner.law_id not in owner_ids:
+            continue
+        for kind in owner.kinds():
+            if kind not in wanted_kinds:
+                continue
+            if deadline is not None and clock() > deadline:
+                summary.stopped_early = True
+                return summary
+            target = f"relation:{kind}:{owner.key}"
+            depends_on = _dependents(owner, resolver, by_id)
+            if not force and not needs_rebuild(store.get(doc.doc_id(kind, owner.key)), owner.mst, depends_on):
+                summary.counts[kind]["unchanged"] += 1
+                continue
+            try:
+                new_doc = _build(database, kind, owner, depends_on, resolver, by_id, call, hierarchy_registry, summary)
+                verdict = store.write(new_doc, apply=apply, force=force)
+            except Exception as exc:  # noqa: BLE001 - 그 주인만 건너뛰고 옛 문서를 유지한다
+                logger.warning("관계 계산 실패 %s: %s: %s", target, type(exc).__name__, exc)
+                summary.failed_targets.append(target)
+                continue
+            summary.previews.append({"kind": kind, "owner": owner.name, "verdict": verdict,
+                                     "edges": new_doc["counts"]["edges"], "bytes": len(_size_json(new_doc))})
+            if verdict == "held":
+                summary.held_targets.append(target)
+            elif verdict == "write":
+                summary.counts[kind]["updated"] += 1
+            else:
+                summary.counts[kind]["unchanged"] += 1
+    return summary
+
+
+def _size_json(document: dict) -> bytes:
+    import json
+    return json.dumps(document, ensure_ascii=False).encode("utf-8")
+
+
+def _build(database, kind, owner, depends_on, resolver, by_id, call, hierarchy_registry, summary: Summary) -> dict:
+    skipped: Counter = Counter()
+    if kind == "hierarchy":
+        root, edges, reg = hierarchy.parse_hierarchy(call(fetch.fetch_hierarchy, owner.mst))
+        if root["law_id"] != owner.law_id:
+            raise ShapeError(f"체계도 최상위 법령ID 불일치: {root['law_id']} != {owner.law_id}")
+        for name, law_id in reg["laws"]:
+            resolver.add(name, law_id)
+        skipped.update(reg["skipped"])
+        dates = hierarchy.full_revision_dates(call(fetch.fetch_history, owner.law_id))
+        source = {"type": "openapi", "targets": ["lsStmd", "eflaw"], "mst": owner.mst, "depends_on": depends_on}
+        new_doc = doc.build_doc(kind, owner.doc_owner({"full_revision_dates": dates}), source, edges)
+    else:
+        parent = owner
+        if owner.level == "시행령":
+            base = strip_abbreviation(owner.name)[: -len("시행령")].strip()
+            parent = by_id.get(resolver.resolve(base) or "")
+        adrule_ids = hierarchy_registry(parent)["adrule_ids"] if parent else {}
+        data = call(fetch.fetch_delegated, owner.law_id)
+        edges, unresolved, cut = delegation.parse_delegated(data, resolver, adrule_ids)
+        skipped.update(cut)
+        pending = delegation.pending_adrule_serials(edges)
+        found = {}
+        if pending:  # 체계도 등록부에 없는 행정규칙은 DB adrule(doc_id=일련번호)에서 행정규칙ID 를 찾는다
+            for row in database["adrule"].find({"doc_id": {"$in": pending}}, {"doc_id": 1, "metadata.adrule_id": 1}):
+                adrule_id = (row.get("metadata") or {}).get("adrule_id")
+                if adrule_id:
+                    found[str(row["doc_id"])] = str(adrule_id)
+        adrule_unmapped = delegation.apply_adrule_ids(edges, found)
+        targets = ["lsDelegated"]
+        if owner.level == "법률":  # 결정 (c): thdCmp 는 법률 주인에게만 합친다
+            edges, more = delegation.merge_thdcmp(edges, call(fetch.fetch_thdcmp, owner.mst), owner.law_id, resolver)
+            unresolved += more
+            targets.append("thdCmp")
+        source = {"type": "openapi", "targets": targets, "mst": owner.mst, "depends_on": depends_on}
+        new_doc = doc.build_doc(kind, owner.doc_owner(), source, edges, unresolved=unresolved)
+        if adrule_unmapped:
+            new_doc["counts"]["adrule_unmapped"] = adrule_unmapped   # 우리 DB에 없는 행정규칙(키 없이 이름만)
+        if unresolved:
+            summary.unresolved.append(f"{kind}:{owner.key}")
+    if skipped:
+        new_doc["counts"]["skipped"] = dict(skipped)
+        summary.skipped.update(skipped)
+    return new_doc

@@ -142,6 +142,10 @@ done
 "$PYTHON" -u scripts/core/flows/refresh_current_status_flow.py 2>&1 | log
 REFRESH_EXIT_CODE=${PIPESTATUS[0]}
 
+# 법령 관계 정보 동기화(설정 relation_sync 기본 꺼짐 — 꺼져 있으면 아무 일도 하지 않는다). 실패해도 종료코드에 영향 없음.
+RELATION_JSON="$RESULT_DIR/relation.json"
+"$PYTHON" -u -m scripts.core.relations.daily --out "$RELATION_JSON" 2>&1 | log || true
+
 END_TIME=$(date +%s)
 DURATION=$(( (END_TIME - START_TIME) / 60 ))
 
@@ -157,7 +161,8 @@ if [ "${CRAWLER_DISCORD_SUMMARY:-1}" != "0" ]; then
         --date "$DATE_STR" \
         --target "roeum-crawler(daily)" \
         --exit-code "$EXIT_CODE" \
-        --refresh-exit-code "$REFRESH_EXIT_CODE" 2>&1 | log
+        --refresh-exit-code "$REFRESH_EXIT_CODE" \
+        --relation-json "$RELATION_JSON" 2>&1 | log
 fi
 
 # b2c 공개 법률 문서 페이지 갱신 요청. 실패해도 크롤링 결과에 영향 없음(stdout 은 로그로만, BATCH_RESULT 가 마지막 줄).

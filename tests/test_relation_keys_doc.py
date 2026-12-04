@@ -1,0 +1,90 @@
+from scripts.core.relations import doc, keys
+from scripts.core.relations.name_resolver import NameResolver
+from scripts.core.relations.sync_plan import decide_write, needs_rebuild
+
+
+def test_article_number_normalizes_api_forms():
+    assert keys.article_number("0011", "00") == "11"
+    assert keys.article_number("0076", "03") == "76.3"
+    assert keys.article_number("7", "2") == "7.2"
+    assert keys.article_number("별표7") == "별표7"
+    assert keys.article_number("") is None and keys.article_number("가") is None
+
+
+def test_parse_clause():
+    assert keys.parse_clause("제17조제1항제5호") == ("17", 1, 5)
+    assert keys.parse_clause("제12조") == ("12", None, None)
+    assert keys.parse_clause("제43조의2제1항") == ("43.2", 1, None)
+    assert keys.parse_clause("제37조제1항제2호의2") == ("37", 1, "2.2")
+    assert keys.parse_clause("") == (None, None, None)
+
+
+def test_key_builders():
+    assert keys.article_key("001872", "76.3") == "law:001872:76.3"
+    assert keys.article_key("001872", None) == "law:001872"
+    assert keys.lawname_key("민 법", "750") == "lawname:민법:750"
+    assert keys.adrule_key("22131") == "adrule:22131"
+
+
+def test_name_resolver_names_abbreviation_and_ambiguity():
+    r = NameResolver()
+    r.add_law("1", "남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률", ["남녀고용평등법"])
+    r.add_law("2", "근로기준법")
+    r.add_law("3", "근로기준법 시행령")
+    r.add_law("4", "가나법 ( 약칭: 다라법 )")
+    assert r.resolve("남녀고용평등과 일·가정 양립 지원에 관한 법률") == "1"
+    assert r.resolve("남녀고용평등법") == "1"
+    assert r.resolve("다라법") == "4" and r.resolve("가나법") == "4"
+    assert r.child_law_id("2", "시행령") == "3"
+    assert r.resolve("민법") is None
+    r.add("근로기준법", "999")
+    assert r.resolve("근로기준법") is None  # 둘 이상에 걸리면 해석하지 않음
+
+
+def test_resolver_version_is_order_independent():
+    a, b = NameResolver(), NameResolver()
+    a.add_law("1", "가법"); a.add_law("2", "나법")
+    b.add_law("2", "나법"); b.add_law("1", "가법")
+    assert a.version() == b.version()
+    b.add_law("3", "다법")
+    assert a.version() != b.version()
+
+
+def _edge(article, key):
+    return {"from": {"article": article, "paragraph": None, "item": None}, "to": {"key": key}, "type": "시행령",
+            "via": ["lsDelegated"], "line": ""}
+
+
+def test_build_doc_to_keys_hash_and_id():
+    owner = {"key": "law:1"}
+    e1, e2, e3 = _edge("1", "law:2:8"), _edge("2", "law:2:7"), _edge("3", "law:2:8")
+    first = doc.build_doc("delegation", owner, {"mst": "9"}, [e1, e2, e3], now="t")
+    second = doc.build_doc("delegation", owner, {"mst": "9"}, [e3, e1, e2], now="t2")
+    assert first["_id"] == "delegation:law:1"
+    assert first["to_keys"] == ["law:2:7", "law:2:8"]
+    assert first["edges_hash"] == second["edges_hash"]
+    assert first["counts"] == {"edges": 3, "unresolved": 0}
+
+
+def test_decide_write_unchanged_changed_and_hold():
+    owner = {"key": "law:1"}
+    src = {"mst": "9", "depends_on": {}}
+    edges = [_edge(str(i), f"law:2:{i}") for i in range(10)]
+    old = doc.build_doc("delegation", owner, src, edges, now="t")
+    assert decide_write(None, old) == "write"
+    assert decide_write(old, doc.build_doc("delegation", owner, src, list(reversed(edges)), now="t2")) == "unchanged"
+    more = doc.build_doc("delegation", owner, src, edges + [_edge("11", "law:2:11")])
+    assert decide_write(old, more) == "write"
+    shrunk = doc.build_doc("delegation", owner, src, edges[:4])
+    assert decide_write(old, shrunk) == "held"
+    assert decide_write(old, shrunk, force=True) == "write"
+
+
+def test_needs_rebuild_rules():
+    owner = {"key": "law:1"}
+    existing = doc.build_doc("delegation", owner, {"mst": "9", "depends_on": {"law:2": "5"}}, [])
+    assert not needs_rebuild(existing, "9", {"law:2": "5"})
+    assert needs_rebuild(existing, "10", {"law:2": "5"})        # 주인 판본 바뀜
+    assert needs_rebuild(existing, "9", {"law:2": "6"})         # 하위 법령 판본만 바뀜
+    assert needs_rebuild(None, "9", {})
+    assert needs_rebuild({**existing, "parser_version": 0}, "9", {"law:2": "5"})

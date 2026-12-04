@@ -121,6 +121,22 @@ class FakeCollection:
                 count += 1
         return _Result(modified_count=count)
 
+    def replace_one(self, filter_, doc, upsert=False):
+        for index, existing in enumerate(self.docs):
+            if _match(filter_, existing):
+                self.docs[index] = dict(doc)
+                return _Result(modified_count=1)
+        if upsert:
+            self.docs.append(dict(doc))
+            return _Result(upserted_id=doc.get("_id"))
+        return _Result()
+
+    def delete_one(self, filter_):
+        for index, existing in enumerate(self.docs):
+            if _match(filter_, existing):
+                del self.docs[index]
+                break
+
     def insert_one(self, doc):
         doc = dict(doc)
         doc.setdefault("_id", self._next_id)

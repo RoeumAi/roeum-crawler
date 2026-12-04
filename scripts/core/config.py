@@ -257,3 +257,20 @@ def get_all_scrapers() -> dict:
 def get_scraper_list() -> list:
     """스크래퍼 이름 목록"""
     return list(SCRAPERS.keys())
+
+
+# ============================================================================
+# 법령 관계 정보 동기화(scripts/core/relations) — 일일 단계 설정
+# ============================================================================
+
+@dataclass(frozen=True)
+class RelationSyncConfig:
+    """일일 실행 끝의 관계 동기화 단계. 기본 꺼짐: 운영 `law_relation` 컬렉션·색인을 만들고 첫 채우기를 검수한 뒤
+    별도 PR 에서 켠다(설계 10절 이행 순서)."""
+    enabled: bool = False
+    scope: str = "core"             # "core": 핵심 18건 | "all": 현행 법령 전체
+    pause_seconds: float = 1.0      # Open API 호출 사이 간격
+    time_budget_seconds: int = 20 * 60
+
+
+RELATION_SYNC = RelationSyncConfig()

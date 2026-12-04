@@ -1,0 +1,61 @@
+"""관계 문서 모양(설계 5-3)과 간선 해시. 순수 함수만 둔다."""
+import hashlib
+import json
+from datetime import datetime
+from typing import Dict, Iterable, List, Optional
+
+COLLECTION = "law_relation"
+INDEX_NAME = "idx_kind_to_keys_decided"
+INDEX_KEYS = [("kind", 1), ("to_keys", 1), ("owner.decided_at", -1)]
+
+KINDS = ("delegation", "hierarchy", "penalty", "case_citation")
+PARSER_VERSION = 1
+
+
+def doc_id(kind: str, owner_key: str) -> str:
+    return f"{kind}:{owner_key}"
+
+
+def _key_of(value) -> Optional[str]:
+    return value.get("key") if isinstance(value, dict) else None
+
+
+def collect_to_keys(edges: Iterable[dict]) -> List[str]:
+    """간선 대상 키를 중복 없이 정렬해 모은다(`to`와 체계도 `node`)."""
+    keys = set()
+    for edge in edges:
+        for key in (_key_of(edge.get("to")), edge.get("node")):
+            if key:
+                keys.add(key)
+    return sorted(keys)
+
+
+def edges_hash(edges: Iterable[dict]) -> str:
+    """정렬한 간선의 해시. 간선 순서와 무관하다."""
+    lines = sorted(json.dumps(edge, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for edge in edges)
+    return "sha256:" + hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def now_iso() -> str:
+    return datetime.now().isoformat()
+
+
+def build_doc(kind: str, owner: Dict, source: Dict, edges: List[dict], *, unresolved: int = 0,
+              now: Optional[str] = None, parser_version: int = PARSER_VERSION) -> Dict:
+    """관계 문서 한 개. `_id` = `{kind}:{owner.key}`."""
+    if kind not in KINDS:
+        raise ValueError(f"알 수 없는 관계 종류: {kind}")
+    stamp = now or now_iso()
+    ordered = sorted(edges, key=lambda e: json.dumps(e, ensure_ascii=False, sort_keys=True))
+    return {
+        "_id": doc_id(kind, owner["key"]),
+        "kind": kind,
+        "owner": owner,
+        "source": {**source, "fetched_at": stamp},
+        "parser_version": parser_version,
+        "edges": ordered,
+        "to_keys": collect_to_keys(ordered),
+        "counts": {"edges": len(ordered), "unresolved": unresolved},
+        "edges_hash": edges_hash(ordered),
+        "updated_at": stamp,
+    }

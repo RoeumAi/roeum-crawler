@@ -19,6 +19,7 @@ from scripts.utils.html_text import block_text
 from scripts.utils.logger_config import get_logger
 from scripts.core.database.section_chunks import save_section_chunks
 from scripts.core import provenance as prov
+from scripts.case.logic import screening
 logger = get_logger(__name__, scraper_type='case')
 
 def clean_spaces(text: str) -> str:
@@ -266,7 +267,7 @@ def save_case_chunks_to_mongodb(
     too_short = is_case_body_too_short(chunks)
     options = {"clear_search_exclusion": not too_short}
     if keyword_hit:
-        source_meta, keyword_options = keyword_case_meta(url, too_short, keyword_hit)
+        source_meta, keyword_options = keyword_case_meta(url, too_short, keyword_hit, chunks)
         options.update(keyword_options)
         extra_meta.update(source_meta)
     return save_section_chunks(
@@ -288,14 +289,26 @@ def is_case_body_too_short(chunks: list) -> bool:
         if c.get("title") not in NON_BODY_SECTIONS and not (c.get("metadata") or {}).get("is_metadata_only"))
 
 
-def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict) -> tuple[dict, dict]:
-    """키워드 보강분의 (모든 행 metadata, save_section_chunks 추가 인자): 출처 칸과 500자 미만 검색 제외."""
+def case_full_text(chunks: list) -> str:
+    """거르기 판정용 본문: 청크를 【제목】 머리말과 함께 원래 순서로 잇는다(【주문】 앞 당사자 영역을 찾으려고)."""
+    return "\n".join(f"【{c.get('title', '')}】\n{c.get('text', '')}" for c in chunks
+                    if not (c.get("metadata") or {}).get("is_metadata_only"))
+
+def screening_meta(keyword_hit: dict, chunks: list) -> dict:
+    """수집 뒤 거르기 판정 칸(`excluded` 등). 거르기 규칙이 없는 키워드는 비운다."""
+    rule = keyword_hit.get("screen_rule")
+    if not rule:
+        return {}
+    return screening.screen(rule, case_full_text(chunks), keyword_hit.get("screen_phrase") or "").metadata()
+
+def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict, chunks: list | None = None) -> tuple[dict, dict]:
+    """키워드 보강분의 (모든 행 metadata, save_section_chunks 추가 인자): 출처 칸·거르기 판정·500자 미만 검색 제외."""
     source = prov.provenance(
         source_id="lawgokr-prec", source_name="국가법령정보센터 (판례)", source_url=url,
         method=prov.OPENAPI_LIST_HTML_DETAIL, query=keyword_hit.get("acquisition_query"),
         data_provider=keyword_hit.get("data_provider"))
     always, insert_only = prov.split_insert_only(source)
-    meta = {**always, **prov.search_exclusion_meta(too_short)}
+    meta = {**always, **screening_meta(keyword_hit, chunks or []), **prov.search_exclusion_meta(too_short)}
     return meta, {"insert_only_meta": insert_only, "refresh_meta": meta}
 
 

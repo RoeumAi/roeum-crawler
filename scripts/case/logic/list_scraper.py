@@ -73,7 +73,7 @@ def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get
     시간 예산(should_stop)을 넘기면 다음 쪽을 받지 않고 그때까지 모은 것만 돌려준다.
     """
     items, seen = [], set(known_urls)
-    rejected = {"provider": set(), "non_labor": set()}
+    rejected = {"provider": set(), "public_discipline": set(), "non_labor": set()}
     for index, (word, mode) in enumerate(keywords.keyword_searches()):
         if should_stop():
             break
@@ -84,7 +84,7 @@ def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get
             record_failure(f"list-keyword:{mode}:{word}:{page}", exc)
 
         try:
-            for row in search("prec", {"query": word, "search": mode}, max_pages=max_pages_arg, get=get,
+            for row in search("prec", {"query": word, "search": mode, **keywords.LIST_PARAMS}, max_pages=max_pages_arg, get=get,
                               on_page_error=page_error, pause_seconds=pause_seconds, should_stop=should_stop):
                 item = _item(row)
                 if not item or item["url"] in seen:
@@ -96,6 +96,9 @@ def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get
                 seen.add(item["url"])
                 item["acquisition_query"] = keywords.search_label(word, mode)
                 item["data_provider"] = str(row.get("데이터출처명") or "").strip()
+                rule = keywords.screen_rule(word, mode)
+                if rule:
+                    item["screen_rule"], item["screen_phrase"] = rule, word
                 items.append(item)
         except Exception as e:  # noqa: BLE001 - 검색어 하나 실패는 기록하고 나머지를 모은다
             logger.warning(f"판례 키워드 목록 실패({word}): {e}")
@@ -103,7 +106,7 @@ def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get
     if should_stop():
         logger.warning("판례 키워드 목록: 시간 예산을 넘겨 남은 검색·쪽은 이번 목록에서 뺍니다")
     logger.info(f"판례 키워드 보강 {len(items)}건 (제외: 원 제공처 {len(rejected['provider'])} · "
-                f"비노동 사건명 {len(rejected['non_labor'])})")
+                f"공무원·교원 징계 {len(rejected['public_discipline'])} · 비노동 사건명 {len(rejected['non_labor'])})")
     return items
 
 

@@ -310,6 +310,8 @@ def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict, chunks: list
     always, insert_only = prov.split_insert_only(source)
     meta = {**always, **screening_meta(keyword_hit, chunks or []), **prov.search_exclusion_meta(too_short)}
     options = {"insert_only_meta": insert_only, "refresh_meta": meta}
+    if meta.get("excluded") is True and meta.get("is_searchable") is False:
+        options["keep_not_searchable"] = True  # 본문이 충분해져 body_missing 을 풀어도 거르기 제외는 유지
     if meta.get("excluded") is False:
         # 이전 판정이 '제외'였다면 남은 사유·검색 제외를 푼다(본문이 짧으면 body_missing 이 is_searchable 을 계속 막는다).
         options["clear_stale_fields"] = ("excluded_reason",) if too_short else ("excluded_reason", "is_searchable")

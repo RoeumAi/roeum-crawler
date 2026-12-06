@@ -182,6 +182,15 @@ class SaveTest(unittest.TestCase):
             self.assertEqual((m["excluded"], m["body_missing"], m["is_searchable"]), (False, True, False))
             self.assertNotIn("excluded_reason", m)
 
+    def test_excluded_case_keeps_not_searchable_when_the_short_body_mark_is_cleared(self):
+        db = run(page(body=body("피고 갑")), url=self.hit("B"))[1]  # 본문 짧음 → body_missing
+        self.assertTrue(all(d["metadata"]["body_missing"] for d in db["case"].docs))
+        db = run(page(body=self.long("피고 갑")), db=db, url=self.hit("B"))[1]  # 본문 충분하지만 거르기 제외
+        for d in db["case"].docs:
+            m = d["metadata"]
+            self.assertEqual((m["excluded"], m["is_searchable"]), (True, False))
+            self.assertNotIn("body_missing", m)
+
 
 if __name__ == "__main__":
     unittest.main()

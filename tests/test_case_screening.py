@@ -1,0 +1,203 @@
+"""판례 키워드 수집 뒤 거르기(roeum-work#82): 순수 판정 함수와 키워드 경로의 저장 칸."""
+import unittest
+from unittest.mock import patch
+
+from scripts.case.logic import keywords, list_scraper, screened_out, screening
+from tests.test_case_keywords import fake_get, row
+from tests.fakes import FakeDB
+from tests.test_case_save_characterization import page, run, URL
+
+
+def body(parties="", order="상고를 기각한다", extra=""):
+    return f"<h4>【원고, 상고인】</h4><p>{parties}</p><h4>【주문】</h4><p>{order}</p><h4>【이유】</h4><p>{extra}</p>"
+
+
+class StripTagsTest(unittest.TestCase):
+    def test_removes_tags_and_turns_br_into_line_break(self):
+        self.assertEqual(screening.strip_tags("가<br/>나<BR>다<b>라</b>"), "가\n나\n다라")
+
+
+class PartyRuleTest(unittest.TestCase):
+    def test_keeps_when_workers_comp_service_is_a_party_before_the_order(self):
+        text = "【판시사항】 요약 【원고】 갑 【피고】 근로복지공단 【주문】 기각 【이유】 본문"
+        v = screening.screen("A", text)
+        self.assertEqual((v.excluded, v.score, v.reason), (False, 1, None))
+
+    def test_excludes_other_insurers_and_corporations(self):
+        v = screening.screen("A", "【원고】 갑 【피고】 국민건강보험공단 【주문】 기각 【이유】 근로복지공단 언급")
+        self.assertEqual((v.excluded, v.reason), (True, screening.REASON_NOT_PARTY))
+
+    def test_summary_before_the_party_block_does_not_count(self):
+        self.assertTrue(screening.screen("A", "【판시사항】 근로복지공단 【원고】 갑 【피고】 인사혁신처장 【주문】 기각").excluded)
+
+    def test_html_in_party_area_is_removed_first(self):
+        self.assertFalse(screening.screen("A", "【피고】 <span>근로복지공단</span> 【주문】 기각").excluded)
+        self.assertFalse(screening.screen("A", "【피고】 근로<b>복지</b>공단<br/>【주문】 기각").excluded)
+
+    def test_without_an_order_only_the_first_1000_chars_count(self):
+        self.assertFalse(screening.screen("A", "가" * 900 + "근로복지공단").excluded)
+        self.assertTrue(screening.screen("A", "가" * 1000 + "근로복지공단").excluded)
+
+
+class BodyWordsRuleTest(unittest.TestCase):
+    def test_total_of_words_decides_with_the_start_value_three(self):
+        self.assertTrue(screening.screen("B", "피고인 근로자 입사").excluded)
+        v = screening.screen("B", "피고인 근로자 입사 퇴직")
+        self.assertEqual((v.excluded, v.score, v.threshold), (False, 3, 3))
+
+    def test_each_listed_word_counts(self):
+        self.assertEqual(screening.count_labor_words(" ".join(screening.LABOR_WORDS)), len(screening.LABOR_WORDS))
+
+    def test_threshold_is_a_setting(self):
+        with patch.object(screening, "LABOR_WORDS_MIN_TOTAL", 5):
+            self.assertTrue(screening.screen("B", "근로자 입사 퇴직").excluded)
+
+    def test_tags_do_not_split_words(self):
+        self.assertFalse(screening.screen("B", "근<b>로</b>자 근로자<br/>입사").excluded)
+
+
+class PhraseRuleTest(unittest.TestCase):
+    def test_spaces_are_removed_and_two_mentions_are_needed(self):
+        self.assertTrue(screening.screen("phrase", "직장 내 괴롭힘이 있었다", "직장 내 괴롭힘").excluded)
+        v = screening.screen("phrase", "직장 내\n괴롭힘 그리고 직 장내괴롭힘", "직장 내 괴롭힘")
+        self.assertEqual((v.excluded, v.score, v.rule), (False, 2, "phrase:직장내괴롭힘"))
+
+    def test_harassment_and_sexual_harassment_are_counted_separately(self):
+        text = "직장 내 괴롭힘 직장 내 괴롭힘 직장 내 성희롱"
+        self.assertFalse(screening.screen("phrase", text, "직장 내 괴롭힘").excluded)
+        self.assertTrue(screening.screen("phrase", text, "직장 내 성희롱").excluded)
+
+
+class VerdictRecordTest(unittest.TestCase):
+    def test_record_carries_rule_score_threshold_and_reason(self):
+        out = screening.screen("B", "없음").record()
+        self.assertEqual(out, {"rule": "B", "score": 0, "threshold": 3, "reason": screening.REASON_LABOR_WORDS})
+        self.assertIsNone(screening.screen("B", "근로자 입사 퇴직").record()["reason"])
+
+    def test_unknown_rule_is_an_error(self):
+        with self.assertRaises(ValueError):
+            screening.screen("Z", "x")
+
+
+class KeywordRulesTest(unittest.TestCase):
+    def test_priority_keywords_and_screen_marks(self):
+        names = keywords.CASE_NAME_KEYWORDS
+        for word in ("해고", "재심판정", "전보", "단체교섭", "요양", "장해", "구직급여", "위치정보"):
+            self.assertIn(word, names)
+        for word in ("부당해고", "최저임금법위반", "근로자퇴직급여보장법위반"):  # 다른 검색어에 포함됨
+            self.assertNotIn(word, names)
+        self.assertEqual(keywords.screen_rule("요양", 1), "A")
+        self.assertEqual(keywords.screen_rule("영업비밀", 1), "B")
+        self.assertEqual(keywords.screen_rule("직장 내 성희롱", 2), "phrase")
+        self.assertIsNone(keywords.screen_rule("해고", 1))
+        for key in keywords.SCREEN_RULES:
+            self.assertIn(key, keywords.keyword_searches())
+
+    def test_public_servant_and_teacher_discipline_is_rejected(self):
+        for name in ("해임처분취소", "파면처분취소", "견책처분취소", "감봉처분취소", "교원소청심사위원회결정취소"):
+            self.assertEqual(keywords.rejection_reason(row("1", name)), "public_discipline", name)
+        self.assertIsNone(keywords.rejection_reason(row("1", "징계해고무효확인")))
+        for name in ("감봉징계무효확인", "견책징계무효확인", "해임무효확인", "해임처분 무효확인 등"):  # 사기업 사건은 받는다
+            self.assertIsNone(keywords.rejection_reason(row("1", name)), name)
+
+    def test_searches_ask_the_api_for_court_judgments_only(self):
+        seen = []
+
+        def get(url, params=None, timeout=None, **_):
+            seen.append(params)
+            return fake_get({})(url, params=params)
+
+        list_scraper.collect_keyword_items(set(), get=get, pause_seconds=0, should_stop=lambda: len(seen) >= 3)
+        self.assertTrue(seen and all(p["datSrcNm"] == "대법원" for p in seen))
+
+    def test_list_items_carry_the_screen_rule(self):
+        get = fake_get({("요양", 1): [row("1", "요양불승인처분취소")], ("직장 내 성희롱", 2): [row("2", "손해배상(기)")],
+                        ("해고", 1): [row("3")]})
+        items = {i["url"].rsplit("=", 1)[1]: i for i in list_scraper.collect_keyword_items(set(), get=get, pause_seconds=0)}
+        self.assertEqual(items["1"]["screens"], [{"rule": "A", "phrase": "요양"}])
+        self.assertEqual(items["2"]["screens"], [{"rule": "phrase", "phrase": "직장 내 성희롱"}])
+        self.assertEqual(items["3"]["screens"], [])
+
+    def test_a_case_found_by_several_searches_keeps_every_screening_alternative(self):
+        get = fake_get({("직장 내 괴롭힘", 2): [row("1", "손해배상(기)")], ("직장 내 성희롱", 2): [row("1", "손해배상(기)")],
+                        ("영업비밀", 1): [row("2", "영업비밀침해")], ("개인정보", 1): [row("2", "영업비밀침해")],
+                        ("해고", 1): [row("3", "해고무효확인")], ("개인정보", 1): [row("2", "영업비밀침해"), row("3", "해고무효확인")]})
+        items = {i["url"].rsplit("=", 1)[1]: i for i in list_scraper.collect_keyword_items(set(), get=get, pause_seconds=0)}
+        self.assertEqual([s["phrase"] for s in items["1"]["screens"]], ["직장 내 괴롭힘", "직장 내 성희롱"])
+        self.assertEqual(items["3"]["screens"], [])  # 규칙 없는 검색어로도 잡힌 건 거르지 않는다
+
+    def test_workplace_abuse_case_names_are_not_rejected_as_sexual_violence(self):
+        self.assertIsNone(keywords.rejection_reason(row("1", "성폭력범죄의처벌등에관한특례법위반(업무상위력등에의한추행)")))
+        self.assertEqual(keywords.rejection_reason(row("1", "성폭력범죄의처벌등에관한특례법위반(강간)")), "non_labor")
+
+
+class SaveTest(unittest.TestCase):
+    def hit(self, rule, phrase=""):
+        item = {"url": URL, "name": "x", "acquisition_query": "prec:query=x", "data_provider": "대법원"}
+        return {**item, "screens": [{"rule": rule, "phrase": phrase}]} if rule else item
+
+    def long(self, parties):
+        return body(parties, extra="가" * 600)
+
+    def test_excluded_case_is_not_stored_but_leaves_a_light_record(self):
+        result, db = run(page(body=self.long("피고 국민건강보험공단")), url=self.hit("A", "요양"))
+        self.assertEqual(db["case"].docs, [])
+        self.assertEqual((result["status"], result["action"]), ("success", "no_change"))
+        (rec,) = db[screened_out.COLLECTION].docs
+        self.assertEqual((rec["doc_id"], rec["keyword"], rec["rule"], rec["score"], rec["threshold"], rec["reason"]),
+                         ("900", "요양", "A", 0, 1, "not_workers_comp_party"))
+        self.assertEqual(rec["acquisition_query"], "prec:query=x")
+        self.assertTrue(rec["screened_at"].endswith("+09:00"))
+        self.assertNotIn("content", rec)
+
+    def test_record_is_overwritten_not_duplicated(self):
+        _, db = run(page(body=self.long("피고 갑")), url=self.hit("B"))
+        _, db = run(page(body=self.long("피고 갑")), db=db, url=self.hit("B"))
+        self.assertEqual(len(db[screened_out.COLLECTION].docs), 1)
+
+    def test_kept_case_is_stored_without_any_screening_fields(self):
+        result, db = run(page(body=self.long("피고 근로복지공단")), url=self.hit("A", "요양"))
+        self.assertEqual(result["action"], "insert")
+        self.assertTrue(db["case"].docs and db[screened_out.COLLECTION].docs == [])
+        for d in db["case"].docs:
+            self.assertFalse({"excluded", "excluded_reason", "screen_rule", "screen_score"} & set(d["metadata"]))
+            self.assertNotIn("is_searchable", d["metadata"])
+
+    def test_keywords_without_a_rule_are_stored(self):
+        _, db = run(page(body=self.long("피고 갑")), url=self.hit(None))
+        self.assertTrue(db["case"].docs and db[screened_out.COLLECTION].docs == [])
+
+    def test_any_passing_alternative_keeps_the_case(self):
+        text = "직장 내 괴롭힘 직장 내 성희롱 직장 내 성희롱"
+        hit = {**self.hit(None), "screens": [{"rule": "phrase", "phrase": "직장 내 괴롭힘"},
+                                             {"rule": "phrase", "phrase": "직장 내 성희롱"}]}
+        _, db = run(page(body=body(text, extra="가" * 600)), url=hit)
+        self.assertTrue(db["case"].docs and db[screened_out.COLLECTION].docs == [])
+
+    def test_metadata_only_result_is_not_screened_or_recorded(self):
+        result, db = run(page(body="<p>본문 없음</p>"), url=self.hit("B"))
+        self.assertEqual(db[screened_out.COLLECTION].docs, [])
+
+    def test_failed_record_save_is_a_failure(self):
+        with patch.object(screened_out, "save", return_value=False):
+            result, db = run(page(body=self.long("피고 갑")), url=self.hit("B"))
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(db["case"].docs, [])
+
+
+class ScreenedOutStoreTest(unittest.TestCase):
+    def test_load_ids_returns_recorded_ids_and_survives_a_read_failure(self):
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.append({"doc_id": "5"})
+        self.assertEqual(screened_out.load_ids(db), {"5"})
+        with patch("scripts.core.database.mongo_client.get_mongo_db", side_effect=RuntimeError("down")):
+            self.assertEqual(screened_out.load_ids(), set())
+
+    def test_listing_skips_recorded_ids_and_counts_them_as_known(self):
+        get = fake_get({("해고", 1): [row("1"), row("2")]})
+        items = list_scraper.collect_keyword_items(set(), get=get, pause_seconds=0, skip_ids={"1"})
+        self.assertEqual([i["url"].rsplit("=", 1)[1] for i in items], ["2"])
+
+
+if __name__ == "__main__":
+    unittest.main()

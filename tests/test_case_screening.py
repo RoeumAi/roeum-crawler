@@ -73,12 +73,12 @@ class VerdictMetadataTest(unittest.TestCase):
         self.assertEqual(kept, {"excluded": False, "screen_rule": "B", "screen_score": 3, "screen_threshold": 3})
         out = screening.screen("B", "없음").metadata()
         self.assertEqual((out["excluded"], out["excluded_reason"]), (True, screening.REASON_LABOR_WORDS))
-        self.assertNotIn("is_searchable", out)
+        self.assertIs(out["is_searchable"], False)
+        self.assertNotIn("is_searchable", kept)
 
     def test_not_searchable_is_one_switch(self):
-        with patch.object(screening, "EXCLUDED_ALSO_NOT_SEARCHABLE", True):
-            self.assertIs(screening.screen("B", "없음").metadata()["is_searchable"], False)
-            self.assertNotIn("is_searchable", screening.screen("B", "근로자 입사 퇴직").metadata())
+        with patch.object(screening, "EXCLUDED_ALSO_NOT_SEARCHABLE", False):
+            self.assertNotIn("is_searchable", screening.screen("B", "없음").metadata())
 
     def test_unknown_rule_is_an_error(self):
         with self.assertRaises(ValueError):
@@ -139,21 +139,24 @@ class SaveTest(unittest.TestCase):
             m = d["metadata"]
             self.assertEqual((m["excluded"], m["excluded_reason"], m["screen_rule"], m["screen_score"]),
                              (True, "not_workers_comp_party", "A", 0))
-            self.assertNotIn("is_searchable", m)
+            self.assertIs(m["is_searchable"], False)
 
     def test_kept_case_is_marked_not_excluded(self):
         _, db = run(page(body=self.long("피고 근로복지공단")), url=self.hit("A", "요양"))
         self.assertTrue(all(d["metadata"]["excluded"] is False and "excluded_reason" not in d["metadata"]
-                            for d in db["case"].docs))
+                            and "is_searchable" not in d["metadata"] for d in db["case"].docs))
 
     def test_keywords_without_a_rule_get_no_screen_fields(self):
         _, db = run(page(body=self.long("피고 갑")), url=self.hit(None))
         self.assertTrue(all("excluded" not in d["metadata"] for d in db["case"].docs))
 
-    def test_not_searchable_switch_reaches_the_rows(self):
-        with patch.object(screening, "EXCLUDED_ALSO_NOT_SEARCHABLE", True):
-            _, db = run(page(body=self.long("피고 갑")), url=self.hit("B"))
+    def test_excluded_rows_are_not_searchable_and_the_switch_turns_it_off(self):
+        _, db = run(page(body=self.long("피고 갑")), url=self.hit("B"))
         self.assertTrue(all(d["metadata"]["excluded"] and d["metadata"]["is_searchable"] is False
+                            for d in db["case"].docs))
+        with patch.object(screening, "EXCLUDED_ALSO_NOT_SEARCHABLE", False):
+            _, db = run(page(body=self.long("피고 갑")), url=self.hit("B"))
+        self.assertTrue(all(d["metadata"]["excluded"] and "is_searchable" not in d["metadata"]
                             for d in db["case"].docs))
 
 

@@ -21,9 +21,10 @@ LABOR_WORDS = ("근로자", "근로계약", "취업규칙", "입사", "퇴사", 
 LABOR_WORDS_MIN_TOTAL = 3
 PHRASE_MIN_COUNT = 2
 
-# 제외 표시를 검색(임베딩) 대상에서도 뺄지. AI 영역(형준 님) 확인 전이라 기본은 표시만 한다.
-# True 로 바꾸면 제외 문서의 모든 행에 `is_searchable=false` 도 함께 넣는다.
-EXCLUDED_ALSO_NOT_SEARCHABLE = False
+# 제외 표시를 검색 대상에서도 뺄지(사용자 결정 12-06: 뺀다). True 면 제외 문서의 모든 행에 `is_searchable=false` 도
+# 함께 넣는다(본문 없는 판례의 `body_missing` 과 같은 구조). 오래가는 표시는 `excluded` 이다 — 임베딩 뒤 retag 가
+# `is_searchable` 을 다시 true 로 올릴 수 있어(chat_generation scripts/retag_searchable.py) AI 쪽이 `excluded` 를 봐야 한다.
+EXCLUDED_ALSO_NOT_SEARCHABLE = True
 
 REASON_NOT_PARTY = "not_workers_comp_party"
 REASON_LABOR_WORDS = "labor_terms_below_threshold"

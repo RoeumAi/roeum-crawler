@@ -130,9 +130,10 @@ class KeywordListTest(unittest.TestCase):
 
     def test_fetch_urls_appends_keyword_items(self):
         with patch.object(list_scraper, "collect_items", return_value=[{"url": "a"}]), \
-             patch.object(list_scraper, "collect_keyword_items", return_value=[{"url": "b"}]) as kw:
+             patch.object(list_scraper, "collect_keyword_items", return_value=[{"url": "b"}]) as kw, \
+             patch.object(list_scraper.screened_out, "load_ids", return_value={"9"}):
             self.assertEqual(asyncio.run(list_scraper.fetch_urls("", 1)), [{"url": "a"}, {"url": "b"}])
-        kw.assert_called_once_with({"a"}, 1)
+        kw.assert_called_once_with({"a"}, 1, skip_ids={"9"})
 
 
 HIT = {"url": URL, "name": "임금", "acquisition_query": "prec:query=임금", "data_provider": "대법원"}

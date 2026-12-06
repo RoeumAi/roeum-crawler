@@ -53,8 +53,7 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
                         url: str, chunks: list, *, hash_skip: bool = False,
                         extra_chunk_meta: dict | None = None,
                         include_unflagged_rows: bool = False, insert_only_meta: dict | None = None,
-                        clear_search_exclusion: bool = False, refresh_meta: dict | None = None,
-                        clear_stale_fields: tuple = (), keep_not_searchable: bool = False) -> bool:
+                        clear_search_exclusion: bool = False, refresh_meta: dict | None = None) -> bool:
     """섹션별로 upsert 한다. 옵션을 주지 않으면 헌재·법제처·행정심판이 쓰던 동작 그대로다.
 
     hash_skip: 저장된 행의 content_hash 가 같으면 본문은 다시 쓰지 않고 제목·부제·last_check_at 만 갱신한다(판례).
@@ -65,10 +64,6 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
         body_missing·is_searchable 을 지운다. 표시가 없는 행의 is_searchable 은 임베딩 작업이 쓴 값이라 두고 본다.
     refresh_meta: hash_skip 으로 본문을 다시 쓰지 않는 행에도 갱신할 metadata 값(출처·검색 제외 칸).
         한 문서 안에서 행마다 출처·제외 표시가 달라지지 않게 한다.
-    keep_not_searchable: True 면 clear_search_exclusion 이 body_missing 만 지우고 is_searchable 은 둔다(거르기 판정이 제외라서
-        이번 저장에서 is_searchable=false 를 새로 썼을 때).
-    clear_stale_fields: 모든 조각이 저장된 뒤, 옛 거르기 판정이 남긴 `excluded_reason` 이 있는 행에서 지울 metadata 칸
-        (이번 판정이 '남김'일 때 `excluded_reason`·`is_searchable` 을 지워 다시 검색 대상이 되게 한다).
     """
     try:
         from scripts.core.database.mongo_client import get_mongo_db
@@ -166,17 +161,9 @@ def save_section_chunks(collection_name: str, doc_id: str, doc_title: str, doc_s
             # 일부라도 못 쓰면 옛 짧은 행이 남으므로, 전부 저장된 뒤에만 제외 표시를 푼다.
             try:
                 collection.update_many({"doc_id": doc_id, f"metadata.{BODY_MISSING_FIELD}": True},
-                                       {"$unset": {f"metadata.{k}": "" for k in SEARCH_EXCLUSION_FIELDS
-                                                   if not (keep_not_searchable and k == "is_searchable")}})
+                                       {"$unset": {f"metadata.{k}": "" for k in SEARCH_EXCLUSION_FIELDS}})
             except Exception as e:  # noqa: BLE001 - 해제 못 하면 실패로 돌려 다음 실행에서 다시 저장한다
                 logger.error(f"{doc_id}: 검색 제외 해제 실패: {e}")
-                failed += 1
-        if failed == 0 and current_keys and clear_stale_fields:
-            try:
-                collection.update_many({"doc_id": doc_id, "metadata.excluded_reason": {"$exists": True}},
-                                       {"$unset": {f"metadata.{k}": "" for k in clear_stale_fields}})
-            except Exception as e:  # noqa: BLE001 - 못 지우면 실패로 돌려 다음 실행에서 다시 저장한다
-                logger.error(f"{doc_id}: 옛 제외 표시 해제 실패: {e}")
                 failed += 1
         if failed:
             mark_doc_save_incomplete(collection, doc_id)

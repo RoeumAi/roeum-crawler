@@ -2,8 +2,9 @@
 import unittest
 from unittest.mock import patch
 
-from scripts.case.logic import keywords, list_scraper, screening
+from scripts.case.logic import keywords, list_scraper, screened_out, screening
 from tests.test_case_keywords import fake_get, row
+from tests.fakes import FakeDB
 from tests.test_case_save_characterization import page, run, URL
 
 
@@ -67,18 +68,11 @@ class PhraseRuleTest(unittest.TestCase):
         self.assertTrue(screening.screen("phrase", text, "직장 내 성희롱").excluded)
 
 
-class VerdictMetadataTest(unittest.TestCase):
-    def test_kept_has_no_reason_and_excluded_has(self):
-        kept = screening.screen("B", "근로자 입사 퇴직").metadata()
-        self.assertEqual(kept, {"excluded": False, "screen_rule": "B", "screen_score": 3, "screen_threshold": 3})
-        out = screening.screen("B", "없음").metadata()
-        self.assertEqual((out["excluded"], out["excluded_reason"]), (True, screening.REASON_LABOR_WORDS))
-        self.assertIs(out["is_searchable"], False)
-        self.assertNotIn("is_searchable", kept)
-
-    def test_not_searchable_is_one_switch(self):
-        with patch.object(screening, "EXCLUDED_ALSO_NOT_SEARCHABLE", False):
-            self.assertNotIn("is_searchable", screening.screen("B", "없음").metadata())
+class VerdictRecordTest(unittest.TestCase):
+    def test_record_carries_rule_score_threshold_and_reason(self):
+        out = screening.screen("B", "없음").record()
+        self.assertEqual(out, {"rule": "B", "score": 0, "threshold": 3, "reason": screening.REASON_LABOR_WORDS})
+        self.assertIsNone(screening.screen("B", "근로자 입사 퇴직").record()["reason"])
 
     def test_unknown_rule_is_an_error(self):
         with self.assertRaises(ValueError):
@@ -133,63 +127,53 @@ class SaveTest(unittest.TestCase):
     def long(self, parties):
         return body(parties, extra="가" * 600)
 
-    def test_excluded_case_is_still_saved_with_the_mark_on_every_row(self):
-        _, db = run(page(body=self.long("피고 국민건강보험공단")), url=self.hit("A", "요양"))
-        docs = db["case"].docs
-        self.assertTrue(docs)
-        for d in docs:
-            m = d["metadata"]
-            self.assertEqual((m["excluded"], m["excluded_reason"], m["screen_rule"], m["screen_score"]),
-                             (True, "not_workers_comp_party", "A", 0))
-            self.assertIs(m["is_searchable"], False)
+    def test_excluded_case_is_not_stored_but_leaves_a_light_record(self):
+        result, db = run(page(body=self.long("피고 국민건강보험공단")), url=self.hit("A", "요양"))
+        self.assertEqual(db["case"].docs, [])
+        self.assertEqual((result["status"], result["action"]), ("success", "no_change"))
+        (rec,) = db[screened_out.COLLECTION].docs
+        self.assertEqual((rec["doc_id"], rec["keyword"], rec["rule"], rec["score"], rec["threshold"], rec["reason"]),
+                         ("900", "요양", "A", 0, 1, "not_workers_comp_party"))
+        self.assertEqual(rec["acquisition_query"], "prec:query=x")
+        self.assertTrue(rec["screened_at"].endswith("+09:00"))
+        self.assertNotIn("content", rec)
 
-    def test_kept_case_is_marked_not_excluded(self):
-        _, db = run(page(body=self.long("피고 근로복지공단")), url=self.hit("A", "요양"))
-        self.assertTrue(all(d["metadata"]["excluded"] is False and "excluded_reason" not in d["metadata"]
-                            and "is_searchable" not in d["metadata"] for d in db["case"].docs))
-
-    def test_keywords_without_a_rule_get_no_screen_fields(self):
-        _, db = run(page(body=self.long("피고 갑")), url=self.hit(None))
-        self.assertTrue(all("excluded" not in d["metadata"] for d in db["case"].docs))
-
-    def test_excluded_rows_are_not_searchable_and_the_switch_turns_it_off(self):
+    def test_record_is_overwritten_not_duplicated(self):
         _, db = run(page(body=self.long("피고 갑")), url=self.hit("B"))
-        self.assertTrue(all(d["metadata"]["excluded"] and d["metadata"]["is_searchable"] is False
-                            for d in db["case"].docs))
-        with patch.object(screening, "EXCLUDED_ALSO_NOT_SEARCHABLE", False):
-            _, db = run(page(body=self.long("피고 갑")), url=self.hit("B"))
-        self.assertTrue(all(d["metadata"]["excluded"] and "is_searchable" not in d["metadata"]
-                            for d in db["case"].docs))
+        _, db = run(page(body=self.long("피고 갑")), db=db, url=self.hit("B"))
+        self.assertEqual(len(db[screened_out.COLLECTION].docs), 1)
 
-    def test_rescreening_that_now_passes_clears_the_old_exclusion(self):
-        db = run(page(body=self.long("피고 갑")), url=self.hit("B"))[1]
-        self.assertTrue(all(d["metadata"]["is_searchable"] is False for d in db["case"].docs))
-        with patch.object(screening, "LABOR_WORDS_MIN_TOTAL", 0):
-            db = run(page(body=self.long("피고 갑")), db=db, url=self.hit("B"))[1]
+    def test_kept_case_is_stored_without_any_screening_fields(self):
+        result, db = run(page(body=self.long("피고 근로복지공단")), url=self.hit("A", "요양"))
+        self.assertEqual(result["action"], "insert")
+        self.assertTrue(db["case"].docs and db[screened_out.COLLECTION].docs == [])
         for d in db["case"].docs:
-            m = d["metadata"]
-            self.assertEqual(m["excluded"], False)
-            self.assertNotIn("excluded_reason", m)
-            self.assertNotIn("is_searchable", m)
+            self.assertFalse({"excluded", "excluded_reason", "screen_rule", "screen_score"} & set(d["metadata"]))
+            self.assertNotIn("is_searchable", d["metadata"])
 
-    def test_rescreening_keeps_the_body_length_exclusion(self):
-        short = body("피고 갑")
-        db = run(page(body=short), url=self.hit("B"))[1]
-        with patch.object(screening, "LABOR_WORDS_MIN_TOTAL", 0):
-            db = run(page(body=short), db=db, url=self.hit("B"))[1]
-        for d in db["case"].docs:
-            m = d["metadata"]
-            self.assertEqual((m["excluded"], m["body_missing"], m["is_searchable"]), (False, True, False))
-            self.assertNotIn("excluded_reason", m)
+    def test_keywords_without_a_rule_are_stored(self):
+        _, db = run(page(body=self.long("피고 갑")), url=self.hit(None))
+        self.assertTrue(db["case"].docs and db[screened_out.COLLECTION].docs == [])
 
-    def test_excluded_case_keeps_not_searchable_when_the_short_body_mark_is_cleared(self):
-        db = run(page(body=body("피고 갑")), url=self.hit("B"))[1]  # 본문 짧음 → body_missing
-        self.assertTrue(all(d["metadata"]["body_missing"] for d in db["case"].docs))
-        db = run(page(body=self.long("피고 갑")), db=db, url=self.hit("B"))[1]  # 본문 충분하지만 거르기 제외
-        for d in db["case"].docs:
-            m = d["metadata"]
-            self.assertEqual((m["excluded"], m["is_searchable"]), (True, False))
-            self.assertNotIn("body_missing", m)
+    def test_failed_record_save_is_a_failure(self):
+        with patch.object(screened_out, "save", return_value=False):
+            result, db = run(page(body=self.long("피고 갑")), url=self.hit("B"))
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(db["case"].docs, [])
+
+
+class ScreenedOutStoreTest(unittest.TestCase):
+    def test_load_ids_returns_recorded_ids_and_survives_a_read_failure(self):
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.append({"doc_id": "5"})
+        self.assertEqual(screened_out.load_ids(db), {"5"})
+        with patch("scripts.core.database.mongo_client.get_mongo_db", side_effect=RuntimeError("down")):
+            self.assertEqual(screened_out.load_ids(), set())
+
+    def test_listing_skips_recorded_ids_and_counts_them_as_known(self):
+        get = fake_get({("해고", 1): [row("1"), row("2")]})
+        items = list_scraper.collect_keyword_items(set(), get=get, pause_seconds=0, skip_ids={"1"})
+        self.assertEqual([i["url"].rsplit("=", 1)[1] for i in items], ["2"])
 
 
 if __name__ == "__main__":

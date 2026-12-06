@@ -19,7 +19,7 @@ from scripts.utils.html_text import block_text
 from scripts.utils.logger_config import get_logger
 from scripts.core.database.section_chunks import save_section_chunks
 from scripts.core import provenance as prov
-from scripts.case.logic import screening
+from scripts.case.logic import screening, screened_out
 logger = get_logger(__name__, scraper_type='case')
 
 def clean_spaces(text: str) -> str:
@@ -205,6 +205,14 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
             doc_filename = os.path.join(output_dir, f'{output_name}_document.jsonl')
             save_to_file({"doc_id": doc_id, "title": doc_title, "subtitle": doc_subtitle, "source_url": url}, doc_filename)
 
+        verdict = screen_keyword_hit(keyword_hit, chunks)
+        if verdict and verdict.excluded:
+            # 걸러진 판례는 case 에 저장하지 않고 가벼운 기록만 남겨 다음 날 새 건으로 다시 받지 않게 한다.
+            if save_to_db and not screened_out.save(doc_id, url, keyword_hit, verdict):
+                return {"doc_id": doc_id, "status": "failed", "error": "screened-out record save failed"}
+            logger.info(f"🚫 {doc_id}: 거르기 제외({verdict.reason}, 점수 {verdict.score}/{verdict.threshold})")
+            return {"doc_id": doc_id, "status": "success", "action": "no_change"}
+
         if save_to_db:
             logger.info(f"📝 {doc_id}: MongoDB 저장 시작...")
             success = await save_case_chunks_to_mongodb_async(
@@ -267,7 +275,7 @@ def save_case_chunks_to_mongodb(
     too_short = is_case_body_too_short(chunks)
     options = {"clear_search_exclusion": not too_short}
     if keyword_hit:
-        source_meta, keyword_options = keyword_case_meta(url, too_short, keyword_hit, chunks)
+        source_meta, keyword_options = keyword_case_meta(url, too_short, keyword_hit)
         options.update(keyword_options)
         extra_meta.update(source_meta)
     return save_section_chunks(
@@ -294,29 +302,22 @@ def case_full_text(chunks: list) -> str:
     return "\n".join(f"【{c.get('title', '')}】\n{c.get('text', '')}" for c in chunks
                     if not (c.get("metadata") or {}).get("is_metadata_only"))
 
-def screening_meta(keyword_hit: dict, chunks: list) -> dict:
-    """수집 뒤 거르기 판정 칸(`excluded` 등). 거르기 규칙이 없는 키워드는 비운다."""
-    rule = keyword_hit.get("screen_rule")
+def screen_keyword_hit(keyword_hit: dict | None, chunks: list) -> "screening.Verdict | None":
+    """거르기 규칙이 붙은 키워드 판례의 판정. 규칙이 없으면 None."""
+    rule = (keyword_hit or {}).get("screen_rule")
     if not rule:
-        return {}
-    return screening.screen(rule, case_full_text(chunks), keyword_hit.get("screen_phrase") or "").metadata()
+        return None
+    return screening.screen(rule, case_full_text(chunks), keyword_hit.get("screen_phrase") or "")
 
-def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict, chunks: list | None = None) -> tuple[dict, dict]:
-    """키워드 보강분의 (모든 행 metadata, save_section_chunks 추가 인자): 출처 칸·거르기 판정·500자 미만 검색 제외."""
+def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict) -> tuple[dict, dict]:
+    """키워드 보강분의 (모든 행 metadata, save_section_chunks 추가 인자): 출처 칸과 500자 미만 검색 제외."""
     source = prov.provenance(
         source_id="lawgokr-prec", source_name="국가법령정보센터 (판례)", source_url=url,
         method=prov.OPENAPI_LIST_HTML_DETAIL, query=keyword_hit.get("acquisition_query"),
         data_provider=keyword_hit.get("data_provider"))
     always, insert_only = prov.split_insert_only(source)
-    meta = {**always, **screening_meta(keyword_hit, chunks or []), **prov.search_exclusion_meta(too_short)}
-    options = {"insert_only_meta": insert_only, "refresh_meta": meta}
-    if meta.get("excluded") is True and meta.get("is_searchable") is False:
-        options["keep_not_searchable"] = True  # 본문이 충분해져 body_missing 을 풀어도 거르기 제외는 유지
-    if meta.get("excluded") is False:
-        # 이전 판정이 '제외'였다면 남은 사유·검색 제외를 푼다(본문이 짧으면 body_missing 이 is_searchable 을 계속 막는다).
-        options["clear_stale_fields"] = ("excluded_reason",) if too_short else ("excluded_reason", "is_searchable")
-    return meta, options
-
+    meta = {**always, **prov.search_exclusion_meta(too_short)}
+    return meta, {"insert_only_meta": insert_only, "refresh_meta": meta}
 
 async def save_case_chunks_to_mongodb_async(
     base_doc_id: str,

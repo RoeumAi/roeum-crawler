@@ -1,6 +1,6 @@
 """판례 키워드 수집 뒤 거르기 규칙(roeum-work#82, 예은 님 12-05 기준).
 
-걸러진 판례도 지우지 않고 저장하되 `metadata.excluded=true` 로 표시한다(기준을 조정할 때 다시 쓴다).
+걸러진 판례는 `case` 에 저장하지 않고 본문 없는 가벼운 제외 기록만 `case_screened_out` 에 남긴다(screened_out.py).
 판정은 순수 함수이고, 기준값은 이 파일 맨 위 상수 한 곳에 둔다.
 
 - A(산재 키워드): 【주문】 앞 당사자 표시 영역에 '근로복지공단'이 있으면 남긴다. 【주문】이 없으면 앞 1,000자로 판단한다.
@@ -21,11 +21,6 @@ LABOR_WORDS = ("근로자", "근로계약", "취업규칙", "입사", "퇴사", 
 LABOR_WORDS_MIN_TOTAL = 3
 PHRASE_MIN_COUNT = 2
 
-# 제외 표시를 검색 대상에서도 뺄지(사용자 결정 12-06: 뺀다). True 면 제외 문서의 모든 행에 `is_searchable=false` 도
-# 함께 넣는다(본문 없는 판례의 `body_missing` 과 같은 구조). 오래가는 표시는 `excluded` 이다 — 임베딩 뒤 retag 가
-# `is_searchable` 을 다시 true 로 올릴 수 있어(chat_generation scripts/retag_searchable.py) AI 쪽이 `excluded` 를 봐야 한다.
-EXCLUDED_ALSO_NOT_SEARCHABLE = True
-
 REASON_NOT_PARTY = "not_workers_comp_party"
 REASON_LABOR_WORDS = "labor_terms_below_threshold"
 REASON_PHRASE = "harassment_phrase_below_threshold"
@@ -43,15 +38,9 @@ class Verdict:
     threshold: int
     reason: Optional[str] = None
 
-    def metadata(self) -> dict:
-        """저장 문서의 모든 행에 넣는 칸. 제외가 아니면 사유는 넣지 않는다."""
-        meta = {"excluded": self.excluded, "screen_rule": self.rule,
-                "screen_score": self.score, "screen_threshold": self.threshold}
-        if self.reason:
-            meta["excluded_reason"] = self.reason
-        if self.excluded and EXCLUDED_ALSO_NOT_SEARCHABLE:
-            meta["is_searchable"] = False
-        return meta
+    def record(self) -> dict:
+        """제외 기록(case_screened_out)에 남기는 판정 칸."""
+        return {"rule": self.rule, "score": self.score, "threshold": self.threshold, "reason": self.reason}
 
 
 def strip_tags(text: str) -> str:

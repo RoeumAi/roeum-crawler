@@ -21,7 +21,7 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..
 sys.path.append(project_root)
 
 from scripts.utils.logger_config import get_logger
-from scripts.case.logic import keywords
+from scripts.case.logic import keywords, screened_out
 from scripts.core.lawgokr_openapi import MAX_WORKERS, jurisdiction_laws, search
 from scripts.core.run_report import record_failure, time_budget_exhausted
 
@@ -67,12 +67,15 @@ def collect_items(max_pages_arg: int | None = None, get=None, laws: dict | None 
 
 def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get=None,
                           pause_seconds: float = KEYWORD_PAUSE_SECONDS, sleep=time.sleep,
-                          should_stop=time_budget_exhausted) -> list:
+                          should_stop=time_budget_exhausted, skip_ids: set | None = None) -> list:
     """참조 법령 목록(known_urls)에 없는 노동 법원 판결. 항목에 잡은 검색 조건·원 제공처를 싣는다.
 
+    skip_ids: 이미 거르기에서 제외돼 기록된 판례일련번호(다시 받지 않는다).
     시간 예산(should_stop)을 넘기면 다음 쪽을 받지 않고 그때까지 모은 것만 돌려준다.
     """
     items, seen = [], set(known_urls)
+    skip_ids = skip_ids or set()
+    skipped = set()
     rejected = {"provider": set(), "public_discipline": set(), "non_labor": set()}
     for index, (word, mode) in enumerate(keywords.keyword_searches()):
         if should_stop():
@@ -88,6 +91,9 @@ def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get
                               on_page_error=page_error, pause_seconds=pause_seconds, should_stop=should_stop):
                 item = _item(row)
                 if not item or item["url"] in seen:
+                    continue
+                if str(row.get("판례일련번호")) in skip_ids:
+                    skipped.add(item["url"])
                     continue
                 reason = keywords.rejection_reason(row)
                 if reason:
@@ -106,7 +112,7 @@ def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get
     if should_stop():
         logger.warning("판례 키워드 목록: 시간 예산을 넘겨 남은 검색·쪽은 이번 목록에서 뺍니다")
     logger.info(f"판례 키워드 보강 {len(items)}건 (제외: 원 제공처 {len(rejected['provider'])} · "
-                f"공무원·교원 징계 {len(rejected['public_discipline'])} · 비노동 사건명 {len(rejected['non_labor'])})")
+                f"거르기 제외 기록 {len(skipped)} · 공무원·교원 징계 {len(rejected['public_discipline'])} · 비노동 사건명 {len(rejected['non_labor'])})")
     return items
 
 
@@ -116,6 +122,8 @@ async def fetch_urls(start_url: str, max_pages_arg: int | None):
     items = await asyncio.to_thread(collect_items, max_pages_arg)
     if not items:
         return items  # 참조 법령 목록이 통째로 비면 목록 실패다. 키워드 결과로 가리지 않는다.
-    items += await asyncio.to_thread(collect_keyword_items, {i["url"] for i in items}, max_pages_arg)
+    skip_ids = await asyncio.to_thread(screened_out.load_ids)
+    items += await asyncio.to_thread(collect_keyword_items, {i["url"] for i in items}, max_pages_arg,
+                                     skip_ids=skip_ids)
     logger.info(f"URL 수집 완료: {len(items)}건 unique")
     return items

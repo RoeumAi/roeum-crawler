@@ -103,6 +103,8 @@ class KeywordRulesTest(unittest.TestCase):
         for name in ("해임처분취소", "파면처분취소", "견책처분취소", "감봉처분취소", "교원소청심사위원회결정취소"):
             self.assertEqual(keywords.rejection_reason(row("1", name)), "public_discipline", name)
         self.assertIsNone(keywords.rejection_reason(row("1", "징계해고무효확인")))
+        for name in ("감봉징계무효확인", "견책징계무효확인", "해임무효확인", "해임처분 무효확인 등"):  # 사기업 사건은 받는다
+            self.assertIsNone(keywords.rejection_reason(row("1", name)), name)
 
     def test_searches_ask_the_api_for_court_judgments_only(self):
         seen = []
@@ -158,6 +160,27 @@ class SaveTest(unittest.TestCase):
             _, db = run(page(body=self.long("피고 갑")), url=self.hit("B"))
         self.assertTrue(all(d["metadata"]["excluded"] and "is_searchable" not in d["metadata"]
                             for d in db["case"].docs))
+
+    def test_rescreening_that_now_passes_clears_the_old_exclusion(self):
+        db = run(page(body=self.long("피고 갑")), url=self.hit("B"))[1]
+        self.assertTrue(all(d["metadata"]["is_searchable"] is False for d in db["case"].docs))
+        with patch.object(screening, "LABOR_WORDS_MIN_TOTAL", 0):
+            db = run(page(body=self.long("피고 갑")), db=db, url=self.hit("B"))[1]
+        for d in db["case"].docs:
+            m = d["metadata"]
+            self.assertEqual(m["excluded"], False)
+            self.assertNotIn("excluded_reason", m)
+            self.assertNotIn("is_searchable", m)
+
+    def test_rescreening_keeps_the_body_length_exclusion(self):
+        short = body("피고 갑")
+        db = run(page(body=short), url=self.hit("B"))[1]
+        with patch.object(screening, "LABOR_WORDS_MIN_TOTAL", 0):
+            db = run(page(body=short), db=db, url=self.hit("B"))[1]
+        for d in db["case"].docs:
+            m = d["metadata"]
+            self.assertEqual((m["excluded"], m["body_missing"], m["is_searchable"]), (False, True, False))
+            self.assertNotIn("excluded_reason", m)
 
 
 if __name__ == "__main__":

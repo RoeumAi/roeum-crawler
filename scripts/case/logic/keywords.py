@@ -50,7 +50,9 @@ NON_LABOR_CASE_NAME = re.compile(
 
 
 # 공무원·교원 징계(파면·해임·견책·감봉·소청)는 이번 수집에서 제외한다.
-PUBLIC_DISCIPLINE_CASE_NAME = re.compile("파면|해임|견책|감봉|소청|공무원징계|교원징계")
+# 사기업의 '감봉징계무효확인'·'해임무효확인'은 받아야 하므로 낱말만으로 거르지 않는다. 공무원·교원 징계는 행정소송이라
+# 사건명이 '○○처분취소'이거나 소청·공무원징계·교원징계가 들어간다.
+PUBLIC_DISCIPLINE_CASE_NAME = re.compile(r"(파면|해임|견책|감봉)\S*처분\S*취소|소청|공무원징계|교원징계")
 
 
 def keyword_searches() -> list:

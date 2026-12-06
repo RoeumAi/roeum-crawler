@@ -303,11 +303,16 @@ def case_full_text(chunks: list) -> str:
                     if not (c.get("metadata") or {}).get("is_metadata_only"))
 
 def screen_keyword_hit(keyword_hit: dict | None, chunks: list) -> "screening.Verdict | None":
-    """거르기 규칙이 붙은 키워드 판례의 판정. 규칙이 없으면 None."""
-    rule = (keyword_hit or {}).get("screen_rule")
-    if not rule:
-        return None
-    return screening.screen(rule, case_full_text(chunks), keyword_hit.get("screen_phrase") or "")
+    """거르기 규칙이 붙은 키워드 판례의 판정. 규칙이 없거나 본문을 못 읽었으면(메타데이터 청크뿐) None.
+
+    같은 판례를 잡은 검색어가 여럿이면 대안마다 판정해 하나라도 통과하면 받는다(제외면 가장 근접한 판정을 남긴다).
+    """
+    screens = (keyword_hit or {}).get("screens") or []
+    if not screens or all((c.get("metadata") or {}).get("is_metadata_only") for c in chunks):
+        return None  # 본문을 못 읽은 건은 기존 재시도 경로로 저장한다(영구 제외로 남기지 않는다)
+    text = case_full_text(chunks)
+    verdicts = [screening.screen(s["rule"], text, s.get("phrase") or "") for s in screens]
+    return next((v for v in verdicts if not v.excluded), max(verdicts, key=lambda v: v.score / max(v.threshold, 1)))
 
 def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict) -> tuple[dict, dict]:
     """키워드 보강분의 (모든 행 metadata, save_section_chunks 추가 인자): 출처 칸과 500자 미만 검색 제외."""

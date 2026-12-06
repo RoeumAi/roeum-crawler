@@ -55,6 +55,9 @@ NON_LABOR_CASE_NAME = re.compile(
 PUBLIC_DISCIPLINE_CASE_NAME = re.compile(r"(파면|해임|견책|감봉)\S*처분\S*취소|소청|공무원징계|교원징계")
 
 
+WORKPLACE_ABUSE_CASE_NAME = "업무상위력등에의한추행"
+
+
 def keyword_searches() -> list:
     """(검색어, 검색 범위) 목록."""
     return ([(word, SEARCH_BY_NAME) for word in CASE_NAME_KEYWORDS]
@@ -76,6 +79,9 @@ def rejection_reason(row: dict) -> Optional[str]:
         return "provider"
     if PUBLIC_DISCIPLINE_CASE_NAME.search(str(row.get("사건명") or "")):
         return "public_discipline"
-    if NON_LABOR_CASE_NAME.search(str(row.get("사건명") or "")):
+    name = str(row.get("사건명") or "")
+    if WORKPLACE_ABUSE_CASE_NAME in name:  # 업무상위력등에의한추행은 성폭력범죄 사건명이어도 받는다(검색어로 지정한 범주)
+        return None
+    if NON_LABOR_CASE_NAME.search(name):
         return "non_labor"
     return None

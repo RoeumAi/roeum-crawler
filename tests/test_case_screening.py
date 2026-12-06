@@ -114,15 +114,27 @@ class KeywordRulesTest(unittest.TestCase):
         get = fake_get({("요양", 1): [row("1", "요양불승인처분취소")], ("직장 내 성희롱", 2): [row("2", "손해배상(기)")],
                         ("해고", 1): [row("3")]})
         items = {i["url"].rsplit("=", 1)[1]: i for i in list_scraper.collect_keyword_items(set(), get=get, pause_seconds=0)}
-        self.assertEqual((items["1"]["screen_rule"], items["1"]["screen_phrase"]), ("A", "요양"))
-        self.assertEqual((items["2"]["screen_rule"], items["2"]["screen_phrase"]), ("phrase", "직장 내 성희롱"))
-        self.assertNotIn("screen_rule", items["3"])
+        self.assertEqual(items["1"]["screens"], [{"rule": "A", "phrase": "요양"}])
+        self.assertEqual(items["2"]["screens"], [{"rule": "phrase", "phrase": "직장 내 성희롱"}])
+        self.assertEqual(items["3"]["screens"], [])
+
+    def test_a_case_found_by_several_searches_keeps_every_screening_alternative(self):
+        get = fake_get({("직장 내 괴롭힘", 2): [row("1", "손해배상(기)")], ("직장 내 성희롱", 2): [row("1", "손해배상(기)")],
+                        ("영업비밀", 1): [row("2", "영업비밀침해")], ("개인정보", 1): [row("2", "영업비밀침해")],
+                        ("해고", 1): [row("3", "해고무효확인")], ("개인정보", 1): [row("2", "영업비밀침해"), row("3", "해고무효확인")]})
+        items = {i["url"].rsplit("=", 1)[1]: i for i in list_scraper.collect_keyword_items(set(), get=get, pause_seconds=0)}
+        self.assertEqual([s["phrase"] for s in items["1"]["screens"]], ["직장 내 괴롭힘", "직장 내 성희롱"])
+        self.assertEqual(items["3"]["screens"], [])  # 규칙 없는 검색어로도 잡힌 건 거르지 않는다
+
+    def test_workplace_abuse_case_names_are_not_rejected_as_sexual_violence(self):
+        self.assertIsNone(keywords.rejection_reason(row("1", "성폭력범죄의처벌등에관한특례법위반(업무상위력등에의한추행)")))
+        self.assertEqual(keywords.rejection_reason(row("1", "성폭력범죄의처벌등에관한특례법위반(강간)")), "non_labor")
 
 
 class SaveTest(unittest.TestCase):
     def hit(self, rule, phrase=""):
         item = {"url": URL, "name": "x", "acquisition_query": "prec:query=x", "data_provider": "대법원"}
-        return {**item, "screen_rule": rule, "screen_phrase": phrase} if rule else item
+        return {**item, "screens": [{"rule": rule, "phrase": phrase}]} if rule else item
 
     def long(self, parties):
         return body(parties, extra="가" * 600)
@@ -154,6 +166,17 @@ class SaveTest(unittest.TestCase):
     def test_keywords_without_a_rule_are_stored(self):
         _, db = run(page(body=self.long("피고 갑")), url=self.hit(None))
         self.assertTrue(db["case"].docs and db[screened_out.COLLECTION].docs == [])
+
+    def test_any_passing_alternative_keeps_the_case(self):
+        text = "직장 내 괴롭힘 직장 내 성희롱 직장 내 성희롱"
+        hit = {**self.hit(None), "screens": [{"rule": "phrase", "phrase": "직장 내 괴롭힘"},
+                                             {"rule": "phrase", "phrase": "직장 내 성희롱"}]}
+        _, db = run(page(body=body(text, extra="가" * 600)), url=hit)
+        self.assertTrue(db["case"].docs and db[screened_out.COLLECTION].docs == [])
+
+    def test_metadata_only_result_is_not_screened_or_recorded(self):
+        result, db = run(page(body="<p>본문 없음</p>"), url=self.hit("B"))
+        self.assertEqual(db[screened_out.COLLECTION].docs, [])
 
     def test_failed_record_save_is_a_failure(self):
         with patch.object(screened_out, "save", return_value=False):

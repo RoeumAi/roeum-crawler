@@ -65,6 +65,15 @@ def collect_items(max_pages_arg: int | None = None, get=None, laws: dict | None 
     return items
 
 
+def _merge_screen(item: dict, rule: str | None, word: str) -> None:
+    """같은 판례가 다른 검색어로 또 잡히면 거르기 대안을 합친다. 대안 중 하나라도 통과하면 받고,
+    거르기 규칙이 없는 검색어로 잡힌 적이 있으면 거르지 않는다(검색 순서가 영구 제외를 정하지 않게)."""
+    if item["screens"] and not rule:
+        item["screens"] = []
+    elif item["screens"] and rule:
+        item["screens"].append({"rule": rule, "phrase": word})
+
+
 def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get=None,
                           pause_seconds: float = KEYWORD_PAUSE_SECONDS, sleep=time.sleep,
                           should_stop=time_budget_exhausted, skip_ids: set | None = None) -> list:
@@ -75,6 +84,7 @@ def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get
     """
     items, seen = [], set(known_urls)
     skip_ids = skip_ids or set()
+    by_url = {}
     skipped = set()
     rejected = {"provider": set(), "public_discipline": set(), "non_labor": set()}
     for index, (word, mode) in enumerate(keywords.keyword_searches()):
@@ -90,6 +100,9 @@ def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get
             for row in search("prec", {"query": word, "search": mode, **keywords.LIST_PARAMS}, max_pages=max_pages_arg, get=get,
                               on_page_error=page_error, pause_seconds=pause_seconds, should_stop=should_stop):
                 item = _item(row)
+                if item and item["url"] in by_url:
+                    _merge_screen(by_url[item["url"]], keywords.screen_rule(word, mode), word)
+                    continue
                 if not item or item["url"] in seen:
                     continue
                 if str(row.get("판례일련번호")) in skip_ids:
@@ -103,8 +116,8 @@ def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get
                 item["acquisition_query"] = keywords.search_label(word, mode)
                 item["data_provider"] = str(row.get("데이터출처명") or "").strip()
                 rule = keywords.screen_rule(word, mode)
-                if rule:
-                    item["screen_rule"], item["screen_phrase"] = rule, word
+                item["screens"] = [{"rule": rule, "phrase": word}] if rule else []
+                by_url[item["url"]] = item
                 items.append(item)
         except Exception as e:  # noqa: BLE001 - 검색어 하나 실패는 기록하고 나머지를 모은다
             logger.warning(f"판례 키워드 목록 실패({word}): {e}")

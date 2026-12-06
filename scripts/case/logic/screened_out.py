@@ -35,7 +35,7 @@ def save(doc_id: str, url: str, keyword_hit: dict, verdict, db=None, now=None) -
         _coll(db).update_one(
             {"doc_id": str(doc_id)},
             {"$set": {"doc_id": str(doc_id), "source_url": url,
-                      "keyword": keyword_hit.get("screen_phrase"), "acquisition_query": keyword_hit.get("acquisition_query"),
+                      "keyword": ", ".join(x.get("phrase") or "" for x in keyword_hit.get("screens") or []), "acquisition_query": keyword_hit.get("acquisition_query"),
                       **verdict.record(), "screened_at": (now or datetime.now(KST)).isoformat(timespec="seconds")}},
             upsert=True)
         return True

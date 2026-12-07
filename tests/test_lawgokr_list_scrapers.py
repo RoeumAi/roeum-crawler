@@ -29,7 +29,7 @@ class LawListTest(Base):
                     ("1790365", "3"): [{"법령일련번호": "3", "시행일자": "20250101", "법령명한글": "개인정보 보호법"}],
                     ("1790365", "2"): []}[(p["org"], p["nw"])]
             return {"LawSearch": {"totalCnt": str(len(rows)), "law": rows}}
-        items = law_list.collect_items(get=FakeGet(route))
+        items = law_list.collect_items(get=FakeGet(route), extra_names=())
         self.assertEqual(items[0], {
             "name": "근로기준법", "url": "https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq=1&efYd=20260101",
             "effective": "20260101", "dept_name": "고용노동부", "law_id": "근로기준법", "is_upcoming": False})
@@ -44,10 +44,46 @@ class LawListTest(Base):
                 raise RuntimeError("down")
             return {"LawSearch": {"totalCnt": "1", "law": [{"법령일련번호": p["nw"], "시행일자": "20260101",
                                                             "법령명한글": "근로기준법"}]}}
-        items = law_list.collect_items(get=FakeGet(route))
+        items = law_list.collect_items(get=FakeGet(route), extra_names=())
         self.assertEqual(len(items), 2)
         self.assertEqual(sorted(report.failed_targets),
                          ["law:list-org:1790365:시행예정", "law:list-org:1790365:현행"])
+
+    def test_extra_names_keep_exact_name_only_with_actual_ministry(self):
+        def route(url, p):
+            if "org" in p:
+                return {"LawSearch": {"totalCnt": "0"}}
+            rows = {"3": [{"법령일련번호": "10", "시행일자": "20260317", "법령명한글": "민법", "소관부처명": "법무부"},
+                          {"법령일련번호": "11", "시행일자": "20260101", "법령명한글": "민법 시행령", "소관부처명": "법무부"}],
+                    "2": [{"법령일련번호": "12", "시행일자": "29991231", "법령명한글": "민법", "소관부처명": "법무부"}]}[p["nw"]]
+            return {"LawSearch": {"totalCnt": str(len(rows)), "law": rows}}
+        report = start_run_report("law")
+        items = law_list.collect_items(get=FakeGet(route), extra_names=("민법",))
+        self.assertEqual([(i["url"][-22:], i["dept_name"], i["law_id"], i["is_upcoming"]) for i in items],
+                         [("siSeq=10&efYd=20260317", "법무부", "민법", False),
+                          ("siSeq=12&efYd=29991231", "법무부", "민법", True)])
+        self.assertEqual(report.failed_targets, [])
+
+    def test_extra_name_missing_or_failed_is_recorded(self):
+        report = start_run_report("law")
+
+        def route(url, p):
+            if "org" in p:
+                return {"LawSearch": {"totalCnt": "0"}}
+            if p["query"] == "행정소송법":
+                raise RuntimeError("down")
+            return {"LawSearch": {"totalCnt": "1", "law": [{"법령일련번호": "1", "시행일자": "20260101",
+                                                            "법령명한글": "다른 법"}]}}
+        items = law_list.collect_items(get=FakeGet(route), extra_names=("민법", "행정소송법"))
+        self.assertEqual(items, [])
+        self.assertEqual(sorted(report.failed_targets),
+                         ["law:list-extra:민법", "law:list-extra:행정소송법:시행예정",
+                          "law:list-extra:행정소송법:현행"])
+
+    def test_extra_law_names_are_spaced_names_matching_whitespace_insensitively(self):
+        from scripts.core.extra_targets import is_extra_law
+        self.assertTrue(is_extra_law("관공서의공휴일에관한규정"))
+        self.assertFalse(is_extra_law("민법 시행령"))
 
 
 class CaseListTest(Base):

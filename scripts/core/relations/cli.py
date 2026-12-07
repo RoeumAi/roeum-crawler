@@ -1,0 +1,104 @@
+"""`manual.py relation:*` 수동 명령 — sync · init-indexes · prune · report. 모두 미리 보기가 기본이고 `--apply` 로만 쓴다."""
+import argparse
+import csv
+import io
+import sys
+
+from scripts.core.relations import doc
+from scripts.core.relations.store import RelationStore
+from scripts.core.relations.sync import KIND_LABELS, load_owners, run_sync
+
+
+def _db():
+    from scripts.core.database.mongo_client import get_mongo_db
+    return get_mongo_db()
+
+
+def cmd_sync(args) -> int:
+    kinds = [k for k in args.kind.split(",") if k] if args.kind else None
+    bad = [k for k in kinds or [] if k not in KIND_LABELS]
+    if bad:
+        print(f"이번 판에서 지원하지 않는 종류: {bad} (지원: {', '.join(KIND_LABELS)})", file=sys.stderr)
+        return 2
+    summary = run_sync(_db(), apply=args.apply, kinds=kinds, scope=args.scope,
+                       owner_ids=[o for o in args.owner.split(",") if o] if args.owner else None,
+                       force=args.force, pause_seconds=args.pause)
+    mode = "저장" if args.apply else "미리 보기(쓰기 없음)"
+    print(f"[{mode}] {summary.as_dict()}")
+    total = 0
+    for row in summary.previews:
+        total += row["bytes"]
+        print(f"  {row['kind']:<10} {row['verdict']:<9} 간선 {row['edges']:>5} · {row['bytes'] / 1024:>7.1f}KB  {row['owner']}")
+    print(f"  문서 {len(summary.previews)}개 합계 {total / 1024 / 1024:.2f}MB")
+    return 1 if summary.failed_targets else 0
+
+
+def cmd_init_indexes(args) -> int:
+    store = RelationStore(_db())
+    exists = doc.INDEX_NAME in store.existing_indexes()
+    print(f"컬렉션 original_db.{doc.COLLECTION} 색인 {doc.INDEX_NAME} {doc.INDEX_KEYS} — "
+          f"{'이미 있음' if exists else '없음'}")
+    if not args.apply:
+        print("미리 보기입니다. 만들려면 --apply (운영 DB 변경: 컬렉션·색인 생성, 인웅 님 승인 필요)")
+        return 0
+    store.ensure_index()
+    print("색인을 만들었습니다.")
+    return 0
+
+
+def cmd_prune(args) -> int:
+    db = _db()
+    live = {o.key for o in load_owners(db, "all")}  # 범위(core)와 무관하게 현행 법령 전체가 주인 후보
+    store = RelationStore(db)
+    stale = store.stale_owners(live)
+    print(f"주인이 현행 범위에 없는 관계 문서 {len(stale)}개")
+    for doc_id in stale[:50]:
+        print(" ", doc_id)
+    if args.apply and stale:
+        print(f"{store.delete(stale)}개 삭제")
+    elif stale:
+        print("미리 보기입니다. 지우려면 --apply")
+    return 0
+
+
+def cmd_report(args) -> int:
+    """검수용 CSV: 키 없는 대상(해석 못 한 위임)과 `lawname:` 대상 목록."""
+    store = RelationStore(_db())
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["_id", "type", "from_article", "to_key", "to_name"])
+    for found in store.collection.find({"kind": {"$in": list(KIND_LABELS)}}):
+        for edge in found.get("edges") or []:
+            to = edge.get("to") or {}
+            key = to.get("key")
+            if edge.get("type") in ("인용", "위임규정") or (key and not key.startswith("lawname:")):
+                continue
+            writer.writerow([found["_id"], edge.get("type"), (edge.get("from") or {}).get("article"), key, to.get("name")])
+    sys.stdout.write(out.getvalue())
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="법령 관계 정보 수동 명령")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sync = sub.add_parser("sync", help="위임·체계도 계산(기본 미리 보기)")
+    sync.add_argument("--apply", action="store_true", help="운영 law_relation 에 쓴다")
+    sync.add_argument("--kind", default="", help="delegation,hierarchy")
+    sync.add_argument("--owner", default="", help="법령ID(쉼표). 비우면 범위 전체")
+    sync.add_argument("--scope", choices=("core", "all"), default="core")
+    sync.add_argument("--force", action="store_true", help="판정·간선 급감 막이를 무시하고 다시 쓴다")
+    sync.add_argument("--pause", type=float, default=1.0, help="Open API 호출 간격(초)")
+    sync.set_defaults(func=cmd_sync)
+    init = sub.add_parser("init-indexes", help="색인 생성(컬렉션도 이때 생긴다, 기본 미리 보기)")
+    init.add_argument("--apply", action="store_true")
+    init.set_defaults(func=cmd_init_indexes)
+    prune = sub.add_parser("prune", help="주인이 없어진 관계 문서 정리(기본 미리 보기)")
+    prune.add_argument("--apply", action="store_true")
+    prune.set_defaults(func=cmd_prune)
+    sub.add_parser("report", help="검수용 CSV(해석 못 한 대상)").set_defaults(func=cmd_report)
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

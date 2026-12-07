@@ -16,6 +16,7 @@ tests/test_daily_summary_message.py 로 검증한다.
 import argparse
 import csv
 import io
+import json
 import os
 
 from scripts.core.config import SCRAPERS
@@ -163,6 +164,23 @@ def failure_csv(rows: list[dict]) -> bytes:
     return out.getvalue().encode("utf-8-sig")
 
 
+def relation_line(relation: dict | None) -> tuple[str | None, bool]:
+    """관계 동기화 요약 한 줄과 WARN 여부. 꺼져 있어 결과가 없으면 줄을 만들지 않는다."""
+    if not relation:
+        return None, False
+    updated = relation.get("updated") or {}
+    held, failed = _n(relation, "held"), _n(relation, "failed")
+    parts = [f"위임 {_n(updated, 'delegation')}", f"체계도 {_n(updated, 'hierarchy')}", f"벌칙 {_n(updated, 'penalty')}",
+             f"판례 {_n(updated, 'case_citation')}"]
+    line = f"🔗 관계 {'·'.join(parts)} 갱신, 보류 {held}, 실패 {failed}"
+    if relation.get("maintenance"):
+        line += " (법제처 점검으로 건너뜀)"
+    skipped = sum((relation.get("skipped") or {}).values())
+    if skipped:
+        line += f" · 키 없는 대상 {skipped:,}건 제외"
+    return line, bool(held or failed)
+
+
 def build_message(
     scrapers: dict,
     *,
@@ -176,6 +194,7 @@ def build_message(
     env: str = "prod",
     log_location: str = DEFAULT_LOG_LOCATION,
     lawgokr_maintenance: str | None = None,
+    relation: dict | None = None,
 ) -> dict:
     """Discord 웹훅 payload(embed 한 장).
 
@@ -224,6 +243,8 @@ def build_message(
         severity, status, icon = "WARN", "처리 못 한 자료 있음", "⚠️"
     elif annex_unchecked:
         severity, status, icon = "WARN", "별표 대조 못 함", "⚠️"
+    elif relation_line(relation)[1]:
+        severity, status, icon = "WARN", "관계 정보 갱신 일부 못 함", "⚠️"
     else:
         severity, status, icon = "INFO", "성공", "✅"
 
@@ -236,6 +257,9 @@ def build_message(
     annex = annex_lines(scrapers)
     if annex:
         lines += ["", *annex]
+    relation_text, _ = relation_line(relation)
+    if relation_text:
+        lines += ["", relation_text]
 
     reasons = failure_reasons(scrapers)
     attachment_line = attachment_summary(failed_document_rows(scrapers))
@@ -292,8 +316,16 @@ def main(argv=None):
     parser.add_argument('--env', default=None, help='prod | staging (기본 ROEUM_ENV 또는 prod)')
     parser.add_argument('--exit-code', type=int, default=0, help='마지막 crawl.py 종료코드')
     parser.add_argument('--refresh-exit-code', type=int, default=0, help='버전 재계산 종료코드')
+    parser.add_argument('--relation-json', default='', help='관계 동기화 결과 JSON(없거나 비면 줄을 만들지 않음)')
     args = parser.parse_args(argv)
 
+    relation = None
+    if args.relation_json and os.path.exists(args.relation_json):
+        try:
+            with open(args.relation_json, encoding="utf-8") as handle:
+                relation = json.load(handle) or None
+        except (OSError, ValueError):
+            relation = None
     scrapers, missing = merge_attempts([load_attempt(path) for path in args.attempt_json])
     # 웹훅은 argv(ps 노출)가 아닌 환경변수로만 받는다: DISCORD_WEBHOOK_DATA_COLLECT → DISCORD_WEBHOOK
     url = resolve_webhook('data_collect')
@@ -309,7 +341,7 @@ def main(argv=None):
         exit_code=args.exit_code, refresh_exit_code=args.refresh_exit_code,
         target=args.target, env=args.env or get_env_name(),
         log_location=os.environ.get("CRAWLER_LOG_LOCATION") or DEFAULT_LOG_LOCATION,
-        lawgokr_maintenance=maintenance,
+        lawgokr_maintenance=maintenance, relation=relation,
     )
     try:
         rows = failed_document_rows(scrapers)

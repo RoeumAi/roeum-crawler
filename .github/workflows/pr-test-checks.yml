@@ -9,6 +9,7 @@ on:
       - '**.md'
       - docs/**
       - .github/workflows/crawler-image.yml
+      - .github/workflows/issue-autoassign.yml
 
 permissions:
   contents: read

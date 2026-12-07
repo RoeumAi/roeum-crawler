@@ -19,6 +19,7 @@ from scripts.utils.html_text import block_text
 from scripts.utils.logger_config import get_logger
 from scripts.core.database.section_chunks import save_section_chunks
 from scripts.core import provenance as prov
+from scripts.case.logic import screening, screened_out
 logger = get_logger(__name__, scraper_type='case')
 
 def clean_spaces(text: str) -> str:
@@ -204,6 +205,14 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
             doc_filename = os.path.join(output_dir, f'{output_name}_document.jsonl')
             save_to_file({"doc_id": doc_id, "title": doc_title, "subtitle": doc_subtitle, "source_url": url}, doc_filename)
 
+        verdict = screen_keyword_hit(keyword_hit, chunks)
+        if verdict and verdict.excluded:
+            # 걸러진 판례는 case 에 저장하지 않고 가벼운 기록만 남겨 다음 날 새 건으로 다시 받지 않게 한다.
+            if save_to_db and not screened_out.save(doc_id, url, keyword_hit, verdict):
+                return {"doc_id": doc_id, "status": "failed", "error": "screened-out record save failed"}
+            logger.info(f"🚫 {doc_id}: 거르기 제외({verdict.reason}, 점수 {verdict.score}/{verdict.threshold})")
+            return {"doc_id": doc_id, "status": "success", "action": "no_change"}
+
         if save_to_db:
             logger.info(f"📝 {doc_id}: MongoDB 저장 시작...")
             success = await save_case_chunks_to_mongodb_async(
@@ -288,6 +297,23 @@ def is_case_body_too_short(chunks: list) -> bool:
         if c.get("title") not in NON_BODY_SECTIONS and not (c.get("metadata") or {}).get("is_metadata_only"))
 
 
+def case_full_text(chunks: list) -> str:
+    """거르기 판정용 본문: 청크를 【제목】 머리말과 함께 원래 순서로 잇는다(【주문】 앞 당사자 영역을 찾으려고)."""
+    return "\n".join(f"【{c.get('title', '')}】\n{c.get('text', '')}" for c in chunks
+                    if not (c.get("metadata") or {}).get("is_metadata_only"))
+
+def screen_keyword_hit(keyword_hit: dict | None, chunks: list) -> "screening.Verdict | None":
+    """거르기 규칙이 붙은 키워드 판례의 판정. 규칙이 없거나 본문을 못 읽었으면(메타데이터 청크뿐) None.
+
+    같은 판례를 잡은 검색어가 여럿이면 대안마다 판정해 하나라도 통과하면 받는다(제외면 가장 근접한 판정을 남긴다).
+    """
+    screens = (keyword_hit or {}).get("screens") or []
+    if not screens or all((c.get("metadata") or {}).get("is_metadata_only") for c in chunks):
+        return None  # 본문을 못 읽은 건은 기존 재시도 경로로 저장한다(영구 제외로 남기지 않는다)
+    text = case_full_text(chunks)
+    verdicts = [screening.screen(s["rule"], text, s.get("phrase") or "") for s in screens]
+    return next((v for v in verdicts if not v.excluded), max(verdicts, key=lambda v: v.score / max(v.threshold, 1)))
+
 def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict) -> tuple[dict, dict]:
     """키워드 보강분의 (모든 행 metadata, save_section_chunks 추가 인자): 출처 칸과 500자 미만 검색 제외."""
     source = prov.provenance(
@@ -297,7 +323,6 @@ def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict) -> tuple[dic
     always, insert_only = prov.split_insert_only(source)
     meta = {**always, **prov.search_exclusion_meta(too_short)}
     return meta, {"insert_only_meta": insert_only, "refresh_meta": meta}
-
 
 async def save_case_chunks_to_mongodb_async(
     base_doc_id: str,

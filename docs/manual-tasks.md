@@ -32,6 +32,23 @@ python3 manual.py <작업> [인자...]    # 실행
 
 이 작업들(`list:*`·`scrape:*`)은 `scripts/manual_runners.py` 한 곳의 종류별 표로 처리한다. 목록이 Open API로 바뀌어 웹 화면 셀렉터를 보던 `check-url:*`(행정규칙·판례·법령·해석례)는 모두 없앴다. 실제 수집 경로가 맞는지는 `crawl.py --pages 1 --concurrent 1 --scraper <이름>`(시험 실행)으로 본다.
 
+### 법령 관계 정보 (`relation:*`, 기본=미리보기, crawler#86)
+
+`original_db.law_relation`에 법령의 위임(3단 비교)·체계도 관계를 **키만** 저장한다(원문은 저장하지 않음). 설계: `meeting/wiki/설계/2026-12-03 법령 관계 정보 저장.md`. 쓰는 주체는 크롤러 하나이고, 서버·AI는 읽기만 한다. 일일 단계(`run_daily.sh`, 설정 `config.RELATION_SYNC.enabled`)는 **기본 꺼짐**이다.
+
+| 작업 | 하는 일 |
+|---|---|
+| `relation:sync` | 법령 위임·체계도를 법제처 Open API(`lsDelegated`·`thdCmp knd=2`·`lsStmd`·`eflaw nw=1`)로 계산해 문서 하나씩 `replace_one`. 기본은 미리 보기(쓰기 0, 문서별 간선 수·크기 출력), `--apply`로 저장. `--kind delegation,hierarchy`, `--owner <법령ID,…>`, `--scope core\|all`(핵심 18건 \| 현행 전체), `--force`(판정·간선 급감 막이 무시) |
+| `relation:init-indexes` | 컬렉션·색인 `idx_kind_to_keys_decided`(`{kind, to_keys, owner.decided_at}`) 생성. 기본 미리 보기, `--apply`는 **운영 DB 변경이라 인웅 님 승인 뒤 1회** |
+| `relation:prune` | 주인(현행 법령)이 없어진 관계 문서 정리. 기본 미리 보기, `--apply`로 삭제. 일일 단계는 지우지 않는다 |
+| `relation:report` | 검수용 CSV: 해석 못 한 위임 대상(`lawname:` 키·키 없는 대상) |
+
+- 일일 실행(00:00~00:30 KST, ECS 태스크 실행 중)과 겹치지 않게 낮에 돌린다(잠금 없음, 같은 입력은 같은 문서라 멱등).
+- 다시 계산하는 때: 문서가 없거나 주인 판본(MST)·하위 법령 판본·파서 판이 바뀐 경우. 새 간선 수가 옛 문서의 50% 미만이면 '관계 급감 보류'로 바꾸지 않는다.
+- 실패(API 오류·모양 이상)는 그 법령만 건너뛰고 옛 문서를 유지한다. 수집 실패(`total_failed`)로 세지 않고 일일 요약 `🔗` 줄만 WARN으로 만든다.
+- 키 없는 대상(제목 없는 "법/영 제N조"·위임자치법규·체계도 자치법규)과 「법령명」 없는 인용은 저장하지 않고 문서 `counts.skipped`와 요약 줄에 건수만 남긴다.
+- 처음 채우는 순서: `init-indexes` 미리 보기 → (승인) `--apply` → `sync` 미리 보기(18건) → 검수 → `sync --apply` → 설정을 켜는 별도 PR.
+
 ### 지정 문서 수집 (기본=쓰기)
 | 작업 | 하는 일 | 예 |
 |---|---|---|
@@ -45,6 +62,7 @@ python3 manual.py <작업> [인자...]    # 실행
 |---|---|---|
 | `pdf-ingest` | 기본=쓰기 | PDF 디렉터리(`--pdf-dir` 또는 환경변수 `PDF_DB_DIR`, 하위 `판례`·`행정해석`·`결정례`)의 PDF를 chat_generation으로 파싱해 넣는다. `--type 판례 --dry-run`으로 먼저 확인 |
 | `pdf-reparse` | 기본=미리보기 | 이미 넣은 PDF 문서를 지금 파서로 다시 파싱(아래 "PDF 다시 파싱") |
+| `move:adrule-history` | 기본=미리보기 | 고시 연혁 `adrule_history` 를 `adrule` 옛 판본 행으로 옮긴다(아래 "고시 연혁 옮기기") |
 | `import:adrule-history` | 기본=미리보기 | 행정규칙 과거 버전을 `adrule_history`에 넣는다(아래 "행정규칙 과거 버전") |
 | `import:law-history` | 기본=미리보기 | 핵심 법령 18건의 과거 시행본(행위시법)을 `law` 옛 판본 행으로 넣는다(아래 "법령 과거 시행본", 설계 `docs/law-history-backfill.md`) |
 | `fix:adrule-attachment-body` | 기본=미리보기 | 화면 글만 저장된 행정규칙을 첨부 원문으로 다시 넣는다(아래 "본문이 첨부에 있는 행정규칙") |
@@ -81,6 +99,22 @@ python3 manual.py import:law-history --cache-dir /tmp/law-history-cache         
 python3 manual.py import:law-history --law "최저임금법 시행령" --limit-versions 2       # 한 법령만 시험
 python3 manual.py import:law-history --no-db --cache-dir /tmp/law-history-cache        # DB 없이 크기만
 python3 manual.py import:law-history --cache-dir /tmp/law-history-cache --apply --backup law-history-backup.jsonl
+```
+
+#### 고시 연혁 옮기기 (`move:adrule-history`, crawler#69 P1-2)
+
+`adrule_history` 의 고시 과거 버전을 법령 옛 판본(`import:law-history`)과 같은 원칙으로 `adrule` 컬렉션의 **옛 판본 행**(`metadata.is_active=false`·`history=true`)으로 옮긴다. 법제처를 다시 부르지 않고 DB 안에서 행을 옮기므로 추출 서버가 필요 없다.
+
+- 옮길 행: `adrule_history` 의 켜진 행을 문서(`doc_id`) 단위로 고른다. 켜진 행이 없거나(추출 실패로 꺼 둔 버전) 일부만 읽은 행(`save_incomplete`·`pdf_extraction_status=partial`)이 있거나 `adrule` 에 같은 `doc_id` 가 이미 있는 문서는 건너뛰고 미리 보기에 이유를 낸다.
+- `_id`·`doc_id`(행정규칙일련번호)·`chunk_id`·본문·`content_hash`·`source_version_id`·`effective_to`·`superseded_by` 는 그대로다. 같은 `_id` 를 쓰므로 다시 실행하면 빠진 행만 채운다. 임베딩 칸(`embedding`·`embedding_hash`·`embed_recipe`·`embedding_updated_at`·`is_searchable`)은 비운다. `metadata.moved_from="adrule_history"`·`history_run_id` 를 더한다.
+- 사슬: 같은 행정규칙ID 안에서 시행일 순으로 같은 칸(chunk_id 에서 doc_id 를 뺀 것)의 앞 행 `_id` 를 `previous_version_id`, 순서를 `version`·`current_version`(1부터)로 매긴다. **현행 `adrule` 행은 바꾸지 않는다**(법령과 같은 안전 조건). 시간 순서는 `effective` 로 읽는다. 앞 판본이 나중에 옮겨지거나(추출을 고친 뒤) 더 옛 연혁이 더해지면, 이미 옮겨 둔 행(`moved_from=adrule_history`)의 `version`·`previous_version_id` 만 다시 잇는다(바꾸기 전 값은 백업에 남긴다).
+- 일일 흐름 보호: 현행 판정(`refresh_current_status_flow`)·시행예정 비교(`upcoming_diff_sync`)는 `is_active=true` 행만 읽고, 승격은 `is_active != false` 행만 켜므로 옮긴 행을 건드리지 않는다(시험: `tests/test_adrule_history_to_adrule.py`). 일일 수집의 "이미 수집" 판단(`get_crawled_effective_dates`)은 꺼진 행도 존재로 본다.
+- `adrule_history` 는 지우지 않는다(서버·내보내기·MCP 가 아직 읽는다). 되돌리기(별도 승인): 백업에서 `relink` 표시가 없는 줄의 `_id` 는 이번에 넣은 행이라 `adrule` 에서 `metadata.moved_from=adrule_history` 인 것만 지운다. `relink: true` 줄은 이미 있던 행이라 **지우지 않고** `before` 의 `version`·`current_version`·`previous_version_id` 로 되돌린다.
+- `--apply` 는 `--backup <새 파일 | ->` 이 필수다(`-` 는 ECS 일회성 실행용 `BACKUP_JSONL` 로그 줄).
+
+```bash
+python3 manual.py move:adrule-history                                  # 미리 보기(운영 DB 읽기만)
+python3 manual.py move:adrule-history --apply --backup adrule-history-move-backup.jsonl
 ```
 
 #### 본문이 첨부에 있는 행정규칙 (`fix:adrule-attachment-body`)
@@ -152,9 +186,27 @@ python3 manual.py fix:annex-text                                   # 미리 보�
 python3 manual.py fix:annex-text --apply --backup annex-text-backup.jsonl
 ```
 
+#### 깨진 기호·못 읽은 쪽 다시 추출 (`fix:annex-reextract`)
+
+`law`·`adrule` 활성 별표 중 본문에 깨진 기호(U+E000~F8FF)가 있거나 못 읽은 쪽(`unread_page_numbers`·`page_recovery`)이 있는 것을 원본 PDF(Open API 별표 파일)에서 다시 추출해 제자리에서 고친다. 글자 대응표(코드 → 글자)는 만들 수 없다: 한글 문서 프로그램 글꼴이 글자 대응 정보 없는 부분집합 글꼴이라 같은 `U+F000` 이 여는·닫는 따옴표처럼 서로 다른 글자이고 코드의 뜻도 글꼴 부분집합마다 다르다(자세한 설명은 `scripts/core/annex_reextract.py`). 그래서 추출 서버의 이미지 인식으로 다시 읽는다.
+
+- 기본은 **목록만**(DB 읽기, 서버·API 호출 없음): 대상 별표·이유·읽을 쪽 어림·비용 어림·재검토 필요(`needs_review`) 행 수.
+- `--extract`: 원본을 받아 다시 읽고 별표마다 깨진 기호·못 읽은 쪽·재검토 표시 전후와 실제 비용을 보인다. DB 쓰기 없음. 이미지 인식은 Anthropic 유료 API(haiku, 쪽당 약 $0.002 어림)라 `--doc-id` 로 좁혀 먼저 본다.
+- `--apply --backup <새 파일>`: 같은 읽기 뒤 **저장 대상만** 반영한다. 깨진 기호·못 읽은 쪽이 줄고 어느 쪽도 늘지 않으며 본문이 절반 아래로 줄지 않은 별표만 저장 대상이고, 나머지는 보류다. 본문·`content_hash`·`document_blocks`·`extraction_quality`·`unread_page_numbers`·`pdf_extraction_status`·`updated_at`·검색 조각을 바꾸고 `is_searchable`·`is_active`·`version`·임베딩 칸은 그대로다(야간 임베딩이 다시 임베딩).
+- 추출 서버가 필요하다(`DOCUMENT_EXTRACTION_URL`). 운영 ECS 의 추출 컨테이너가 쓰는 이미지와 같은 버전인지 확인한다.
+
+```bash
+python3 manual.py fix:annex-reextract                              # 목록
+python3 manual.py fix:annex-reextract --extract --doc-id <doc_id>  # 한 문서 미리 보기(유료 호출)
+python3 manual.py fix:annex-reextract --apply --backup annex-reextract-backup.jsonl
+```
+
+ECS 일회성 실행(`aws ecs run-task` 명령 덮어쓰기)은 끝나면 파일이 사라지고 크롤러 태스크에 태스크 역할(S3 권한)이 없으므로 `--backup -` 를 쓴다. 저장 전 행이 로그 그룹 `/ecs/roeum-crawler` 크롤러 스트림에 `BACKUP_JSONL <json>` 줄로 남는다(행마다 한 줄, 벡터 포함, 로그 보존 30일 — 적용 뒤 바로 내려받아 보관). 복원용 파일: `grep -h BACKUP_JSONL <내려받은 로그> | sed 's/^.*BACKUP_JSONL //' > backup.jsonl`.
+
 ### 데이터 정비 (문단·텍스트 정리)
 | 작업 | 등급 | 하는 일 |
 |---|---|---|
+| `fix:annex-reextract` | 기본=목록 | 깨진 기호·못 읽은 쪽 별표를 원본에서 다시 추출(위 "깨진 기호·못 읽은 쪽 다시 추출") |
 | `fix:annex-text` | 기본=미리보기 | 별표 본문의 `<br>` 흔적 정리와 못 고치는 품질 문제 건수 확인(위 "별표 본문 `<br>` 정리") |
 | `fix:annex` | 기본=미리보기 | 빠진 법령·행정규칙 별표를 채우고 깨진 표를 법령 API 선 그림으로 되살린다(위 "빠진 별표·깨진 표") |
 | `fix:law-meta` | 기본=미리보기 | 법령(`law`) 켜진 문서마다 상세 API(`target=law&MST=`)를 한 번 불러 **대표 행**(별표 아닌 조문 행 중 `article_index` 가 가장 앞선 행, 문서당 하나)의 `metadata` 에 `addenda`(부칙)·`revision_reason`(제개정이유)·`abbreviation`(약칭)·`contact_departments`(담당부서·전화)·`article_effective_dates`(문서 시행일과 다른 조문 시행일)·`deleted_articles`(삭제 조 `article_number`·`deleted_on`, 시행 전이면 `effective`)를 넣는다. 본문·`content_hash`·`embedding_hash` 는 그대로(재임베딩 없음), 값이 바뀐 대표 행만 `updated_at` 갱신. 일일 수집은 새로 저장하는 문서에 같은 칸을 넣고 이미 저장된 문서는 이 도구로 한 번 채운다. 되돌리기: 대표 행에서 위 여섯 칸을 지운다. `--doc-id`·`--limit`·`--samples` |

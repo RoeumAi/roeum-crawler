@@ -60,8 +60,20 @@ TASKS = [
          "PDF 로 넣은 판례·행정해석·결정례를 지금 파서로 다시 파싱(--apply 로 저장)"),
     Task("import:law-history", "scripts.migrations.law_history_backfill", "자료 넣기", DRY_RUN_DEFAULT,
          "핵심 법령 18건의 과거 시행본(행위시법)을 law 옛 판본 행으로 넣기(--apply --backup 으로 저장, 기본 미리 보기)"),
+    Task("move:adrule-history", "scripts.migrations.adrule_history_to_adrule", "자료 넣기", DRY_RUN_DEFAULT,
+         "고시 연혁(adrule_history)을 adrule 옛 판본 행으로 옮기기(--apply --backup 으로 저장, 기본 미리 보기)"),
     Task("import:adrule-history", "scripts.adrule.history_import", "자료 넣기", DRY_RUN_DEFAULT,
          "행정규칙 과거 버전(예: 지난 해 최저임금 고시)을 adrule_history 에 넣기(--apply 로 저장)"),
+
+    # 법령 관계 정보(law_relation) — 모두 기본=미리보기, --apply 로만 운영 DB 에 쓴다. 일일 실행 시간(00:00~00:30)을 피한다.
+    Task("relation:sync", "scripts.core.relations.cli", "법령 관계 정보", DRY_RUN_DEFAULT,
+         "법령 위임·체계도를 법제처 API 로 계산해 law_relation 에 넣기(--kind --owner --scope --force, --apply 로 저장)", ("sync",)),
+    Task("relation:init-indexes", "scripts.core.relations.cli", "법령 관계 정보", DRY_RUN_DEFAULT,
+         "law_relation 컬렉션·색인 만들기(1회, --apply 로 생성 — 운영 DB 변경 승인 필요)", ("init-indexes",)),
+    Task("relation:prune", "scripts.core.relations.cli", "법령 관계 정보", DRY_RUN_DEFAULT,
+         "주인(현행 법령)이 없어진 관계 문서 정리(--apply 로 삭제)", ("prune",)),
+    Task("relation:report", "scripts.core.relations.cli", "법령 관계 정보", READ_ONLY,
+         "검수용 CSV: 해석 못 한 위임 대상 목록", ("report",)),
 
     # 데이터 정비(문단·텍스트 정리 — 순서는 docs/manual-tasks.md)
     Task("fix:rescrape-paragraphs", "scripts.migrations.rescrape_paragraphs", "데이터 정비", DRY_RUN_DEFAULT,
@@ -82,6 +94,8 @@ TASKS = [
          "빠진 법령·행정규칙 별표를 채우고 머리글만 남은 깨진 표를 법령 API 선 그림으로 되살리기(--apply 로 저장)"),
     Task("fix:annex-text", "scripts.migrations.annex_text_cleanup", "데이터 정비", DRY_RUN_DEFAULT,
          "별표 본문의 <br> 흔적 정리(--apply --backup 으로 저장)와 깨진 수식 글자·재검토 필요·못 읽은 쪽 건수 확인"),
+    Task("fix:annex-reextract", "scripts.migrations.annex_reextract", "데이터 정비", DRY_RUN_DEFAULT,
+         "깨진 기호·못 읽은 쪽이 남은 별표를 원본 PDF 에서 다시 추출(기본 목록만, --extract 미리 보기, --apply --backup 으로 저장)"),
     Task("fix:law-meta", "scripts.migrations.law_meta_backfill", "데이터 정비", DRY_RUN_DEFAULT,
          "법령 대표 행 metadata 에 부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문 목록 채우기(--apply 로 저장)"),
     Task("fix:text-cleanup", "scripts.migrations.text_cleanup", "데이터 정비", DRY_RUN_DEFAULT,

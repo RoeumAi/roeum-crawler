@@ -5,7 +5,9 @@
 이미 저장된 문서는 이 도구로 한 번 채운다.
 
 본문(`content`)·`content_hash`·`embedding_hash`·임베딩은 건드리지 않는다. 값이 바뀐 대표 행만 `metadata.updated_at` 을 갱신한다.
-되돌리려면 대표 행에서 `law_meta.META_KEYS` 일곱 칸을 지우면 된다(옛 값이 없던 칸이라 따로 백업하지 않는다).
+이번 응답에 없는 `law_meta.META_KEYS` 칸은 대표 행에서 지운다(미리 보기의 `unset_keys`·'지울 칸' 줄로 먼저 확인).
+되돌리려면 대표 행에서 일곱 칸을 지우고 다시 채운다(원본 응답에서 만든 값이라 따로 백업하지 않는다).
+한 문서의 해석·쓰기 실패는 `parse_failed`·`write_failed` 로 세고 다음 문서를 계속한다(종료코드 1).
 
     python3 manual.py fix:law-meta                       # 미리 보기(운영 DB 읽기만 + 상세 API 호출)
     python3 manual.py fix:law-meta --samples 3           # 표본 diff 를 더 보기
@@ -59,6 +61,12 @@ def plan_row(row: dict, wanted: Dict[str, object]) -> Dict[str, object]:
     return {key: value for key, value in wanted.items() if stored.get(key) != value}
 
 
+def vanished_keys(row: dict, wanted: Dict[str, object]) -> List[str]:
+    """저장돼 있는데 이번 응답에는 없는 META_KEYS 칸(서식이 모두 빠진 판본의 옛 forms 등)."""
+    stored = row.get("metadata") or {}
+    return [key for key in META_KEYS if key in stored and key not in wanted]
+
+
 def stored_documents(collection, doc_ids: Optional[set] = None) -> Dict[str, List[dict]]:
     query = {"metadata.is_active": True, "metadata.search_only": {"$ne": True}}
     if doc_ids:
@@ -76,7 +84,7 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
     stat = {"documents": len(documents), "fetch_failed": 0, "no_law_body": 0, "unchanged": 0, "to_write": 0,
             "written": 0, "no_representative": 0, "no_mst": 0, "keys": {k: 0 for k in META_KEYS},
             "deleted_total": 0, "docs_with_deleted": 0, "docs_with_later_deleted": 0, "forms_total": 0, "max_meta_bytes": 0,
-            "total_meta_bytes": 0}
+            "total_meta_bytes": 0, "parse_failed": 0, "write_failed": 0, "unset_keys": {k: 0 for k in META_KEYS}}
     shown = 0
     for number, (doc_id, rows) in enumerate(sorted(documents.items()), start=1):
         if limit and number > limit:
@@ -95,7 +103,12 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
             stat["fetch_failed"] += 1
             out(f"  조회 실패: {doc_id} (MST {mst})")
             continue
-        wanted = law_document_meta(record)
+        try:
+            wanted = law_document_meta(record)
+        except Exception as exc:  # 한 문서의 이상한 응답 때문에 전체를 멈추지 않는다
+            stat["parse_failed"] += 1
+            out(f"  해석 실패: {doc_id} (MST {mst}): {type(exc).__name__}: {exc}")
+            continue
         if not wanted:
             stat["no_law_body"] += 1
             out(f"  법령 본체 없음: {doc_id} (MST {mst})")
@@ -111,10 +124,15 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
         for key in wanted:
             stat["keys"][key] += 1
         changed = plan_row(rep, wanted)
-        if not changed:
+        removed = vanished_keys(rep, wanted)
+        if not changed and not removed:
             stat["unchanged"] += 1
             continue
         stat["to_write"] += 1
+        for key in removed:
+            stat["unset_keys"][key] += 1
+        if removed:
+            out(f"  지울 칸: doc_id={doc_id} MST={mst} 대표 행 {rep.get('article_number')}: {', '.join(removed)}")
         if shown < samples:
             shown += 1
             out(f"  [표본] doc_id={doc_id} MST={mst} 대표 행 {rep.get('article_number')} 새 칸: "
@@ -123,9 +141,15 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
                 if key in changed:
                     out(f"      {key}: {json.dumps(changed[key], ensure_ascii=False)[:400]}")
         if apply:
-            update = {f"metadata.{k}": v for k, v in changed.items()}
-            update["metadata.updated_at"] = datetime.now().isoformat()
-            stat["written"] += collection.update_one({"_id": rep["_id"]}, {"$set": update}).modified_count
+            update = {"$set": {f"metadata.{k}": v for k, v in changed.items()}}
+            update["$set"]["metadata.updated_at"] = datetime.now().isoformat()
+            if removed:
+                update["$unset"] = {f"metadata.{k}": "" for k in removed}
+            try:
+                stat["written"] += collection.update_one({"_id": rep["_id"]}, update).modified_count
+            except Exception as exc:
+                stat["write_failed"] += 1
+                out(f"  쓰기 실패: {doc_id} (MST {mst}): {type(exc).__name__}: {exc}")
     return stat
 
 
@@ -147,7 +171,7 @@ def main(argv=None) -> int:
     print("\n" + json.dumps(stat, ensure_ascii=False, indent=1))
     if not args.apply:
         print("미리 보기만 했다. 반영하려면 --apply")
-    return 1 if stat["fetch_failed"] else 0
+    return 1 if stat["fetch_failed"] or stat["parse_failed"] or stat["write_failed"] else 0
 
 
 if __name__ == "__main__":

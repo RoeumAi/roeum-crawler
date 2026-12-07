@@ -20,6 +20,7 @@ from typing import Callable, Collection, Optional
 import requests
 
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
+from scripts.core.annex_units import DOWNLOAD_BASE, annex_number, is_annex_unit
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
 )
@@ -28,7 +29,6 @@ from scripts.utils.document_extraction import ExtractServerUnavailable, call_ext
 
 logger = logging.getLogger(__name__)
 
-DOWNLOAD_BASE = "https://www.law.go.kr"
 # 표를 API 선 그림으로 되살린 별표의 extraction_quality 표시
 TABLE_RESTORED_QUALITY = {"table_source": "lawgokr_box_text"}
 EXTRACTABLE = (".pdf", ".hwpx", ".hwp")
@@ -50,15 +50,6 @@ def _as_list(value) -> list:
     return value if isinstance(value, list) else [value]
 
 
-def _annex_number(number: str, branch: str = "") -> str:
-    """API 의 별표번호 '0001'·가지번호 '02' → '1'·'1의2'. 번호 없음('0000')은 ''."""
-    main = int(number) if str(number).strip().isdigit() else 0
-    sub = int(branch) if str(branch).strip().isdigit() else 0
-    if not main:
-        return ""
-    return f"{main}의{sub}" if sub else str(main)
-
-
 def _flatten(value) -> str:
     if isinstance(value, list):
         return "\n".join(_flatten(v) for v in value)
@@ -68,9 +59,9 @@ def _flatten(value) -> str:
 def annexes_from_units(units) -> list[Annex]:
     annexes = []
     for unit in _as_list(units):
-        if (unit.get("별표구분") or "별표") != "별표":
+        if not is_annex_unit(unit):
             continue  # 별지 서식은 빈 양식이라 넣지 않는다
-        number = _annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", ""))
+        number = annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", ""))
         title = (unit.get("별표제목") or "").strip()
         pdf, hwp = unit.get("별표서식PDF파일링크"), unit.get("별표서식파일링크")
         link = pdf or hwp or ""
@@ -138,7 +129,7 @@ def adrule_annexes(record: dict) -> list[Annex]:
     annexes = []
     for stem, (link, name) in by_stem.items():
         match = ANNEX_NAME.search(stem)
-        number = _annex_number(match.group(1) or "", match.group(2) or "") if match else ""
+        number = annex_number(match.group(1) or "", match.group(2) or "") if match else ""
         annexes.append(Annex(article_number=f"별표{number}", title=stem, url=link, file_name=name))
     return unique_numbers(sorted(annexes, key=lambda a: a.article_number))
 

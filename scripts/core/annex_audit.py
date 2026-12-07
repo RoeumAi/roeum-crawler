@@ -42,8 +42,9 @@ from urllib.parse import parse_qs, urlparse
 
 from scripts.core.annex_search_chunks import search_documents
 from scripts.core.identifiers import article_chunk_id
+from scripts.core.annex_units import annex_number
 from scripts.core.lawgokr_annex import (
-    _annex_number, adrule_annexes, annex_articles, annex_metadata, law_annexes, record_reference_text,
+    adrule_annexes, annex_articles, annex_metadata, law_annexes, record_reference_text,
 )
 from scripts.core.lawgokr_openapi import ORG_CODES, PAGE_SIZE, search
 from scripts.core.lawgokr_stable_id import fetch_record
@@ -122,7 +123,7 @@ def list_row_number(row: dict) -> str:
     (번호 4 + 가지번호 2) 하나다. 상세 응답처럼 `별표가지번호` 칸이 따로 오면 그 값을 먼저 쓴다."""
     number = str(row.get("별표번호") or "")
     main, tail = (number[:4], number[4:]) if len(number) == 6 else (number, "")
-    return _annex_number(main, str(row.get("별표가지번호") or "").strip() or tail)
+    return annex_number(main, str(row.get("별표가지번호") or "").strip() or tail)
 
 
 def fetch_listed_annexes(kind: Kind, get=None, pause_seconds: float = LIST_PAUSE_SECONDS,

@@ -2,6 +2,7 @@
 import unittest
 
 from scripts.core.database.source_versioning import sha256_content
+from scripts.core.lawgokr_annex import annexes_from_units
 from scripts.core.law_meta import (
     law_document_meta, parse_article_effective_dates, parse_deleted_articles, parse_addenda, parse_forms, _lines,
 )
@@ -172,6 +173,34 @@ class FormsTest(unittest.TestCase):
         for value in (None, "", {}, ["글"]):
             self.assertEqual(parse_forms(value), [])
 
+    def test_deleted_only_when_whole_title_is_the_marker(self):
+        for title in ("삭제 &lt;2017. 6. 28.&gt;", "삭  제 &lt;2017.6.28&gt;", "삭제&lt; 2017. 6. 28.&gt;", "삭제(2017.6.28)", "삭제"):
+            self.assertTrue(parse_forms(form("0001", title))[0].get("deleted"), title)
+        for title in ("삭제신청서", "삭제 요청서", "삭제(개인정보) 신청서", "개인정보 삭제"):
+            self.assertNotIn("deleted", parse_forms(form("0001", title))[0], title)
+
+    def test_every_non_annex_kind_is_a_form_and_annexes_get_the_rest(self):
+        units = [form("0001", "서식", kind="서식 "), form("0000", "관계 서식집", kind="부록"), form("0002", "별지", kind="별지"),
+                 form("0003", "별표", kind=" 별표 ", 별표내용="| 표 |"), form("0004", "구분 없음", kind="", 별표내용="| 표 |")]
+        self.assertEqual([f["title"] for f in parse_forms(units)], ["서식", "관계 서식집", "별지"])
+        self.assertEqual([a.article_number for a in annexes_from_units(units)], ["별표3", "별표4"])
+
+    def test_first_non_empty_link_and_https(self):
+        one = form("0001", "가", 별표서식PDF파일링크=["", "/LSW/a"], 별표서식파일링크="http://www.law.go.kr/LSW/b")
+        self.assertEqual(parse_forms(one), [{"number": "1", "title": "가", "pdf_url": "https://www.law.go.kr/LSW/a",
+                                             "hwp_url": "https://www.law.go.kr/LSW/b"}])
+
+    def test_unicode_digit_number_is_ignored_not_raised(self):
+        self.assertEqual(parse_forms(form("²", "가", branch="²")), [{"title": "가"}])
+
+    def test_parser_module_does_not_load_network_stack(self):
+        import subprocess
+        import sys
+        code = ("import sys, scripts.core.law_meta; "
+                "print([m for m in ('requests', 'scripts.core.lawgokr_annex') if m in sys.modules])")
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        self.assertEqual(done.stdout.strip(), "[]")
+
     def test_document_meta_has_forms_only_when_present(self):
         self.assertEqual(len(law_document_meta({"법령": {"별표": {"별표단위": FORM_UNITS}}})["forms"]), 4)
         self.assertNotIn("forms", law_document_meta({"법령": {"별표": {"별표단위": FORM_UNITS[:1]}}}))
@@ -261,6 +290,47 @@ class BackfillTest(unittest.TestCase):
         again = self.run_tool(apply=True)
         self.assertEqual((again["to_write"], again["unchanged"], again["written"]), (0, 1, 0))
         self.assertEqual(rep["metadata"]["updated_at"], stamp)
+
+    def test_vanished_keys_are_unset_on_representative(self):
+        rep = self.db["law"].docs[2]
+        rep["metadata"].update(forms=[{"title": "옛 서식"}], revision_reason="옛 이유")
+        preview = self.run_tool()
+        self.assertEqual((preview["unset_keys"]["forms"], preview["unset_keys"]["revision_reason"]), (1, 0))
+        self.assertIn("forms", rep["metadata"])  # 미리 보기는 지우지 않는다
+        self.run_tool(apply=True)
+        self.assertNotIn("forms", rep["metadata"])
+        self.assertNotEqual(rep["metadata"]["revision_reason"], "옛 이유")
+        self.assertEqual((rep["content"], rep["content_hash"]), ("본문", "h"))
+
+    def test_only_vanished_key_is_still_a_change(self):
+        self.run_tool(apply=True)
+        rep = self.db["law"].docs[2]
+        rep["metadata"].update(forms=[{"title": "옛 서식"}], updated_at="2026-10-01")
+        stat = self.run_tool(apply=True)
+        self.assertEqual((stat["to_write"], stat["written"]), (1, 1))
+        self.assertNotIn("forms", rep["metadata"])
+        self.assertNotEqual(rep["metadata"]["updated_at"], "2026-10-01")
+
+    def test_one_broken_document_does_not_stop_the_rest(self):
+        from unittest.mock import patch
+        real = tool.law_document_meta
+
+        def parse(record):
+            if record == "깨짐":
+                raise ValueError("깨진 응답")
+            return real(record)
+        self.db["law"].docs.append(law_row(7, "100", "1", 0))  # 정렬상 285279 보다 앞
+        self.fetch = lambda target, mst: "깨짐" if mst == "100" else RECORD if mst == "285279" else None
+        with patch.object(tool, "law_document_meta", parse):
+            stat = self.run_tool(apply=True)
+        self.assertEqual((stat["parse_failed"], stat["written"]), (1, 1))
+
+    def test_one_failed_write_does_not_stop_the_rest(self):
+        self.db["law"].docs.append(law_row(7, "100", "1", 0))
+        self.fetch = lambda target, mst: RECORD if mst in ("100", "285279") else None
+        self.db["law"].fail_update = lambda update, filter_: filter_.get("_id") == 7
+        stat = self.run_tool(apply=True)
+        self.assertEqual((stat["write_failed"], stat["written"]), (1, 1))
 
     def test_doc_id_filter(self):
         self.run_tool(doc_ids={"222"})

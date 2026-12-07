@@ -15,15 +15,15 @@
 - `deleted_articles`: [{article_number, deleted_on, effective?}] 삭제된 조. article_number 는 저장 행과 같은 모양('35', '102.2'),
   deleted_on 은 꺾쇠 안 날짜(읽지 못하면 null), effective 는 그 조가 문서 시행일보다 늦게 시행될 때만(공포본 응답이라 시행 전
   삭제가 섞인다)
-- `forms`: [{number?, title, pdf_url?, hwp_url?, deleted?}] 별지 서식 목록(응답 `별표단위` 중 `별표구분="서식"`). 응답의 서식
-  단위를 하나도 빼지 않는다. 번호만 남은 '삭제 <날짜>' 자리는 `deleted: true`. 파일 본문은 받지 않는다(임베딩 없음).
+- `forms`: [{number?, title, pdf_url?, hwp_url?, deleted?}] 별지 서식 목록(응답 `별표단위` 중 `별표구분` 이 별표가 아닌 것: '서식', 서식집인 '부록' 등). 응답의 서식
+  단위를 하나도 빼지 않는다. 제목 전체가 '삭제 <날짜>' 표시인 자리는 `deleted: true`. 파일 본문은 받지 않는다(임베딩 없음).
   number 는 별표 행과 같은 모양('1', '3의2'), 파일 링크는 판본마다 바뀐다
 """
 import html
 import re
 from typing import Any, Dict, List, Optional
 
-from scripts.core.lawgokr_annex import DOWNLOAD_BASE, _annex_number
+from scripts.core.annex_units import DOWNLOAD_BASE, annex_number, is_annex_unit
 
 META_KEYS = ("addenda", "revision_reason", "abbreviation", "contact_departments",
              "article_effective_dates", "deleted_articles", "forms")
@@ -31,6 +31,8 @@ META_KEYS = ("addenda", "revision_reason", "abbreviation", "contact_departments"
 _DELETED = re.compile(r"^제(\d+)조(?:의(\d+))?\s*삭제\s*(?:<([^>]*)>)?\s*$")
 _DATE = re.compile(r"(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})")
 _EFFECTIVE_SPLIT = re.compile(r"(\d{8}):")
+# 제목 전체가 삭제 표시인 서식 자리: '삭제', '삭  제 <2017. 6. 28.>', '삭제(2017.6.28)'. '삭제신청서' 는 실제 서식이다
+_DELETED_FORM = re.compile(r"삭\s*제\s*(?:<[^>]*>|\([\d.\s]*\))?")
 
 
 def _as_list(value: Any) -> list:
@@ -130,21 +132,23 @@ def parse_departments(value: Any) -> List[dict]:
 
 
 def _file_url(value: Any) -> Optional[str]:
-    link = str(next(iter(_as_list(value)), "") or "").strip()
+    link = next((text for item in _as_list(value) if (text := str(item or "").strip())), None)
     if not link:
         return None
-    return DOWNLOAD_BASE + link if link.startswith("/") else link
+    if link.startswith("/"):
+        return DOWNLOAD_BASE + link
+    return "https://" + link[len("http://"):] if link.startswith("http://") else link
 
 
 def parse_forms(units: Any) -> List[dict]:
     result = []
     for unit in _as_list(units):
-        if not isinstance(unit, dict) or unit.get("별표구분") != "서식":
+        if not isinstance(unit, dict) or is_annex_unit(unit):
             continue
         title = " ".join(html.unescape(str(unit.get("별표제목") or "")).split())
-        item = {"number": _annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", "")), "title": title,
+        item = {"number": annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", "")), "title": title,
                 "pdf_url": _file_url(unit.get("별표서식PDF파일링크")), "hwp_url": _file_url(unit.get("별표서식파일링크")),
-                "deleted": title.startswith("삭제")}
+                "deleted": bool(_DELETED_FORM.fullmatch(title))}
         result.append({k: v for k, v in item.items() if v})
     return result
 

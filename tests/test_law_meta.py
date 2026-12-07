@@ -1,8 +1,9 @@
 """법령 대표 행 metadata(부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문): 파서와 백필 도구."""
 import unittest
 
+from scripts.core.database.source_versioning import sha256_content
 from scripts.core.law_meta import (
-    law_document_meta, parse_article_effective_dates, parse_deleted_articles, parse_addenda, _lines,
+    law_document_meta, parse_article_effective_dates, parse_deleted_articles, parse_addenda, parse_forms, _lines,
 )
 from scripts.law.logic.scraper import _article_doc_builder
 from scripts.migrations import law_meta_backfill as tool
@@ -139,6 +140,69 @@ class SaveIntegrationTest(unittest.TestCase):
              patch.object(law_scraper, "law_document_meta", side_effect=ValueError("boom")), \
              patch.object(law_scraper, "collect_annex_articles", return_value=([], 0)):
             self.assertEqual(law_scraper.save_to_mongodb(doc), "new_version")
+
+
+def form(number, title, branch="00", kind="서식", **extra):
+    return {"별표번호": number, "별표가지번호": branch, "별표구분": kind, "별표제목": title, **extra}
+
+
+FORM_UNITS = [
+    form("0001", "과태료의 부과기준", kind="별표", 별표내용="| 표 |"),
+    form("0001", "신청서", 별표서식PDF파일링크="/LSW/flDownload.do?flSeq=1", 별표서식파일링크="/LSW/flDownload.do?flSeq=2",
+         별표내용=[["■ 서식 글"]]),
+    form("0003", "선임 등  보고서", branch="02", 별표서식파일링크="/LSW/flDownload.do?flSeq=3"),
+    form("0004", "삭제 &lt;2017. 6. 28.&gt;"),
+    form("0000", "번호 없는 서식"),
+]
+
+
+class FormsTest(unittest.TestCase):
+    def test_every_form_unit_is_listed_and_annex_is_not(self):
+        base = "https://www.law.go.kr/LSW/flDownload.do?flSeq="
+        self.assertEqual(parse_forms(FORM_UNITS), [
+            {"number": "1", "title": "신청서", "pdf_url": base + "1", "hwp_url": base + "2"},
+            {"number": "3의2", "title": "선임 등 보고서", "hwp_url": base + "3"},
+            {"number": "4", "title": "삭제 <2017. 6. 28.>", "deleted": True},
+            {"title": "번호 없는 서식"},
+        ])
+
+    def test_single_unit_list_links_and_garbage(self):
+        one = form("0001", "가", 별표서식PDF파일링크=["https://example.invalid/a", "/b"])
+        self.assertEqual(parse_forms(one), [{"number": "1", "title": "가", "pdf_url": "https://example.invalid/a"}])
+        for value in (None, "", {}, ["글"]):
+            self.assertEqual(parse_forms(value), [])
+
+    def test_document_meta_has_forms_only_when_present(self):
+        self.assertEqual(len(law_document_meta({"법령": {"별표": {"별표단위": FORM_UNITS}}})["forms"]), 4)
+        self.assertNotIn("forms", law_document_meta({"법령": {"별표": {"별표단위": FORM_UNITS[:1]}}}))
+        self.assertNotIn("forms", law_document_meta(RECORD))
+
+    def test_forms_do_not_change_rows_or_content_hash(self):
+        """서식이 있어도 저장 행의 수·본문·content_hash 는 같다(바뀌면 재임베딩된다)."""
+        from unittest.mock import Mock, patch
+        from scripts.law.logic import scraper as law_scraper
+
+        def save(units):
+            repo = Mock()
+            repo.collection.find_one.return_value = None
+            repo.collection.find.return_value = []
+            repo.upsert_with_change_detection.side_effect = lambda doc: (
+                doc["doc_id"], {"action": "insert", "version": 1, "changed_fields": []})
+            doc = {"doc_id": "law-1", "title": "t", "sub_title": "", "content": "[제1조(목적)]\n가\n\n[제2조(정의)]\n나",
+                   "metadata": {"source_url": "https://example.invalid"}}
+            record = {"법령": {"기본정보": {"법령ID": "L1"}, "별표": {"별표단위": units}}}
+            with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \
+                 patch.object(law_scraper, "UnifiedDocumentRepository", return_value=repo), \
+                 patch.object(law_scraper, "fetch_record", return_value=record):
+                self.assertEqual(law_scraper.save_to_mongodb(doc), "new_version")
+            return [c.args[0] for c in repo.upsert_with_change_detection.call_args_list]
+
+        without, with_forms = save([]), save(FORM_UNITS[1:])
+        self.assertEqual(len(with_forms[0]["metadata"].pop("forms")), 4)
+        self.assertEqual([r["chunk_id"] for r in with_forms], [r["chunk_id"] for r in without])
+        self.assertEqual([sha256_content(r["content"]) for r in with_forms],
+                         [sha256_content(r["content"]) for r in without])
+        self.assertEqual(with_forms, without)  # 대표 행의 forms 말고는 아무것도 다르지 않다
 
 
 def law_row(_id, doc_id, number, index, **meta):

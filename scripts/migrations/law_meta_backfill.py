@@ -1,11 +1,11 @@
-"""법령 대표 행 metadata 에 부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문을 채운다(manage fix:law-meta, 기본 미리 보기).
+"""법령 대표 행 metadata 에 부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문·서식 목록을 채운다(manage fix:law-meta, 기본 미리 보기).
 
 대상은 `law` 의 켜진 문서 전부(현행·시행 예정, 일일 목록에 없는 문서 포함). 문서마다 상세 API(`target=law&MST=`)를 한 번 부른다.
 칸의 뜻과 대표 행 고르는 법은 `scripts/core/law_meta.py`. 일일 수집은 새로 저장하는 문서에만 같은 칸을 넣으므로,
 이미 저장된 문서는 이 도구로 한 번 채운다.
 
 본문(`content`)·`content_hash`·`embedding_hash`·임베딩은 건드리지 않는다. 값이 바뀐 대표 행만 `metadata.updated_at` 을 갱신한다.
-되돌리려면 대표 행에서 `law_meta.META_KEYS` 여섯 칸을 지우면 된다(옛 값이 없던 칸이라 따로 백업하지 않는다).
+되돌리려면 대표 행에서 `law_meta.META_KEYS` 일곱 칸을 지우면 된다(옛 값이 없던 칸이라 따로 백업하지 않는다).
 
     python3 manual.py fix:law-meta                       # 미리 보기(운영 DB 읽기만 + 상세 API 호출)
     python3 manual.py fix:law-meta --samples 3           # 표본 diff 를 더 보기
@@ -75,7 +75,7 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
     documents = stored_documents(collection, doc_ids)
     stat = {"documents": len(documents), "fetch_failed": 0, "no_law_body": 0, "unchanged": 0, "to_write": 0,
             "written": 0, "no_representative": 0, "no_mst": 0, "keys": {k: 0 for k in META_KEYS},
-            "deleted_total": 0, "docs_with_deleted": 0, "docs_with_later_deleted": 0, "max_meta_bytes": 0,
+            "deleted_total": 0, "docs_with_deleted": 0, "docs_with_later_deleted": 0, "forms_total": 0, "max_meta_bytes": 0,
             "total_meta_bytes": 0}
     shown = 0
     for number, (doc_id, rows) in enumerate(sorted(documents.items()), start=1):
@@ -107,6 +107,7 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
         stat["deleted_total"] += len(deleted)
         stat["docs_with_deleted"] += bool(deleted)
         stat["docs_with_later_deleted"] += any(d.get("effective") for d in deleted)
+        stat["forms_total"] += len(wanted.get("forms") or [])
         for key in wanted:
             stat["keys"][key] += 1
         changed = plan_row(rep, wanted)
@@ -118,7 +119,7 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
             shown += 1
             out(f"  [표본] doc_id={doc_id} MST={mst} 대표 행 {rep.get('article_number')} 새 칸: "
                 + ", ".join(f"{k}({len(json.dumps(v, ensure_ascii=False))}자)" for k, v in changed.items()))
-            for key in ("abbreviation", "deleted_articles", "article_effective_dates"):
+            for key in ("abbreviation", "deleted_articles", "article_effective_dates", "forms"):
                 if key in changed:
                     out(f"      {key}: {json.dumps(changed[key], ensure_ascii=False)[:400]}")
         if apply:

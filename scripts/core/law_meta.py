@@ -15,12 +15,18 @@
 - `deleted_articles`: [{article_number, deleted_on, effective?}] 삭제된 조. article_number 는 저장 행과 같은 모양('35', '102.2'),
   deleted_on 은 꺾쇠 안 날짜(읽지 못하면 null), effective 는 그 조가 문서 시행일보다 늦게 시행될 때만(공포본 응답이라 시행 전
   삭제가 섞인다)
+- `forms`: [{number?, title, pdf_url?, hwp_url?, deleted?}] 별지 서식 목록(응답 `별표단위` 중 `별표구분="서식"`). 응답의 서식
+  단위를 하나도 빼지 않는다. 번호만 남은 '삭제 <날짜>' 자리는 `deleted: true`. 파일 본문은 받지 않는다(임베딩 없음).
+  number 는 별표 행과 같은 모양('1', '3의2'), 파일 링크는 판본마다 바뀐다
 """
+import html
 import re
 from typing import Any, Dict, List, Optional
 
+from scripts.core.lawgokr_annex import DOWNLOAD_BASE, _annex_number
+
 META_KEYS = ("addenda", "revision_reason", "abbreviation", "contact_departments",
-             "article_effective_dates", "deleted_articles")
+             "article_effective_dates", "deleted_articles", "forms")
 
 _DELETED = re.compile(r"^제(\d+)조(?:의(\d+))?\s*삭제\s*(?:<([^>]*)>)?\s*$")
 _DATE = re.compile(r"(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})")
@@ -123,6 +129,26 @@ def parse_departments(value: Any) -> List[dict]:
     return result
 
 
+def _file_url(value: Any) -> Optional[str]:
+    link = str(next(iter(_as_list(value)), "") or "").strip()
+    if not link:
+        return None
+    return DOWNLOAD_BASE + link if link.startswith("/") else link
+
+
+def parse_forms(units: Any) -> List[dict]:
+    result = []
+    for unit in _as_list(units):
+        if not isinstance(unit, dict) or unit.get("별표구분") != "서식":
+            continue
+        title = " ".join(html.unescape(str(unit.get("별표제목") or "")).split())
+        item = {"number": _annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", "")), "title": title,
+                "pdf_url": _file_url(unit.get("별표서식PDF파일링크")), "hwp_url": _file_url(unit.get("별표서식파일링크")),
+                "deleted": title.startswith("삭제")}
+        result.append({k: v for k, v in item.items() if v})
+    return result
+
+
 def law_document_meta(record: Optional[dict]) -> Dict[str, Any]:
     """상세 API 응답 전체 → 대표 행 metadata 에 넣을 칸. 법령 본체가 없으면 빈 dict(아무것도 쓰지 않는다)."""
     law = (record or {}).get("법령")
@@ -150,4 +176,8 @@ def law_document_meta(record: Optional[dict]) -> Dict[str, Any]:
     if isinstance(articles, dict):
         effective_map = {a: e["effective"] for e in effective_dates for a in e["articles"]}
         meta["deleted_articles"] = parse_deleted_articles(articles.get("조문단위"), effective_map)
+    annexes = law.get("별표")
+    forms = parse_forms(annexes.get("별표단위") if isinstance(annexes, dict) else None)
+    if forms:
+        meta["forms"] = forms
     return meta

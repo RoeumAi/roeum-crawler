@@ -74,11 +74,12 @@ python3 manual.py <작업> [인자...]    # 실행
 해마다 새로 고시되는 행정규칙(산재보험료율·보상기준 금액·최저임금 고시 등)의 지난 버전을 근거로 인용할 수 있게 넣는다. 일일 크롤링은 현행·시행예정만 켜 두기 때문이다.
 
 - 저장 위치는 `adrule` 의 **옛 판본 행**(`metadata.is_active=false`·`history=true`, 임베딩 칸 없음)이다. 현행 판정·시행예정 비교는 켜진 행만 읽는다. 서버가 이 행을 고시 연혁으로 읽어 **공개**하므로, 본문은 메모리에 먼저 받아 온전히 읽은 판본만 넣는다.
-- 넣지 않고 실패로 세는 판본: 저장 실패·일부 추출(`save_incomplete`·`pdf_extraction_status=partial`)·행정규칙ID 확인 실패·본문과 연혁의 시행일 불일치. 다음 실행에서 다시 시도한다.
+- 넣지 않고 실패로 세는 판본: 저장 실패·일부 추출(`save_incomplete`·`pdf_extraction_status=partial`)·행정규칙ID 확인 실패·본문과 연혁의 시행일 불일치, 본문이 "별지와 같다"인데 별지 표가 저장되지 않는 경우(별지 단위는 저장 경로가 빈 서식으로 보고 뺀다 — 산재보험료율 고시가 해당). 다음 실행에서 다시 시도한다.
 - law.go.kr 연혁 검색(`nw=2`)에서 같은 행정규칙ID의 확정 고시만 고른다. "…안 고시"(결정 전 공고), 자기 시행일에 뒤 발령본으로 바뀐 버전, 이미 `adrule` 에 있는 버전은 넣지 않는다.
-- 각 행에 `effective_to`(다음 버전 시행일 전날)·`superseded_by`(다음 버전 doc_id)·`history: true`를 남긴다. 같은 행정규칙ID의 연혁 행은 시행일 순으로 `version`·`previous_version_id` 를 잇고, 이미 있던 연혁 행은 이 두 값(과 `current_version`)만 바뀔 수 있다. 현행 행은 바꾸지 않는다.
+- 예외: 일일 수집이 끈 옛 판본(켜진 행이 없고 `history` 표시도 없음)은 다시 읽지 않고 연혁 표시·`effective_to`·`superseded_by`·사슬만 더한다(서버는 표시가 있는 행만 읽는다). 칸마다 가장 새 내용 행만, 검색 조각 제외. 대상 규칙 밖의 꺼진 판본은 건드리지 않는다.
+- 각 행에 `effective_to`(다음 버전 시행일 전날)·`superseded_by`(다음 버전 doc_id)·`history: true`를 남긴다. 같은 행정규칙ID의 연혁 행은 시행일 순으로 `version`·`previous_version_id` 를 잇고(`move:adrule-history` 와 같은 함수), 이미 있던 연혁 행은 이 두 값(과 `current_version`)만 바뀔 수 있다. 현행 행은 바꾸지 않는다. 저장 중 끊기면 같은 명령을 다시 돌려 사슬을 맞춘다(넣을 판본이 없어도 맞춘다).
 - `--annual` 은 산재·임금 연도 고시 15종(`history_import.ANNUAL_NOTICES`)을 2015년 이후 적용분까지 다룬다. 한 규칙만 넣을 때는 `--adrule-id`·`--query`.
-- 기본은 계획만, `--extract` 는 본문까지 읽어 행 수·크기를 보고(쓰기 없음), `--apply --backup <새 파일 | ->` 로 저장한다. 되돌리기(별도 승인): 백업에서 `relink` 표시가 없는 줄의 `_id` 는 이번에 넣은 행이고, `relink: true` 줄은 `before` 값으로 되돌린다.
+- 기본은 계획만, `--extract` 는 본문까지 읽어 행 수·크기를 보고(쓰기 없음), `--apply --backup <새 파일 | ->` 로 저장한다. 되돌리기(별도 승인): 백업에서 `relink`·`adopt` 표시가 없는 줄의 `_id` 는 이번에 넣은 행이고, `relink: true`·`adopt: true` 줄은 지우지 않고 `before` 값으로 되돌린다(`before` 가 null 인 칸은 없앤다).
 - 본문은 일일 크롤링과 같은 경로(상세 페이지 + 첨부 원본 추출)라 추출 서버가 필요하다. 운영에서는 크롤러 ECS 태스크로 돌린다.
 
 ```bash
@@ -108,9 +109,9 @@ python3 manual.py import:law-history --cache-dir /tmp/law-history-cache --apply 
 
 - 옮길 행: `adrule_history` 의 켜진 행을 문서(`doc_id`) 단위로 고른다. 켜진 행이 없거나(추출 실패로 꺼 둔 버전) 일부만 읽은 행(`save_incomplete`·`pdf_extraction_status=partial`)이 있거나 `adrule` 에 같은 `doc_id` 가 이미 있는 문서는 건너뛰고 미리 보기에 이유를 낸다.
 - `_id`·`doc_id`(행정규칙일련번호)·`chunk_id`·본문·`content_hash`·`source_version_id`·`effective_to`·`superseded_by` 는 그대로다. 같은 `_id` 를 쓰므로 다시 실행하면 빠진 행만 채운다. 임베딩 칸(`embedding`·`embedding_hash`·`embed_recipe`·`embedding_updated_at`·`is_searchable`)은 비운다. `metadata.moved_from="adrule_history"`·`history_run_id` 를 더한다.
-- 사슬: 같은 행정규칙ID 안에서 시행일 순으로 같은 칸(chunk_id 에서 doc_id 를 뺀 것)의 앞 행 `_id` 를 `previous_version_id`, 순서를 `version`·`current_version`(1부터)로 매긴다. **현행 `adrule` 행은 바꾸지 않는다**(법령과 같은 안전 조건). 시간 순서는 `effective` 로 읽는다. 앞 판본이 나중에 옮겨지거나(추출을 고친 뒤) 더 옛 연혁이 더해지면, 이미 옮겨 둔 행(`moved_from=adrule_history`)의 `version`·`previous_version_id` 만 다시 잇는다(바꾸기 전 값은 백업에 남긴다).
+- 사슬: 같은 행정규칙ID 안에서 시행일 순으로 같은 칸(chunk_id 에서 doc_id 를 뺀 것)의 앞 행 `_id` 를 `previous_version_id`, 순서를 `version`·`current_version`(1부터)로 매긴다. **현행 `adrule` 행은 바꾸지 않는다**(법령과 같은 안전 조건). 시간 순서는 `effective` 로 읽는다. 앞 판본이 나중에 옮겨지거나(추출을 고친 뒤) 더 옛 연혁이 더해지면, 저장된 연혁 행(옮긴 것·`import:adrule-history` 가 넣은 것)의 `version`·`previous_version_id` 만 다시 잇는다(바꾸기 전 값은 백업에 남긴다).
 - 일일 흐름 보호: 현행 판정(`refresh_current_status_flow`)·시행예정 비교(`upcoming_diff_sync`)는 `is_active=true` 행만 읽고, 승격은 `is_active != false` 행만 켜므로 옮긴 행을 건드리지 않는다(시험: `tests/test_adrule_history_to_adrule.py`). 일일 수집의 "이미 수집" 판단(`get_crawled_effective_dates`)은 꺼진 행도 존재로 본다.
-- `adrule_history` 는 지우지 않는다(서버·내보내기·MCP 가 아직 읽는다). 되돌리기(별도 승인): 백업에서 `relink` 표시가 없는 줄의 `_id` 는 이번에 넣은 행이라 `adrule` 에서 `metadata.moved_from=adrule_history` 인 것만 지운다. `relink: true` 줄은 이미 있던 행이라 **지우지 않고** `before` 의 `version`·`current_version`·`previous_version_id` 로 되돌린다.
+- 이 도구는 `adrule_history` 를 지우지 않는다(서버는 `adrule` 의 연혁 행을 읽는다). 되돌리기(별도 승인): 백업에서 `relink` 표시가 없는 줄의 `_id` 는 이번에 넣은 행이라 `adrule` 에서 `metadata.moved_from=adrule_history` 인 것만 지운다. `relink: true` 줄은 이미 있던 행이라 **지우지 않고** `before` 의 `version`·`current_version`·`previous_version_id` 로 되돌린다.
 - `--apply` 는 `--backup <새 파일 | ->` 이 필수다(`-` 는 ECS 일회성 실행용 `BACKUP_JSONL` 로그 줄).
 
 ```bash

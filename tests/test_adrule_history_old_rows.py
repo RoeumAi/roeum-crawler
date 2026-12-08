@@ -10,6 +10,7 @@ from scripts.adrule.logic import scraper
 from scripts.adrule.logic.scraper import SaveTarget
 from scripts.core.database.memory_db import MemoryDB
 from scripts.core.flows.refresh_current_status_flow import refresh_collection
+from scripts.migrations import adrule_history_to_adrule as move
 from tests.test_adrule_history_import import RECORD, row
 
 
@@ -137,6 +138,136 @@ class ApplyTest(unittest.TestCase):
     def test_second_run_skips_stored_versions(self):
         db, _, _ = self.run_rule(True, self.RESULTS)
         self.assertEqual({"NOW", "A"}, hi.existing_doc_ids(db, "22271"))
+
+
+class SameDayTest(unittest.TestCase):
+    def test_predecessor_points_to_the_last_notice_of_a_same_day_group(self):
+        rows = [row("A", "고시", "20221201", "20230101", "1"), row("B", "고시", "20231201", "20240101", "2"),
+                row("C", "고시", "20231215", "20240101", "3"), row("D", "고시", "20241201", "20250101", "4")]
+        planned = hi.plan_history(rows, "2002374", set())
+        self.assertEqual([("A", "C", "2023-12-31"), ("C", "D", "2024-12-31")],
+                         [(v["doc_id"], v["superseded_by"], v["effective_to"]) for v in planned])
+
+
+class AnnexTableGuardTest(unittest.TestCase):
+    def test_body_pointing_to_a_missing_table_is_rejected(self):
+        rows = saved_rows("A", "2024-01-01")
+        rows[0]["content"] = '2024년도 "사업종류별 산재보험료율"은 별지와 같다.'
+        self.assertIn("별지", hi.reject_reason("success", rows, version("A", "2024-01-01"), "22271"))
+        rows.append({**saved_rows("A", "2024-01-01", is_annex=True)[0], "_id": "A-annex"})
+        self.assertIsNone(hi.reject_reason("success", rows, version("A", "2024-01-01"), "22271"))
+
+
+def stored(doc_id, effective, number, previous, **meta):
+    r = saved_rows(doc_id, effective)[0]
+    r["metadata"].update({"is_active": False, "history": True, "version": number, "current_version": number,
+                          "previous_version_id": previous, **meta})
+    return r
+
+
+class SharedChainTest(unittest.TestCase):
+    def test_move_rerun_keeps_a_chain_that_includes_imported_rows(self):
+        imported = stored("A", "2023-01-01", 1, None, history_source="import:adrule-history")
+        moved = stored("B", "2024-01-01", 2, "A-1", moved_from="adrule_history")
+        source = saved_rows("B", "2024-01-01")
+        db = MemoryDB()
+        db["adrule"].insert_many([imported, moved])
+        db["adrule_history"].insert_many(source)
+        result = move.run(Namespace(samples=0, apply=False, backup=None, run_id="r"), db, out=lambda *_: None)
+        self.assertEqual((0, 0), (result["new_rows"], result["relink"]))
+
+    def test_move_adds_an_older_version_to_the_same_chain(self):
+        db = MemoryDB()
+        db["adrule"].insert_many([stored("B", "2024-01-01", 1, None, history_source="import:adrule-history")])
+        db["adrule_history"].insert_many(saved_rows("A", "2023-01-01"))
+        move.run(Namespace(samples=0, apply=True, backup="-", run_id="r"), db, out=lambda *_: None)
+        by_doc = {r["doc_id"]: r["metadata"] for r in db["adrule"].find({})}
+        self.assertEqual((1, None), (by_doc["A"]["version"], by_doc["A"]["previous_version_id"]))
+        self.assertEqual((2, "A-1"), (by_doc["B"]["version"], by_doc["B"]["previous_version_id"]))
+
+
+class RecoverTest(unittest.TestCase):
+    def test_apply_with_nothing_to_insert_still_repairs_the_chain(self):
+        db = MemoryDB()  # 삽입 뒤 사슬을 잇기 전에 끊긴 상태
+        db["adrule"].insert_many([stored("A", "2023-01-01", 1, None), stored("B", "2024-01-01", 1, None)])
+        report = hi.import_rule(db, "22271", [], None, run_id="r", apply=True, backup=io.StringIO(), out=lambda *_: None)
+        self.assertEqual((0, 1), (report["inserted"], report["relink"]))
+        meta = db["adrule"].find_one({"doc_id": "B"})["metadata"]
+        self.assertEqual((2, "A-1"), (meta["version"], meta["previous_version_id"]))
+
+
+class MainTest(unittest.TestCase):
+    def run_main(self, db):
+        found = [row("B", "고시", "20231201", "20240101", "2", adrule_id="22271")]  # 최신 하나뿐 → 넣을 판본 없음
+        with patch.object(hi, "search_versions", return_value=found), \
+             patch("scripts.core.database.mongo_client.get_mongo_db", return_value=db), \
+             patch("sys.stdout", io.StringIO()) as out:
+            code = hi.main(["--adrule-id", "22271", "--query", "q", "--apply", "--backup", "-"])
+        return code, out.getvalue()
+
+    def test_rerun_after_an_interrupted_apply_repairs_the_chain(self):
+        db = MemoryDB()
+        db["adrule"].insert_many([stored("A", "2023-01-01", 1, None), stored("B", "2024-01-01", 1, None)])
+        code, _ = self.run_main(db)
+        self.assertEqual((0, "A-1"), (code, db["adrule"].find_one({"doc_id": "B"})["metadata"]["previous_version_id"]))
+
+    def test_database_error_is_reported_as_that_rule_failing(self):
+        db = MemoryDB()
+        db["adrule"].insert_many([stored("A", "2023-01-01", 1, None), stored("B", "2024-01-01", 1, None)])
+        db["adrule"].update_one = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down"))
+        code, out = self.run_main(db)
+        self.assertEqual(1, code)
+        self.assertIn("저장 실패: down", out)
+
+
+def switched_off(doc_id, effective, **meta):
+    r = saved_rows(doc_id, effective)[0]
+    del r["metadata"]["history"]
+    r["metadata"].update({"is_active": False, **meta})
+    return r
+
+
+class AdoptTest(unittest.TestCase):
+    """일일 수집이 끈 옛 판본(연혁 표시 없음)은 다시 읽지 않고 표시와 사슬만 더한다."""
+
+    def test_only_fully_switched_off_versions_without_history_are_adoptable(self):
+        db = MemoryDB()
+        current = saved_rows("NOW", "2026-01-01")[0]
+        del current["metadata"]["history"]
+        db["adrule"].insert_many([current, switched_off("OFF", "2025-01-01"), stored("H", "2024-01-01", 1, None)])
+        self.assertEqual(["OFF"], list(hi.switched_off_versions(db, "22271")))
+
+    def test_adoptable_rows_take_the_latest_content_and_skip_search_parts(self):
+        old = switched_off("OFF", "2025-01-01", version=1)
+        newer = {**switched_off("OFF", "2025-01-01", version=2), "_id": "newer"}
+        part = {**switched_off("OFF", "2025-01-01", search_only=True), "_id": "part", "chunk_id": "p"}
+        rows, reason = hi.adoptable_rows([old, newer, part], version("OFF", "2025-01-01"), "22271")
+        self.assertEqual((["newer"], None), ([r["_id"] for r in rows], reason))
+
+    def test_incomplete_or_quarantined_versions_are_not_adopted(self):
+        for meta in ({"save_incomplete": True}, {"quarantine": {"reason": "x"}}):
+            rows, reason = hi.adoptable_rows([switched_off("OFF", "2025-01-01", **meta)], version("OFF", "2025-01-01"), "22271")
+            self.assertEqual([], rows)
+            self.assertTrue(reason)
+
+    def test_apply_marks_the_old_version_and_keeps_content(self):
+        db = MemoryDB()
+        db["adrule"].insert_many([stored("A", "2024-01-01", 1, None), switched_off("OFF", "2025-01-01")])
+        planned = [version("OFF", "2025-01-01", "2025-12-31", "NOW")]
+        backup = io.StringIO()
+        preview = hi.import_rule(db, "22271", planned, None, run_id="r", apply=False, backup=None, out=lambda *_: None)
+        self.assertEqual((1, 0), (preview["adopted"], preview["rows"]))
+        self.assertNotIn("history", db["adrule"].find_one({"doc_id": "OFF"})["metadata"])
+        report = hi.import_rule(db, "22271", planned, None, run_id="r", apply=True, backup=backup, out=lambda *_: None)
+        found = db["adrule"].find_one({"doc_id": "OFF"})
+        meta = found["metadata"]
+        self.assertEqual((True, False, "2025-12-31", "NOW", 2, "A-1"),
+                         (meta["history"], meta["is_active"], meta["effective_to"], meta["superseded_by"],
+                          meta["version"], meta["previous_version_id"]))
+        self.assertEqual("2025-01-01 금액 1", found["content"])
+        self.assertEqual(1, report["adopted"])
+        line = json.loads(backup.getvalue().splitlines()[0])
+        self.assertEqual((True, "OFF-1", None), (line["adopt"], line["_id"], line["before"]["history"]))
 
 
 class ArgsTest(unittest.TestCase):

@@ -9,10 +9,10 @@
   (겹치면 그 문서는 건너뛰고 센다). 같은 `_id` 를 쓰므로 다시 실행해도 빠진 행만 채운다.
 - 바꾸는 칸: `metadata.is_active=false`, `history=true`, `is_upcoming=false`, `moved_from`·`history_run_id` 추가, 임베딩 칸
   (`embedding`·`embedding_hash`·`embed_recipe`·`embedding_updated_at`·`is_searchable`)은 비운다.
-- 사슬: 같은 행정규칙ID(`metadata.adrule_id`) 안에서 옮길 문서를 시행일 순으로 세워, 같은 칸(chunk_id 에서 doc_id 를 뺀 것)의 앞 행 `_id` 를
+- 사슬(`scripts/core/adrule_history_chain.py`): 같은 행정규칙ID(`metadata.adrule_id`)의 저장된 연혁 행 전체와 옮길 문서를 시행일 순으로 세워, 같은 칸(chunk_id 에서 doc_id 를 뺀 것)의 앞 행 `_id` 를
   `previous_version_id`, 순서를 `version`(1부터, `current_version` 도 같은 값)로 쓴다. **현행 `adrule` 행은 하나도 바꾸지 않는다**(법령과 같은 안전 조건).
   시간 순서는 항상 `effective` 로 읽고, 가장 최근 옛 판본이 다음 판본을 가리키는 `superseded_by`·`effective_to` 는 `adrule_history` 에 이미 있다.
-- `adrule_history` 컬렉션은 지우지 않는다(서버가 아직 읽는다). 기본은 미리 보기이고, `--apply` 는 `--backup <새 파일 | ->` 이 필요하다.
+- 이 도구는 `adrule_history` 를 지우지 않는다(서버는 이제 `adrule` 의 연혁 행을 읽는다). 기본은 미리 보기이고, `--apply` 는 `--backup <새 파일 | ->` 이 필요하다.
 """
 from __future__ import annotations
 
@@ -26,6 +26,9 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from scripts.core.adrule_history_chain import STORED_PROJECTION, chain_of, link, relink_update
+from scripts.core.adrule_history_chain import plan_chain as plan_with_stored
 
 SOURCE = "adrule_history"
 TARGET = "adrule"
@@ -65,13 +68,6 @@ def split_documents(rows: Iterable[dict]) -> Tuple[Dict[str, List[dict]], Dict[s
     return dict(by_doc), reasons
 
 
-def slot_key(row: dict) -> str:
-    """같은 칸(조·별표·검색 조각)을 버전 사이에서 알아보는 키: chunk_id 에서 doc_id 를 뺀 것."""
-    chunk_id = str(row.get("chunk_id") or "")
-    doc_id = str(row.get("doc_id") or "")
-    return chunk_id.replace(doc_id, "", 1) if doc_id and doc_id in chunk_id else (chunk_id or str(row.get("article_number") or ""))
-
-
 def version_order(doc_rows: List[dict]) -> Tuple[str, str, str]:
     meta = doc_rows[0].get("metadata") or {}
     return (str(meta.get("effective") or ""), str(meta.get("promulgation_date") or ""), str(doc_rows[0].get("doc_id")))
@@ -87,43 +83,13 @@ def to_adrule_row(row: dict, run_id: str) -> dict:
     return moved
 
 
-def plan_chain(docs: Dict[str, List[dict]], run_id: str, convert=to_adrule_row) -> List[dict]:
-    """옮길 문서들 → 사슬이 이어진 `adrule` 행 목록(행정규칙ID별 시행일 순)."""
-    groups: Dict[str, List[List[dict]]] = defaultdict(list)
-    for doc_rows in docs.values():
-        groups[str((doc_rows[0].get("metadata") or {}).get("adrule_id"))].append(doc_rows)
-    planned: List[dict] = []
-    for adrule_id in sorted(groups):
-        previous: Dict[str, dict] = {}
-        for doc_rows in sorted(groups[adrule_id], key=version_order):
-            for row in doc_rows:
-                new = convert(row, run_id)
-                key = slot_key(row)
-                before = previous.get(key)
-                meta = new["metadata"]
-                meta["version"] = meta["current_version"] = before["version"] + 1 if before else 1
-                meta["previous_version_id"] = before["_id"] if before else None
-                previous[key] = {"_id": new["_id"], "version": meta["version"]}
-                planned.append(new)
-    return planned
+def converted_rows(docs: Dict[str, List[dict]], run_id: str) -> List[dict]:
+    return [to_adrule_row(row, run_id) for doc_rows in docs.values() for row in doc_rows]
 
 
-def relink_changes(planned: List[dict], existing: Dict[str, dict]) -> List[Tuple[dict, dict]]:
-    """이미 옮겨 둔 행(`moved_from`=adrule_history) 중 새 계획의 사슬 칸과 다른 것 → (계획 행, 지금 값).
-
-    앞 판본이 나중에 옮겨지거나(추출을 고친 뒤) 더 옛 연혁이 더해지면 뒤 판본의 `previous_version_id`·`version` 이 달라진다."""
-    changed = []
-    for row in planned:
-        have = existing.get(str(row["_id"]))
-        meta = (have or {}).get("metadata") or {}
-        if not have or meta.get("moved_from") != SOURCE:
-            continue
-        now = {"version": meta.get("version"), "current_version": meta.get("current_version"),
-               "previous_version_id": meta.get("previous_version_id")}
-        want = {k: row["metadata"][k] for k in now}
-        if now != want:
-            changed.append((row, now))
-    return changed
+def plan_chain(docs: Dict[str, List[dict]], run_id: str) -> List[dict]:
+    """옮길 문서들 → 사슬이 이어진 `adrule` 행 목록(저장된 연혁이 없을 때의 모양)."""
+    return link(converted_rows(docs, run_id))
 
 
 def row_bytes(row: dict) -> int:
@@ -137,9 +103,7 @@ def run(args, db, out=print) -> dict:
     docs, skipped = split_documents(source_rows)
     target = db[TARGET]
     # 겹침: 같은 doc_id 가 adrule 에 이미 있으면(우리가 넣은 행이 아닌 것) 그 문서는 건너뛴다. 우리 행(같은 _id)은 다시 실행으로 본다.
-    existing = {str(r["_id"]): r for r in target.find({"doc_id": {"$in": list(docs)}},
-                                                      {"doc_id": 1, "metadata.moved_from": 1, "metadata.version": 1,
-                                                       "metadata.current_version": 1, "metadata.previous_version_id": 1})}
+    existing = {str(r["_id"]): r for r in target.find({"doc_id": {"$in": list(docs)}}, {"doc_id": 1})}
     overlapping = {}
     for doc_id, doc_rows in list(docs.items()):
         ours = {str(r["_id"]) for r in doc_rows}
@@ -147,9 +111,14 @@ def run(args, db, out=print) -> dict:
         if theirs - ours:
             overlapping[doc_id] = "adrule 에 같은 doc_id 가 이미 있음"
             del docs[doc_id]
-    planned = plan_chain(docs, run_id)
-    new_rows = [r for r in planned if str(r["_id"]) not in existing]
-    relink = relink_changes(planned, existing)
+    # 사슬은 옮길 행만이 아니라 그 행정규칙ID 의 저장된 연혁 행 전체(옮긴 것·import:adrule-history 가 넣은 것)로 세운다.
+    adrule_ids = sorted({str((d[0].get("metadata") or {}).get("adrule_id")) for d in docs.values()})
+    stored = list(target.find({"metadata.adrule_id": {"$in": adrule_ids}, "metadata.history": True}, STORED_PROJECTION))
+    candidates = converted_rows(docs, run_id)
+    new_rows, relink = plan_with_stored(stored, candidates)
+    kept = {str(r["_id"]) for r in stored}
+    linked = {str(r["_id"]): r for r in link(stored + [r for r in candidates if str(r["_id"]) not in kept])}
+    planned = [{**r, "metadata": {**r["metadata"], **chain_of(linked[str(r["_id"])])}} for r in candidates]
 
     out(f"adrule_history 행 {len(source_rows)}개 → 옮길 문서 {len(docs)}건·행 {len(planned)}개 "
         f"(이미 옮긴 행 {len(planned) - len(new_rows)}, 새로 넣을 행 {len(new_rows)}, 사슬을 다시 이을 행 {len(relink)})")
@@ -189,14 +158,11 @@ def run(args, db, out=print) -> dict:
             backup.flush()
             target.insert_many(batch, ordered=False)
             inserted += len(batch)
-        for row, before in relink:   # 먼저 옮긴 행 중 앞 판본이 뒤늦게 옮겨져 사슬이 달라진 것만 사슬 칸을 고친다(현행 adrule 행은 건드리지 않는다)
+        for row, before in relink:   # 저장된 연혁 행 중 사슬이 달라진 것만 사슬 칸을 고친다(현행 adrule 행은 건드리지 않는다)
             backup.write(json.dumps({"collection": TARGET, "relink": True, "_id": str(row["_id"]), "before": before},
                                     ensure_ascii=False, default=str) + "\n")
             backup.flush()
-            meta = row["metadata"]
-            target.update_one({"_id": row["_id"], "metadata.moved_from": SOURCE},
-                              {"$set": {"metadata.version": meta["version"], "metadata.current_version": meta["current_version"],
-                                        "metadata.previous_version_id": meta["previous_version_id"]}})
+            target.update_one({"_id": row["_id"], "metadata.history": True}, relink_update(row))
     finally:
         backup.close()
     result["inserted"], result["relinked"] = inserted, len(relink)

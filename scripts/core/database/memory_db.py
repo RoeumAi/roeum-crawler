@@ -3,6 +3,8 @@
 행정규칙 과거 버전 넣기(`scripts/adrule/history_import.py`)가 일일 수집과 같은 저장 함수를 그대로 돌린 뒤, 온전히 읽은
 판본만 골라 `adrule` 에 넣는 데 쓴다. 저장 경로가 쓰는 연산만 있고, 모르는 조건·갱신 연산은 조용히 틀리지 않게 오류다.
 """
+from types import SimpleNamespace
+
 from bson import ObjectId
 
 def _eq(value, arg) -> bool:
@@ -54,6 +56,27 @@ def _apply(doc: dict, update: dict) -> None:
                 node.pop(leaf, None)
 
 
+class MemoryCursor(list):
+    """find 결과. 저장 경로가 커서에 붙이는 sort·limit·max_time_ms 를 같은 뜻으로 받는다."""
+
+    def sort(self, key_or_list, direction: int = 1):
+        keys = [(key_or_list, direction)] if isinstance(key_or_list, str) else list(key_or_list)
+        for key, order in reversed(keys):
+            list.sort(self, key=lambda d: (_get(d, key) is not None, _get(d, key)), reverse=order < 0)
+        return self
+
+    def limit(self, count: int):
+        return MemoryCursor(self[:count]) if count else self
+
+    def max_time_ms(self, _milliseconds: int):
+        return self
+
+
+def _result(**values):
+    """pymongo 결과 객체처럼 건수·_id 를 속성으로 준다."""
+    return SimpleNamespace(**values)
+
+
 class MemoryCollection:
     def __init__(self):
         self.docs: list[dict] = []
@@ -61,34 +84,39 @@ class MemoryCollection:
     def create_index(self, *args, **kwargs) -> None:
         pass
 
-    def find(self, flt=None, projection=None) -> list[dict]:
-        return [d for d in self.docs if _matches(d, flt or {})]
+    def find(self, flt=None, projection=None) -> MemoryCursor:
+        return MemoryCursor(d for d in self.docs if _matches(d, flt or {}))
 
     def find_one(self, flt=None, projection=None):
         return next(iter(self.find(flt)), None)
 
-    def delete_many(self, flt: dict) -> None:
+    def delete_many(self, flt: dict):
+        before = len(self.docs)
         self.docs = [d for d in self.docs if not _matches(d, flt)]
+        return _result(deleted_count=before - len(self.docs))
 
     def distinct(self, field: str, flt=None) -> list:
         return sorted({_get(d, field) for d in self.find(flt)}, key=str)
 
-    def insert_one(self, doc: dict) -> None:
+    def insert_one(self, doc: dict):
         doc.setdefault("_id", ObjectId())  # pymongo 처럼 넘긴 문서에 _id 를 채운다
         self.docs.append(doc)
+        return _result(inserted_id=doc["_id"])
 
-    def insert_many(self, docs, ordered=True) -> None:
-        for doc in docs:
-            self.insert_one(doc)
+    def insert_many(self, docs, ordered=True):
+        return _result(inserted_ids=[self.insert_one(doc).inserted_id for doc in docs])
 
-    def update_one(self, flt: dict, update: dict) -> None:
+    def update_one(self, flt: dict, update: dict):
         found = self.find_one(flt)
         if found is not None:
             _apply(found, update)
+        return _result(matched_count=int(found is not None), modified_count=int(found is not None), upserted_id=None)
 
-    def update_many(self, flt: dict, update: dict) -> None:
-        for doc in self.find(flt):
+    def update_many(self, flt: dict, update: dict):
+        found = self.find(flt)
+        for doc in found:
             _apply(doc, update)
+        return _result(matched_count=len(found), modified_count=len(found), upserted_id=None)
 
 
 class MemoryDB:

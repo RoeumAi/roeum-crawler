@@ -241,6 +241,16 @@ class SharedChainTest(unittest.TestCase):
         result = move.run(Namespace(samples=0, apply=False, backup=None, run_id="r"), db, out=lambda *_: None)
         self.assertEqual((0, 0), (result["new_rows"], result["relink"]))
 
+    def test_move_rerun_does_not_insert_a_row_that_is_already_there(self):
+        source = saved_rows("B", "2024-01-01")
+        db = MemoryDB()
+        already = stored("B", "2024-01-01", 1, None, moved_from="adrule_history")
+        del already["metadata"]["history"]  # 연혁 표시가 없어 사슬 조회에 안 잡히는 행
+        db["adrule"].insert_many([already])
+        db["adrule_history"].insert_many(source)
+        result = move.run(Namespace(samples=0, apply=False, backup=None, run_id="r"), db, out=lambda *_: None)
+        self.assertEqual(0, result["new_rows"])
+
     def test_move_adds_an_older_version_to_the_same_chain(self):
         db = MemoryDB()
         db["adrule"].insert_many([stored("B", "2024-01-01", 1, None, history_source="import:adrule-history")])
@@ -332,17 +342,34 @@ class InsertOnlyTest(unittest.TestCase):
             raise RuntimeError("down")
 
         db["adrule"].insert_many = half
-        with self.assertRaises(RuntimeError):
-            self.run_import(db)
+        report = self.run_import(db)
+        self.assertEqual((0, ["A"]), (report["inserted"], [f["doc_id"] for f in report["failed"]]))
         self.assertEqual({"OFF", "NOID"}, {r["doc_id"] for r in db["adrule"].find({})})
 
     def test_rows_left_by_a_killed_run_are_unpublished_and_reported(self):
         db = self.db()
         db["adrule"].update_many = db["adrule"].delete_many = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x"))
-        with self.assertRaises(RuntimeError):
-            self.run_import(db)
+        self.assertEqual(1, len(self.run_import(db)["failed"]))
         self.assertEqual([], db["adrule"].find({"metadata.history": True}))
         self.assertEqual(["A"], hi.interrupted(hi.stored_versions(db, "22271", ["A"])))
+
+    def test_a_failed_version_does_not_stop_the_next_or_leave_a_dangling_link(self):
+        db = MemoryDB()
+        real = db["adrule"].insert_many
+
+        def insert(docs, ordered=True):
+            if docs[0]["doc_id"] == "B":
+                raise RuntimeError("down")
+            return real(docs, ordered)
+
+        db["adrule"].insert_many = insert
+        rows = {d: saved_rows(d, e) for d, e in (("A", "2023-01-01"), ("B", "2024-01-01"), ("C", "2025-01-01"))}
+        planned = [version(d, r[0]["metadata"]["effective"]) for d, r in rows.items()]
+        report = hi.import_rule(db, "22271", planned, lambda v: ("success", rows[v["doc_id"]]), run_id="r", apply=True,
+                                backup=io.StringIO(), out=lambda *_: None)
+        self.assertEqual((2, ["B"]), (report["inserted"], [f["doc_id"] for f in report["failed"]]))
+        meta = db["adrule"].find_one({"doc_id": "C"})["metadata"]
+        self.assertEqual((2, "A-1"), (meta["version"], meta["previous_version_id"]))
 
     def test_backup_keeps_the_id_type(self):
         db, backup = self.db(), io.StringIO()
@@ -350,6 +377,30 @@ class InsertOnlyTest(unittest.TestCase):
         ids = [json_util.loads(line)["_id"] for line in backup.getvalue().splitlines()]
         self.assertEqual(2, db["adrule"].find({"_id": {"$in": ids}}).__len__())
         self.assertTrue(all(isinstance(i, ObjectId) for i in ids))
+
+
+class DailyOwnedTest(unittest.TestCase):
+    def test_versions_still_in_force_are_left_to_the_daily_crawl(self):
+        planned = [version(d, "2024-01-01", effective_to=to) for d, to in
+                   (("PAST", "2026-12-08"), ("TODAY", "2026-12-09"), ("LATER", "2027-12-31"))]
+        past, owned = hi.split_daily_owned(planned, "2026-12-09")
+        self.assertEqual((["PAST"], ["TODAY", "LATER"]), ([v["doc_id"] for v in past], [v["doc_id"] for v in owned]))
+
+    def test_notice_without_promulgation_date_sorts_last_on_the_same_day(self):
+        rows = [row("B", "고시", "", "20240101", "2"), row("A", "고시", "20231201", "20240101", "1")]
+        self.assertEqual({"A": "B"}, hi.same_day_replaced(rows, "2002374"))
+
+    def test_scrape_error_is_part_of_the_reason(self):
+        self.assertIn("MongoDB 저장 실패", hi.reject_reason("failed: MongoDB 저장 실패", [], version("A", "2024-01-01"), "1"))
+
+
+class MemoryCursorTest(unittest.TestCase):
+    def test_cursor_and_write_results_look_like_pymongo(self):
+        db = MemoryDB()
+        self.assertEqual(2, len(db["c"].insert_many([{"n": 2}, {"n": 1}]).inserted_ids))
+        self.assertEqual([1], [d["n"] for d in db["c"].find({}).sort("n", 1).limit(1).max_time_ms(5)])
+        self.assertEqual(2, db["c"].update_many({}, {"$set": {"n": 3}}).modified_count)
+        self.assertEqual(2, db["c"].delete_many({}).deleted_count)
 
 
 class ArgsTest(unittest.TestCase):

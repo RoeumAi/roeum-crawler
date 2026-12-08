@@ -117,6 +117,7 @@ def run(args, db, out=print) -> dict:
     stored = list(target.find({"metadata.adrule_id": {"$in": adrule_ids}, "metadata.history": True}, STORED_PROJECTION))
     candidates = converted_rows(docs, run_id)
     new_rows, relink = plan_with_stored(stored, candidates)
+    new_rows = [r for r in new_rows if str(r["_id"]) not in existing]  # 이미 있는 _id 는 다시 넣지 않는다(재실행)
     kept = {str(r["_id"]) for r in stored}
     linked = {str(r["_id"]): r for r in link(stored + [r for r in candidates if str(r["_id"]) not in kept])}
     planned = [{**r, "metadata": {**r["metadata"], **chain_of(linked[str(r["_id"])])}} for r in candidates]

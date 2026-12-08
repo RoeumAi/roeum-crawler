@@ -8,6 +8,7 @@
 - 본문은 일일 크롤링과 같은 경로(상세 페이지 + 첨부 원본 추출, 같은 저장 함수)로 읽되 **메모리에 먼저 받는다**. 온전히 읽은
   판본만 `adrule` 에 넣고, 실패·일부 추출·행정규칙ID·시행일 불일치 판본은 넣지 않고 실패로 보고한다(다음 실행에서 다시 시도).
 - 추출 서버(DOCUMENT_EXTRACTION_URL)가 필요하므로 운영에서는 크롤러 ECS 태스크로 돌린다(docs/manual-tasks.md).
+- 적용 종료일이 오늘(KST) 이후인 판본(지금 시행 중·시행 예정)은 넣지 않는다. 일일 수집이 켜진 행으로 맡는다.
 - "…안 고시"(결정 전 공고)와 자기 시행일에 뒤 발령본으로 바뀐 버전(적용된 날이 없다)은 넣지 않는다.
 - 각 버전에 적용 종료일(effective_to = 다음 버전 시행일 전날)과 다음 버전 doc_id(superseded_by)를 남긴다.
 - **기존 행은 지우거나 바꾸지 않고 넣기만 한다.** `adrule` 에 이미 있는 판본(행정규칙ID 나 doc_id 로 찾는다)은 상태와 관계없이
@@ -28,7 +29,7 @@ import re
 import sys
 import tempfile
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from scripts.core.lawgokr_openapi import search
 from bson import json_util
@@ -46,6 +47,7 @@ logger = get_logger(__name__, scraper_type="adrule_history")
 DETAIL_URL = "https://www.law.go.kr/admRulInfoP.do?admRulSeq={doc_id}"
 TARGET = "adrule"
 HISTORY_SOURCE = "import:adrule-history"
+KST = timezone(timedelta(hours=9))
 ANNUAL_SINCE_YEAR = 2015  # 법령 과거 시행본(import:law-history)과 같은 시작 해
 # 본문이 표를 별지로 넘기는 말("별지와 같다"·"별지 제1호와 같다"). "…호 서식과 같다", "…와 같은 신청서"는 빈 양식을 가리키므로
 # 해당하지 않는다.
@@ -107,7 +109,8 @@ def _ordered_versions(rows: list[dict], adrule_id: str) -> list[dict]:
             "promulgation_date": iso_date(row.get("발령일자")),
             "promulgation_number": str(row.get("발령번호") or "").strip() or None,
         }
-    return sorted(by_doc.values(), key=lambda v: (v["effective"], v["promulgation_date"] or "", v["doc_id"]))
+    # 발령일자가 빠진 행은 같은 시행일 안에서 뒤로 보낸다(정정 발령본이 앞의 것에 밀려나지 않게)
+    return sorted(by_doc.values(), key=lambda v: (v["effective"], v["promulgation_date"] or "9999", v["doc_id"]))
 
 
 def same_day_replaced(rows: list[dict], adrule_id: str) -> dict[str, str]:
@@ -136,6 +139,12 @@ def plan_history(rows: list[dict], adrule_id: str, existing_doc_ids: set[str],
         planned.append({**version, "effective_to": effective_to, "superseded_by": nxt["doc_id"],
                         "url": DETAIL_URL.format(doc_id=version["doc_id"])})
     return planned
+
+
+def split_daily_owned(planned: list[dict], today: str) -> tuple[list[dict], list[dict]]:
+    """(넣을 과거 판본, 일일 수집 몫). 적용 종료일이 오늘 이후면 아직 현행이거나 시행 예정이다 — 꺼진 행으로 넣으면
+    일일 수집이 '이미 있음'으로 보고 켜진 행을 만들지 않는다."""
+    return ([v for v in planned if v["effective_to"] < today], [v for v in planned if v["effective_to"] >= today])
 
 
 def history_meta(version: dict) -> dict:
@@ -186,13 +195,16 @@ async def _scrape(version: dict, tmp: str, dept_code: str | None) -> tuple[str, 
     if (result or {}).get("error"):
         logger.warning(f"{version['doc_id']}: {result['error']}")
     rows = memory[TARGET].find({"doc_id": version["doc_id"], "metadata.is_active": True})  # 검색 조각 포함
-    return (result or {}).get("status", "failed"), rows
+    status = (result or {}).get("status", "failed")
+    if status != "success" and (result or {}).get("error"):
+        status = f"{status}: {result['error']}"
+    return status, rows
 
 
 def reject_reason(status: str, rows: list[dict], version: dict, adrule_id: str) -> str | None:
     """이 판본을 넣지 않을 이유(없으면 None). `adrule` 의 옛 판본 행은 바로 공개되므로 온전한 것만 받는다."""
     if status != "success":
-        return "저장 실패(본문·별표를 읽지 못함)"
+        return f"저장 실패(본문·별표를 읽지 못함, {status})"
     if not rows:
         return "읽은 조문이 없음"
     if any(is_incomplete(r) for r in rows):
@@ -269,8 +281,10 @@ def import_rule(db, adrule_id: str, planned: list[dict], extract, *, run_id: str
         out(f"  읽음 {version['doc_id']} 시행 {version['effective']}~{version['effective_to']} "
             f"{len(rows)}행 {sum(len(r.get('content') or '') for r in rows):,}자")
 
-    stored = list(db[TARGET].find({"metadata.adrule_id": str(adrule_id), "metadata.history": True}, STORED_PROJECTION))
-    inserts, relink = plan_rows(docs, stored, run_id)
+    def stored() -> list[dict]:
+        return list(db[TARGET].find({"metadata.adrule_id": str(adrule_id), "metadata.history": True}, STORED_PROJECTION))
+
+    inserts, relink = plan_rows(docs, stored(), run_id)
     report = {"docs": len(docs), "rows": len(inserts), "bytes": sum(row_bytes(r) for r in inserts),
               "relink": len(relink), "failed": failed, "inserted": 0}
     if not apply:
@@ -281,15 +295,27 @@ def import_rule(db, adrule_id: str, planned: list[dict], extract, *, run_id: str
         backup.write(json_util.dumps({"collection": TARGET, **entry}, ensure_ascii=False) + "\n")
         backup.flush()
 
-    for doc_id in docs:  # 계획 순서(시행일 순) — 뒤 판본은 앞 판본만 가리킨다
-        batch = [r for r in inserts if str(r["doc_id"]) == doc_id]
-        for r in batch:
-            record({"_id": r["_id"], "doc_id": r["doc_id"], "chunk_id": r["chunk_id"]})
-        write_version(db[TARGET], batch)
-        report["inserted"] += len(batch)
-    for row, before in relink:
-        record({"relink": True, "_id": row["_id"], "before": before})
-        db[TARGET].update_one({"_id": row["_id"], "metadata.history": True}, relink_update(row))
+    # 판본마다 지금 저장된 행을 기준으로 사슬을 계산해, 앞 판본이 실패해도 없는 행을 가리키지 않는다(계획 순서=시행일 순).
+    for doc_id, rows in docs.items():
+        try:
+            batch, _ = plan_rows({doc_id: rows}, stored(), run_id)
+            for r in batch:
+                record({"_id": r["_id"], "doc_id": r["doc_id"], "chunk_id": r["chunk_id"]})
+            write_version(db[TARGET], batch)
+            report["inserted"] += len(batch)
+        except Exception as exc:  # noqa: BLE001 - 그 판본만 실패로 세고 다음 판본을 계속한다
+            failed.append({"doc_id": doc_id, "effective": "", "reason": f"저장 실패: {exc}"})
+            out(f"  저장 실패 {doc_id}: {exc}")
+    report["relink"] = 0
+    try:
+        _, relink = plan_rows({}, stored(), run_id)
+        for row, before in relink:
+            record({"relink": True, "_id": row["_id"], "before": before})
+            db[TARGET].update_one({"_id": row["_id"], "metadata.history": True}, relink_update(row))
+            report["relink"] += 1
+    except Exception as exc:  # noqa: BLE001 - 사슬은 다음 실행이 다시 맞춘다. 넣은 수는 그대로 보고한다
+        failed.append({"doc_id": adrule_id, "effective": "", "reason": f"저장 실패: {exc}"})
+        out(f"  저장 실패(사슬): {exc}")
     return report
 
 
@@ -336,7 +362,9 @@ def main(argv=None) -> int:
                 try:
                     rows = [row for query in queries for row in search_versions(query)]
                     stored = stored_versions(db, adrule_id, [v["doc_id"] for v in _ordered_versions(rows, adrule_id)])
-                    planned = plan_history(rows, adrule_id, set(stored), args.since_year)
+                    planned, daily_owned = split_daily_owned(
+                        plan_history(rows, adrule_id, set(stored), args.since_year),
+                        datetime.now(KST).date().isoformat())
                     if not any(str(r.get("행정규칙ID")) == str(adrule_id) for r in rows):
                         raise ValueError("검색 결과에 이 행정규칙ID 가 없음")
                 except Exception as exc:  # noqa: BLE001 - 그 규칙만 실패로 보고한다
@@ -347,6 +375,9 @@ def main(argv=None) -> int:
                 total["planned"] += len(planned)
                 years = ", ".join(f"{v['effective']}({v['doc_id']})" for v in planned)
                 print(f"[{adrule_id}] {name}: 넣을 과거 버전 {len(planned)}건 — {years or '없음'}")
+                if daily_owned:
+                    print("  일일 수집 몫(현행·시행예정, 넣지 않음): "
+                          + ", ".join(f"{v['doc_id']}({v['effective']})" for v in daily_owned))
                 off = switched_off(stored)
                 if off:
                     total["switched_off"] += len(off)

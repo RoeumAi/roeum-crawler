@@ -195,7 +195,7 @@ _queued = threading.local()  # 이 스레드가 요청 간격 조절기의 차�
 
 
 def note_queue_wait(seconds: float) -> None:
-    """요청 전에 차례를 기다린 시간. 재시도 시간 상한·총량은 law.go.kr 때문에 쓴 시간만 세므로 여기서 뺀다."""
+    """요청 전에 기다린 시간(차례 대기 + 간격 sleep 포함). 재시도 시간 상한·총량은 law.go.kr 때문에 쓴 시간만 세므로 여기서 뺀다."""
     _queued.total = queued_seconds() + seconds
 
 

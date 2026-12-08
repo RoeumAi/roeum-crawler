@@ -168,9 +168,11 @@ class PacerTurnTest(unittest.TestCase):
             deadline = time.monotonic() + 5
             while pacer._issued < number + 2 and time.monotonic() < deadline:  # 번호표를 받은 뒤 다음 스레드를 세운다
                 time.sleep(0.001)
+            self.assertGreaterEqual(pacer._issued, number + 2)
         release.set()
         for thread in threads:
             thread.join(5)
+            self.assertFalse(thread.is_alive())
         self.assertEqual(list(range(6)), order)
 
     def test_ticket_abandoned_before_its_turn_is_skipped(self):

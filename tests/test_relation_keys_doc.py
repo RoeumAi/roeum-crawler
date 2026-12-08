@@ -44,10 +44,25 @@ def test_normalize_name_keeps_dot_between_digits():
 
 
 def test_normalize_name_folds_width_and_dot_runs():
-    for mark in ("\u2e31", "\u0387", "\u2024", "\u2e33", "\ua78f", "..", "\u318d.", ". ."):
+    for mark in ("\u2e31", "\u0387", "\u2024", "..", "\u318d.", ". ."):
         assert keys.normalize_name(f"일{mark}가정") == "일가정", repr(mark)
     for written in ("５．１８민주화운동", "5..18민주화운동", "5ㆍ.18민주화운동", "5\u2e3118 민주화운동"):
         assert keys.normalize_name(written) == "5.18민주화운동", written
+
+
+def test_dot_characters_are_an_explicit_set():
+    assert keys._DOTS == frozenset(".\u00b7\u119e\u2027\u30fb\u2022\u2219\u22c5\u2e31")
+    written = (".", "\u00b7", "\u318d", "\u2027", "\u30fb", "\uff65", "\u2022", "\u2219", "\u22c5", "\u119e", "\u2e31", "\u0387")
+    assert all(keys.normalize_name(f"일{mark}가정") == "일가정" for mark in written)
+    # 가운뎃점이 아닌 둥근 기호·옛한글 모음은 그대로 둔다
+    for mark in ("\u2299", "\u22a1", "\u25e6", "\u2023", "\u2043", "\u11a2", "\u119d"):
+        assert keys.normalize_name(f"일{mark}가정") != "일가정", repr(mark)
+
+
+def test_normalize_name_drops_format_characters():
+    for mark in ("\u200b", "\u2060", "\ufeff", "\u200d", "\u00ad"):
+        assert keys.normalize_name(f"일{mark}가정") == "일가정", repr(mark)
+    assert keys.normalize_name("5\u200b.\u200b18") == "5.18"
 
 
 def test_name_resolver_matches_dot_variants():

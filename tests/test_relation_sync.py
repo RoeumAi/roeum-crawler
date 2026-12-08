@@ -318,7 +318,7 @@ def test_recheck_holds_a_removal_then_applies_the_third_same_result(patched, mon
     results = []
     for day in ("2099-01-01", "2099-01-02", "2099-01-03"):
         on_day(monkeypatch, day, partial_delegated())
-        results.append(run(db, recheck=True, **only))
+        results.append(run(db, recheck=True, hold_removals=True, **only))
     first, second, third = results
     target = "relation:delegation:law:001872"
     assert (first.new_pending_targets, first.pending_targets, first.held_targets) == ([target], [target], [])
@@ -334,11 +334,11 @@ def test_recheck_forgets_the_pending_removal_when_the_edges_come_back(patched, m
     run(db, **only)
     before = dict(RelationStore(db).get("delegation:law:001872"))
     on_day(monkeypatch, "2099-01-01", partial_delegated())
-    run(db, recheck=True, **only)
+    run(db, recheck=True, hold_removals=True, **only)
     held = RelationStore(db).get("delegation:law:001872")
     assert held["held"]["count"] == 1 and held["edges"] == before["edges"] and held["updated_at"] == before["updated_at"]
     on_day(monkeypatch, "2099-01-02", load("lsDelegated"))
-    run(db, recheck=True, **only)
+    run(db, recheck=True, hold_removals=True, **only)
     assert "held" not in RelationStore(db).get("delegation:law:001872")
 
 
@@ -347,7 +347,7 @@ def test_preview_does_not_record_a_pending_removal(patched, monkeypatch):
     only = dict(owner_ids=["001872"], kinds=["delegation"])
     run(db, apply=True, **only)
     on_day(monkeypatch, "2099-01-01", partial_delegated())
-    run(db, apply=False, recheck=True, **only)
+    run(db, apply=False, recheck=True, hold_removals=True, **only)
     assert "held" not in RelationStore(db).get("delegation:law:001872")
 
 
@@ -362,7 +362,7 @@ def test_recheck_writes_additions_while_a_removal_is_pending(patched, monkeypatc
     stored["edges"] = stored["edges"][:-1] + [gone]                 # 저장본: 하나는 새 결과에 없고, 하나는 새로 생길 것
     stored["edges_hash"] = "old"
     on_day(monkeypatch, "2099-01-01", load("lsDelegated"))
-    summary = run(db, recheck=True, **only)
+    summary = run(db, recheck=True, hold_removals=True, **only)
     after = store.get("delegation:law:001872")
     assert gone in after["edges"] and missing in after["edges"] and after["held"]["count"] == 1
     assert summary.counts["delegation"]["updated"] == 1 and len(summary.pending_targets) == 1
@@ -434,7 +434,7 @@ def test_a_same_day_rerun_is_not_a_new_pending_removal(patched, monkeypatch):
     only = dict(apply=True, owner_ids=["001872"], kinds=["delegation"])
     run(db, **only)
     on_day(monkeypatch, "2099-01-01", partial_delegated())
-    first, again = run(db, recheck=True, **only), run(db, recheck=True, **only)
+    first, again = run(db, recheck=True, hold_removals=True, **only), run(db, recheck=True, hold_removals=True, **only)
     assert len(first.new_pending_targets) == 1 and again.new_pending_targets == [] and len(again.pending_targets) == 1
 
 
@@ -446,6 +446,45 @@ def test_owner_filter_loads_only_the_charts_it_needs(patched):
 def test_unknown_edge_shape_is_an_error():
     with pytest.raises(delegation.ShapeError):
         delegation._dedupe([{"x": 1}, {"y": 2}])
+
+
+def test_manual_run_applies_a_removal_at_once_and_drops_the_hold(patched, monkeypatch):
+    db = make_db()
+    only = dict(apply=True, owner_ids=["001872"], kinds=["delegation"])
+    run(db, **only)
+    on_day(monkeypatch, "2099-01-01", partial_delegated())
+    run(db, recheck=True, hold_removals=True, **only)
+    full = RelationStore(db).get("delegation:law:001872")["counts"]["edges"]
+    summary = run(db, recheck=True, **only)
+    after = RelationStore(db).get("delegation:law:001872")
+    assert after["counts"]["edges"] < full and "held" not in after and summary.pending_targets == []
+
+
+def test_nothing_to_rebuild_reads_no_chart(patched):
+    db = make_db()
+    only = dict(apply=True, owner_ids=["001872", "003058"])
+    run(db, **only)
+    before = patched["hierarchy"]
+    run(db, **only)
+    assert patched["hierarchy"] == before
+
+
+@pytest.mark.parametrize("failures, computed", [(1, True), (2, False)])
+def test_chart_failure_is_retried_once_then_delegation_is_skipped(patched, monkeypatch, failures, computed):
+    ok = fetch.fetch_hierarchy
+    left = [failures]
+
+    def flaky(mst, get=None):
+        if left[0]:
+            left[0] -= 1
+            raise ConnectionError("끊김")
+        return ok(mst, get)
+
+    monkeypatch.setattr(fetch, "fetch_hierarchy", flaky)
+    db = make_db()
+    summary = run(db, apply=True, owner_ids=["001872"], kinds=["delegation"])
+    assert bool(db["law_relation"].docs) is computed
+    assert (summary.failed_targets == []) is computed and patched["delegated"] == int(computed)
 
 
 def test_run_reads_each_stored_document_once(patched, monkeypatch):

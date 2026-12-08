@@ -135,12 +135,14 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
              deadline: Optional[float] = None, maintenance: Optional[Callable[[], Optional[str]]] = None,
              get: Optional[Callable] = None, sleep: Callable[[float], None] = time.sleep,
              clock: Callable[[], float] = time.monotonic, owners: Optional[List[Owner]] = None,
-             recheck: bool = False, resume: bool = False) -> Summary:
+             recheck: bool = False, resume: bool = False, hold_removals: bool = False) -> Summary:
     """`recheck` 는 판본이 그대로여도 다시 계산한다. 쓸지는 `sync_plan.decide_write` 가 정한다(`force` 와 다름).
+
+    `hold_removals` 는 빠진 간선을 3일 확인한 뒤에 뺀다. **일일 단계만** 켜고, 수동 실행은 바로 반영한다(급감 보류는 둘 다).
 
     `resume` 은 지난 실행이 마친 주인 다음부터 돈다. 시간 상한에 걸려도 늘 같은 뒤쪽 주인만 빠지지 않게 일일 단계가 쓴다.
 
-    이름 해석기는 처음 쓰기 전에 계산할 주인들의 상위 법 체계도 이름까지 모두 넣고 그 뒤로는 바꾸지 않는다. 계산 순서에
+    이름 해석기는 처음 쓰기 전에 실제로 다시 계산할 주인들의 상위 법 체계도 이름까지 모두 넣고 그 뒤로는 바꾸지 않는다. 계산 순서에
     따라 간선이 달라지지 않게 하기 위해서다. 하위 법령 판본(`depends_on`)은 DB 의 법령 이름만으로 정한다."""
     summary = Summary()
     # 이름 해석·하위 법령 판본은 범위와 상관없이 현행 법령 전체로 한다. 범위는 계산할 주인만 좁힌다.
@@ -163,13 +165,12 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
         return deadline is not None and clock() > deadline
 
     def chart(law: Owner):
-        if law.mst not in charts:
+        if law.mst not in charts:  # 성공한 것만 담는다. 실패는 한 번 더 받아 본다
             try:
                 charts[law.mst] = hierarchy.parse_hierarchy(call(fetch.fetch_hierarchy, law.mst))
-            except Exception as exc:  # noqa: BLE001 - 그 법률을 쓰는 주인만 실패로 센다
-                charts[law.mst] = exc
-        if isinstance(charts[law.mst], Exception):
-            raise charts[law.mst]
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("체계도를 다시 받습니다 %s: %s", law.name, type(exc).__name__)
+                charts[law.mst] = hierarchy.parse_hierarchy(call(fetch.fetch_hierarchy, law.mst))
         return charts[law.mst]
 
     def parent_law(owner: Owner) -> Optional[Owner]:
@@ -178,53 +179,67 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
         base = strip_abbreviation(owner.name)[: -len("시행령")].strip()
         return by_id.get(db_names.resolve(base) or "")
 
-    names_loaded = False
-
-    def load_names() -> bool:
-        """위임 간선을 처음 만들기 전에 계산할 주인들의 상위 법 체계도 이름을 모두 넣는다. 시간이 다 되면 False."""
-        nonlocal names_loaded
-        if names_loaded:
-            return True
-        computed = (o for o in everyone_in_scope if o.kinds() and (not owner_ids or o.law_id in owner_ids))
-        laws = {law.mst: law for law in map(parent_law, computed) if law}
-        for _, law in sorted(laws.items()):
-            if expired():
-                return False
-            try:
-                _, _, registry = chart(law)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("체계도를 받지 못함 %s: %s", law.name, type(exc).__name__)
-                continue
-            for name, law_id in registry["laws"]:
-                resolver.add(name, law_id)
-        names_loaded = True
-        return True
-
-    everyone_in_scope = owners
-    if resume:
-        owners = _after(owners, store.cursor())
-    done = None
+    # 다시 계산할지를 먼저 정한다. 이름은 계산할 주인의 것만 읽는다.
+    states: Dict[tuple, tuple] = {}  # (법령ID, 종류) → (depends_on, 저장 문서, 다시 계산할지)
     for owner in owners:
         if owner_ids and owner.law_id not in owner_ids:
             continue
         for kind in owner.kinds():
             if kind not in wanted_kinds:
                 continue
+            depends_on = _dependents(owner, db_names, by_id)
+            existing = store.get(doc.doc_id(kind, owner.key))
+            todo = force or recheck or needs_rebuild(existing, owner.mst, depends_on, owner.doc_id)
+            states[owner.law_id, kind] = (depends_on, existing, todo)
+    delegating = [o for o in owners if states.get((o.law_id, "delegation"), (None, None, False))[2]]
+    names: List[str] = []  # 한 번 읽은 결과: "ok" | "failed"
+
+    def load_names() -> str:
+        """위임 간선을 처음 만들기 전에 상위 법 체계도 이름을 모두 넣는다. 하나라도 못 받으면 "failed"(이름이 빠진 채
+        계산하지 않는다), 시간이 다 되면 "timeout"."""
+        if names:
+            return names[0]
+        laws = {law.mst: law for law in map(parent_law, delegating) if law}
+        for _, law in sorted(laws.items()):
+            if expired():
+                return "timeout"
+            try:
+                _, _, registry = chart(law)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("체계도를 받지 못해 위임 계산을 건너뜁니다 %s: %s", law.name, type(exc).__name__)
+                names.append("failed")
+                return "failed"
+            for name, law_id in registry["laws"]:
+                resolver.add(name, law_id)
+        names.append("ok")
+        return "ok"
+
+    if resume:
+        owners = _after(owners, store.cursor())
+    done = None
+    for owner in owners:
+        for kind in owner.kinds():
+            if (owner.law_id, kind) not in states:
+                continue
             if expired():
                 summary.stopped_early = True
                 break
             target = f"relation:{kind}:{owner.key}"
-            depends_on = _dependents(owner, db_names, by_id)
-            existing = store.get(doc.doc_id(kind, owner.key))
-            if not (force or recheck) and not needs_rebuild(existing, owner.mst, depends_on, owner.doc_id):
+            depends_on, existing, todo = states[owner.law_id, kind]
+            if not todo:
                 summary.counts[kind]["unchanged"] += 1
                 continue
-            if kind == "delegation" and not load_names():
-                summary.stopped_early = True
-                break
+            if kind == "delegation":
+                loaded = load_names()
+                if loaded == "timeout":
+                    summary.stopped_early = True
+                    break
+                if loaded == "failed":
+                    summary.failed_targets.append(target)
+                    continue
             try:
                 new_doc = _build(database, kind, owner, depends_on, resolver, parent_law(owner), call, chart, summary)
-                decision = store.write(new_doc, existing, apply=apply, force=force)
+                decision = store.write(new_doc, existing, apply=apply, force=force, hold_removals=hold_removals)
             except Exception as exc:  # noqa: BLE001 - 그 주인만 건너뛰고 옛 문서를 유지한다
                 logger.warning("관계 계산 실패 %s: %s: %s", target, type(exc).__name__, exc)
                 summary.failed_targets.append(target)
@@ -240,7 +255,7 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 continue
             if verdict == "pending":
                 summary.pending_targets.append(target)
-                if (existing.get("held") or {}).get("hash") != decision.held["hash"]:  # 같은 날 재실행은 새 보류가 아니다
+                if decision.held["count"] == 1 and decision.held != existing.get("held"):  # 같은 날 재실행은 새 보류가 아니다
                     logger.warning("저장된 간선 일부가 빠져 삭제를 보류: %s", change)
                     summary.new_pending_targets.append(target)
                 else:
@@ -260,7 +275,8 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 summary.changed_same_version.append(change)
         if summary.stopped_early:
             break
-        done = owner.law_id
+        if not owner_ids or owner.law_id in owner_ids:
+            done = owner.law_id
     if resume and apply and done:
         try:
             store.save_cursor(done)

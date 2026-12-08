@@ -24,12 +24,13 @@ class RelationStore:
     def get(self, doc_id: str) -> Optional[dict]:
         return self.collection.find_one({"_id": doc_id})
 
-    def write(self, doc: dict, existing: Optional[dict], *, apply: bool, force: bool = False) -> Decision:
+    def write(self, doc: dict, existing: Optional[dict], *, apply: bool, force: bool = False,
+              hold_removals: bool = True) -> Decision:
         """`existing`(이미 읽은 저장 문서)과 견줘 판정하고 반영한다. apply 가 거짓이면 판정만 한다.
 
         새 문서를 쓰면 `held` 기록은 함께 사라진다. "pending" 은 간선이나 판본이 달라졌으면 `merged` 를 쓰고, 같으면 간선·updated_at 은
         두고 `held` 만 갱신한다. 그 밖에 쓰지 않는 판정은 남은 `held` 를 지운다."""
-        decision = decide_write(existing, doc, force=force)
+        decision = decide_write(existing, doc, force=force, hold_removals=hold_removals)
         if not apply:
             return decision
         if decision.verdict in ("write", "removed"):

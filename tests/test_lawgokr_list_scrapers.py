@@ -88,10 +88,10 @@ class LawListTest(Base):
     def test_current_extra_targets_match_the_same_under_shared_name_rule(self):
         from scripts.core.extra_targets import EXTRA_ADRULE_NAMES, EXTRA_LAW_NAMES, is_extra_adrule, is_extra_law
         from scripts.core.relations.keys import normalize_name
-        names = EXTRA_LAW_NAMES + EXTRA_ADRULE_NAMES
         self.assertTrue(all(is_extra_law(n) and is_extra_law("".join(n.split())) for n in EXTRA_LAW_NAMES))
         self.assertTrue(all(is_extra_adrule(n) and is_extra_adrule("".join(n.split())) for n in EXTRA_ADRULE_NAMES))
-        self.assertEqual(len({normalize_name(n) for n in names}), len(names))
+        for names in (EXTRA_LAW_NAMES, EXTRA_ADRULE_NAMES):  # 법령·행정규칙은 따로 비교하므로 목록별로 본다
+            self.assertEqual(len({normalize_name(n) for n in names}), len(names))
         self.assertFalse(is_extra_law(None))
         self.assertTrue(is_extra_law("초ㆍ중등교육법", names=("초.중등교육법",)))
 

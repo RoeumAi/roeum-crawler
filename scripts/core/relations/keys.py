@@ -16,7 +16,7 @@ from typing import Optional, Tuple
 _DOTS = frozenset(".．․﹒··ㆍᆞ‧・･•∙⋅⸱")
 # 전각 영문·숫자만 반각으로. NFKC 전체는 쓰지 않는다(Ⅱ·①·㈜·호환 자모까지 바뀌고, 전각 '：' 가 lawname 키 구분자 ':' 가 된다)
 _FULLWIDTH_ALNUM = {c: c - 0xFEE0 for first, last in ("０９", "ＡＺ", "ａｚ") for c in range(ord(first), ord(last) + 1)}
-_NAME_NOISE = re.compile(r"(?<!\d)\.|\.(?!\d)")
+_NAME_NOISE = re.compile(r"(?<![0-9])\.|\.(?![0-9])")
 _CLAUSE = re.compile(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?")
 
 
@@ -65,7 +65,8 @@ def article_key(law_id: str, article: Optional[str]) -> str:
 
 
 def lawname_key(name: str, article: Optional[str] = None) -> str:
-    return f"lawname:{normalize_name(name)}:{article}" if article else f"lawname:{normalize_name(name)}"
+    key = f"lawname:{normalize_name(name).replace(':', '：')}"  # 이름의 ':' 는 칸 구분자와 겹치지 않게 전각으로
+    return f"{key}:{article}" if article else key
 
 
 def adrule_key(adrule_id: str) -> str:

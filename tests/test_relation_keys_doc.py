@@ -161,3 +161,12 @@ def test_same_mst_new_effective_version_rebuilds_and_rewrites():
     assert needs_rebuild(old, "9", {}, "9-20261001")                 # MST 는 같고 시행일만 달라진 분할 시행
     moved = doc.build_doc("delegation", {**owner, "doc_id": "9-20261001"}, {"mst": "9", "depends_on": {}}, edges)
     assert decide_write(old, moved) == "write"                       # 간선이 같아도 주인 판본 표시는 갱신
+
+
+def test_normalize_name_treats_only_ascii_digits_as_digits():
+    assert keys.normalize_name("٥.١법") == "٥١법"  # 아랍 숫자 사이 점은 지운다
+
+
+def test_lawname_key_keeps_field_count_when_name_has_colon():
+    assert keys.lawname_key("가:나법", "3") == "lawname:가：나법:3"
+    assert keys.lawname_key("가:나법") == "lawname:가：나법"

@@ -313,7 +313,11 @@ def retry_detail_fetch(fn: Callable[[], T], **overrides) -> T:
 
 
 async def retry_detail_fetch_async(make_awaitable: Callable[[], Awaitable[T]], **overrides) -> T:
-    """retry_detail_fetch 의 비동기판(예: Playwright page.goto, asyncio.to_thread 로 부른 요청)."""
+    """retry_detail_fetch 의 비동기판(예: Playwright page.goto, asyncio.to_thread 로 부른 요청).
+
+    `Pacer` 차례 대기 차감(`note_queue_wait`)은 이 비동기판에서 쓸 수 없다: 대기는 작업 스레드에 쌓이고 여기서는
+    이벤트 루프 스레드의 값을 읽는다. `paced_get` 을 쓰는 요청은 동기판 `retry_detail_fetch` 로 부른다.
+    """
     return await call_with_retry_async(make_awaitable, **_detail_options(overrides))
 
 

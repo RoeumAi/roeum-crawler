@@ -153,16 +153,16 @@ def list_get(pages):
 class PacerTurnTest(unittest.TestCase):
     def test_threads_pass_in_the_order_they_arrived(self):
         release, order = threading.Event(), []
-        pacer = com.Pacer(1.0, clock=lambda: 0.0, sleep=lambda _s: release.wait(5))
+
+        def sleep(_seconds):  # 차례 안에서 불리므로 호출 순서가 통과 순서다
+            release.wait(5)
+            order.append(int(threading.current_thread().name))
+
+        pacer = com.Pacer(1.0, clock=lambda: 0.0, sleep=sleep)
         pacer.wait()  # 다음 요청부터는 간격을 기다린다
-
-        def request(name):
-            pacer.wait()
-            order.append(name)
-
         threads = []
         for number in range(6):
-            thread = threading.Thread(target=request, args=(number,))
+            thread = threading.Thread(target=pacer.wait, name=str(number))
             thread.start()
             threads.append(thread)
             deadline = time.monotonic() + 5
@@ -172,6 +172,15 @@ class PacerTurnTest(unittest.TestCase):
         for thread in threads:
             thread.join(5)
         self.assertEqual(list(range(6)), order)
+
+    def test_ticket_abandoned_before_its_turn_is_skipped(self):
+        pacer = com.Pacer(0.0, clock=lambda: 0.0, sleep=lambda _s: None)
+        pacer._issued = 1  # 0번은 다른 스레드가 지나는 중
+        with patch.object(pacer._turn, "wait_for", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            pacer.wait()
+        pacer._leave(0)
+        self.assertEqual(2, pacer._serving)
+        pacer.wait()
 
     def test_queue_wait_is_not_charged_to_the_retry_limits(self):
         now = [0.0]

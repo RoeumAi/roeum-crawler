@@ -79,24 +79,33 @@ class Pacer:
         self._turn = threading.Condition()
         self._issued = 0   # 나눠 준 번호표
         self._serving = 0  # 지금 지나갈 번호
+        self._left: set = set()  # 끝났거나 버린 번호(차례 전에 예외로 빠져나간 것 포함)
 
     def wait(self) -> float:
         """차례와 간격을 기다리고, 기다린 시간(초)을 돌려준다."""
         started = self._clock()
-        with self._turn:
-            ticket = self._issued
-            self._issued += 1
-            self._turn.wait_for(lambda: self._serving == ticket)
+        ticket = None
         try:
+            with self._turn:
+                ticket = self._issued
+                self._issued += 1
+                self._turn.wait_for(lambda: self._serving == ticket)
             delay = self._next - self._clock()
             if delay > 0:
                 self._sleep(delay)
             self._next = self._clock() + self.interval
         finally:
-            with self._turn:
-                self._serving += 1
-                self._turn.notify_all()
+            if ticket is not None:
+                self._leave(ticket)
         return self._clock() - started
+
+    def _leave(self, ticket: int) -> None:
+        with self._turn:
+            self._left.add(ticket)
+            while self._serving in self._left:
+                self._left.remove(self._serving)
+                self._serving += 1
+            self._turn.notify_all()
 
 
 _pacer = Pacer(REQUEST_INTERVAL_SECONDS)

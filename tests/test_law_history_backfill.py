@@ -383,6 +383,17 @@ class RunTest(unittest.TestCase):
         self.assertTrue(result["aborted"])
         self.assertEqual(len(law.docs), before)
 
+    def test_unreadable_parts_of_a_fully_stored_version_do_not_block(self):
+        from unittest.mock import patch
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            with patch.object(lh, "unreadable_version_parts", return_value=["별표 칸을 읽을 수 없음"]):
+                result, lines = self.run_it(law, apply=True, backup=str(Path(tmp) / "again.jsonl"))
+        self.assertEqual(result["total"]["failed"], 0)
+        self.assertNotIn("aborted", result)
+        self.assertIn("(넣을 행 없음)", "\n".join(lines))
+
     def test_unresolved_name_is_a_failure(self):
         result, _ = self.run_it(FakeLaw(), law=["최저임금법 시행령", "없는 법"])
         self.assertEqual(result["total"]["failed"], 1)

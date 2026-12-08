@@ -2,7 +2,7 @@
 import unittest
 
 from scripts.core.database.source_versioning import sha256_content
-from scripts.core.lawgokr_annex import annexes_from_units, law_annexes, unreadable_annexes
+from scripts.core.lawgokr_annex import annexes_from_units, law_annexes, skipped_annexes, unreadable_annexes
 from scripts.core.run_report import start_run_report
 from scripts.core.law_meta import (
     unreadable_meta_parts,
@@ -228,12 +228,37 @@ class FormsTest(unittest.TestCase):
         empty["법령"]["별표"]["별표단위"][0].pop("별표서식PDF파일링크", None)
         empty["법령"]["별표"]["별표단위"][0].pop("별표서식파일링크", None)
         self.assertEqual(unreadable_annexes("law", empty), ["별표 0003 에 파일 링크도 본문도 없음"])
-        files = {"첨부파일링크": ["http://x/a", "http://x/b"], "첨부파일명": ["[별표 1] 기준.zip", "고시 본문.zip"]}
-        self.assertEqual(unreadable_annexes("adrule", {"AdmRulService": {"첨부파일": files}}),
-                         ["읽을 수 없는 형식의 별표 첨부: [별표 1] 기준.zip"])
+        # 추출하지 않는 형식(zip·xlsx·jpg)의 별표 첨부는 실패가 아니라 건수. 같은 이름의 hwp 가 있으면 그것도 아니다
+        files = {"첨부파일링크": ["x/a", "x/b", "x/c", "x/d", "x/e"],
+                 "첨부파일명": ["[별표 1] 기준.zip", "고시 본문.zip", "[별표 2] 표.xlsx", "[별표 3] 그림.jpg", "[별표 3] 그림.hwp"]}
+        record = {"AdmRulService": {"첨부파일": files}}
+        self.assertEqual(unreadable_annexes("adrule", record), [])
+        self.assertEqual(skipped_annexes("adrule", record), {"unsupported_format": 2})
         files = {"첨부파일링크": "http://x/a", "첨부파일명": ["[별표 1] 기준.hwp", "[별표 1] 기준.zip"]}
         self.assertEqual(unreadable_annexes("adrule", {"AdmRulService": {"첨부파일": files}}),
                          ["첨부파일의 링크 수와 이름 수가 다름"])
+
+    def test_deleted_annex_slot_without_file_is_not_a_failure(self):
+        units = [{"별표번호": "0001", "별표구분": "별표", "별표제목": "삭제 &lt;2020. 1. 1.&gt;"},
+                 {"별표번호": "0002", "별표구분": "별표", "별표제목": "[별표 2] 삭제", "별표내용": [[""]]}]
+        record = {"법령": {"별표": {"별표단위": units}}}
+        self.assertEqual(unreadable_annexes("law", record), [])
+        self.assertEqual(skipped_annexes("law", record), {"deleted_slot": 2})
+        self.assertEqual(law_annexes(record), [])
+
+    def test_deleted_form_title_with_label_prefix(self):
+        for title in ("[별지 제3호서식] 삭제 <2017.6.28>", "별지 제3호의2서식 삭제", "<별지 1> 삭제", "별표 2. 삭제"):
+            self.assertTrue(parse_forms(form("0001", title))[0].get("deleted"), title)
+        for title in ("[별지 제3호서식] 삭제 신청서", "별지 삭제요청서"):
+            self.assertNotIn("deleted", parse_forms(form("0001", title))[0], title)
+
+    def test_addenda_given_as_a_list_is_read_not_failed(self):
+        addenda = [{"부칙키": "1", "부칙공포일자": "20200101", "부칙내용": "부칙"}]
+        record = {"법령": {"부칙": addenda}}
+        self.assertEqual(unreadable_meta_parts(record), [])
+        self.assertEqual([a["key"] for a in law_document_meta(record)["addenda"]], ["1"])
+        self.assertEqual(unreadable_meta_parts({"법령": {"부칙": ["깨짐"]}}), ["부칙단위 중 읽을 수 없는 원소 1개"])
+        self.assertEqual(unreadable_meta_parts({"법령": {"부칙": "깨짐"}}), ["부칙단위 중 읽을 수 없는 원소 1개"])
 
     def test_unreadable_elements_are_skipped_by_both_readers(self):
         units = ["깨짐", None, 3, form("0001", "표", kind="별표", 별표내용="| 표 |"),

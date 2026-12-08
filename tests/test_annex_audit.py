@@ -283,10 +283,25 @@ class TestAudit:
         assert failed == ["law:annex:doc:100-20991231"]
         assert (report.annex_counts["failed"], report.annex_counts["unmatched"]) == (1, 0)
 
-    def test_list_row_without_document_number_is_a_failure(self):
+    def test_list_row_without_document_number_is_only_counted(self):
         report = start_run_report("law")
-        assert annex_audit.listed_annexes([{"별표번호": "000100", "별표종류": "별표"}]) == {}
-        assert report.annex_counts["list_row_unreadable"] == 1 and "law:annex-list:row" in report.annex_failures
+        rows = [{"별표번호": "000100", "별표종류": "별표"}] * 2
+        listed = annex_audit.listed_annexes(rows + [{"별표번호": "000100", "관련법령일련번호": "100"}])
+        assert list(listed) == ["100"]
+        assert report.annex_counts["list_row_unreadable"] == 2 and not report.annex_failures
+
+    def test_list_where_no_row_has_a_document_number_fails(self):
+        with pytest.raises(RuntimeError, match="문서 번호가 없음"):
+            annex_audit.listed_annexes([{"별표번호": "000100", "별표종류": "별표"}])
+
+    def test_unreadable_unit_stops_filling_that_document(self, db, monkeypatch):
+        save_law(monkeypatch, url=UPCOMING_URL, upcoming=True, effective="2099-12-31")
+        record = law_record(1, 2)
+        record["법령"]["별표"]["별표단위"].insert(0, "깨짐")
+        before = len(rows_of(db))
+        report, failed = self.audit(db, [item(UPCOMING_URL, upcoming=True)], OTHER_LISTED, fetch=lambda t, d: record)
+        assert failed == ["law:annex:doc:100-20991231"] and len(rows_of(db)) == before
+        assert not report.annex_counts["filled"]
 
     def test_out_of_time_upcoming_versions_are_not_fetched(self, db, monkeypatch):
         save_law(monkeypatch, url=UPCOMING_URL, upcoming=True, effective="2099-12-31")

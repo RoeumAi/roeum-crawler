@@ -207,3 +207,14 @@ def test_preview_exits_1_when_a_response_cannot_be_read(monkeypatch):
     assert backfill.main([]) == 0
     totals["errors"] = 1
     assert backfill.main([]) == 1
+
+
+@pytest.mark.parametrize("only", ["tables", "missing", "all"])
+def test_nothing_is_written_when_annex_numbers_can_shift(db, tmp_path, only):
+    broken = {"법령": {"별표": {"별표단위": ["깨짐", unit(7, LAYOUT), unit(8)]}}}
+    before = copy.deepcopy(db["law"].docs)
+    totals = backfill.run(db, ["law"], only=only, apply=True, backup=str(tmp_path / "b.jsonl"),
+                          fetch=lambda target, doc_id: broken, interval=0, out=lambda line: None)
+    assert db["law"].docs == before
+    # 같은 실패를 두 번 세지 않는다
+    assert (totals["errors"], totals["failed"], totals["restore"], totals["missing"]) == (1, 0, 0, 0)

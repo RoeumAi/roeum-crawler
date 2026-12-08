@@ -10,7 +10,7 @@
 없어 두는 칸)와 '지울 칸' 줄로 먼저 확인한다.
 되돌리려면 대표 행에서 일곱 칸을 지우고 다시 채운다(원본 응답에서 만든 값이라 따로 백업하지 않는다).
 한 문서의 해석·쓰기 실패는 `parse_failed`·`write_failed` 로 세고 다음 문서를 계속한다. 응답의 일부를 읽지 못한 문서도
-`parse_failed` 이고 쓰지 않는다. 조회 실패·본체 없음·MST 없음까지 하나라도 있으면 종료코드 1.
+`parse_failed` 이고 쓰지 않는다. 조회 실패·본체 없음까지 하나라도 있으면 종료코드 1. 대표 행·MST 없는 문서는 건수만 보인다.
 
     python3 manual.py fix:law-meta                       # 미리 보기(운영 DB 읽기만 + 상세 API 호출)
     python3 manual.py fix:law-meta --samples 3           # 표본 diff 를 더 보기
@@ -35,8 +35,8 @@ from scripts.core.law_meta import META_KEYS, law_document_meta, removable_keys, 
 from scripts.core.lawgokr_stable_id import fetch_record  # noqa: E402
 
 REQUEST_INTERVAL_SECONDS = 1.2
-# 하나라도 있으면 종료코드 1(그 문서는 채우지 못했다)
-FAILURE_KEYS = ("fetch_failed", "no_law_body", "no_representative", "no_mst", "parse_failed", "write_failed")
+# 읽기·쓰기 실패. 하나라도 있으면 종료코드 1. 대표 행·MST 가 없는 문서는 다시 해도 같아 건수만 보인다
+FAILURE_KEYS = ("fetch_failed", "no_law_body", "parse_failed", "write_failed")
 UNSET_LINES = 20  # '지울 칸' 줄은 앞에서 이만큼만(전체 건수는 unset_keys)
 PROJECTION = {"doc_id": 1, "article_number": 1, "metadata.article_index": 1, "metadata.source_url": 1,
               "metadata.effective": 1, "metadata.is_upcoming": 1, **{f"metadata.{k}": 1 for k in META_KEYS}}

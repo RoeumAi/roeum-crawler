@@ -99,6 +99,7 @@ def annex_lines(scrapers: dict) -> list[str]:
             ("unlisted", "목록에 없어 판단 안 함"), ("no_seq", "문서 번호 없음"), ("unchecked", "시간 부족 미대조"),
             ("extract_failed", "수집 중 추출 실패 별표"), ("partial", "일부 쪽 미판독"),
             ("table_restored", "표 복원"), ("table_held", "표 복원 보류"),
+            ("deleted_slot", "삭제 자리"), ("unsupported_format", "추출 안 하는 형식 첨부"),
             ("total_sync_failed", "total_articles 맞춤 실패 문서"),
             ("total_resynced", "total_articles 다시 맞춘 문서")) if _n(counts, count_key)]
         lines.append(f"📎 {name} 별표: {' · '.join(parts)}")

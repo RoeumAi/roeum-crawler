@@ -1,11 +1,41 @@
 """법령·행정규칙 상세 응답 `별표단위` 를 읽는 작은 공용 규칙 — 별표 수집(lawgokr_annex)과 서식 목록(law_meta)이 함께 쓴다.
 
+읽지 못하는 것은 셋으로 나눈다(PR #92 분류표).
+- 읽기 실패: 다시 받으면 고쳐질 수 있다. `unreadable_*` 가 설명을 돌려주고 부르는 쪽이 실패로 남긴다.
+- 정상 생략: 삭제 자리, 추출하지 않는 첨부 형식, 파서가 처리하는 다른 모양. 실패로 세지 않고 건수만 센다.
+- 경고: 어느 문서인지 알 수 없는 목록 행처럼 다시 시도할 대상이 없는 것. 기록하고 진행한다.
+
 순수 함수만 둔다(프로젝트의 다른 모듈을 import 하지 않는다).
 """
+import html
+import re
+import unicodedata
 from typing import Optional
 
 DOWNLOAD_BASE = "https://www.law.go.kr"
 LINK_KEYS = ("별표서식PDF파일링크", "별표서식파일링크")
+
+
+# 삭제 자리 제목의 날짜(괄호 없이 붙기도 한다), 괄호로 감싼 주석, 앞에 붙는 '[별지 제3호서식]'·'별표 2' 머리
+_DELETED_DATE = re.compile(r"(?<!\d)(?:\d{4}|\d{2})\s*\.\s*\d{1,2}\s*\.\s*\d{1,2}(?!\d)")
+_NOTE = re.compile(r"<[^<>]*>|\([^()]*\)|\[[^\[\]]*\]|〈[^〈〉]*〉|《[^《》]*》|【[^【】]*】|〔[^〔〕]*〕")
+_LABEL_PREFIX = re.compile(r"^\s*[\[<(〈【]?\s*별\s*(?:지|표)\s*(?:제?\s*\d+\s*(?:호)?(?:\s*의\s*\d+)?)?\s*(?:서식)?\s*[\]>)〉】]?\s*[.:]?")
+
+
+def _letters(text: str) -> str:
+    """기호·공백을 뺀 글자."""
+    return "".join(c for c in text if unicodedata.category(c)[0] not in "PSZC")
+
+
+def is_deleted_title(title: str) -> bool:
+    """삭제 자리의 제목인가 — '삭제' 뒤에 날짜나 괄호로 감싼 주석만 남는 경우('삭제', '<삭제>', '삭제 <개정 2017.6.28>',
+    '[별지 제3호서식] 삭제'). '삭제신청서'·'삭제 요청서(근로자용)' 처럼 괄호 밖에 글이 더 있으면 실제 서식이다."""
+    text = _DELETED_DATE.sub("", unicodedata.normalize("NFKC", html.unescape(str(title or ""))))
+    for candidate in (text, _LABEL_PREFIX.sub("", text)):
+        letters = _letters(candidate)
+        if letters == "삭제" or (letters.startswith("삭제") and _letters(_NOTE.sub("", candidate)) == "삭제"):
+            return True
+    return False
 
 
 def raw_units(body) -> list:
@@ -30,6 +60,24 @@ def unreadable_items(value) -> int:
     return len(as_units(value)) - len(dict_units(value))
 
 
+def _has_no_source(unit: dict) -> bool:
+    """파일 링크도 API 본문도 없어 행을 만들 수 없는 별표 단위."""
+    return (not any(file_url(unit.get(key)) for key in LINK_KEYS)
+            and not any(str(line).strip() for line in _leaves(unit.get("별표내용"))))
+
+
+def _leaves(value) -> list:
+    if isinstance(value, list):
+        return [leaf for item in value for leaf in _leaves(item)]
+    return [] if value in (None, {}) else [value]
+
+
+def deleted_annex_slots(body) -> int:
+    """파일도 본문도 없는 삭제 자리 별표 수(정상 생략)."""
+    return sum(1 for unit in dict_units(raw_units(body))
+               if is_annex_unit(unit) and _has_no_source(unit) and is_deleted_title(unit.get("별표제목")))
+
+
 def unreadable_annex_parts(body, *, forms: bool = False) -> list:
     """`별표` 에서 읽지 못해 건너뛰게 되는 것의 설명 목록. 비어 있지 않으면 부르는 쪽이 실패로 남긴다.
 
@@ -46,7 +94,7 @@ def unreadable_annex_parts(body, *, forms: bool = False) -> list:
     for unit in dict_units(units):
         if is_annex_unit(unit) == forms:
             continue
-        if not forms and not any(file_url(unit.get(key)) for key in LINK_KEYS) and not str(unit.get("별표내용") or "").strip():
+        if not forms and _has_no_source(unit) and not is_deleted_title(unit.get("별표제목")):
             problems.append(f"별표 {unit.get('별표번호') or '?'} 에 파일 링크도 본문도 없음")
         for key in LINK_KEYS:
             values = unit.get(key) if isinstance(unit.get(key), list) else [unit.get(key)]

@@ -147,7 +147,11 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
             item.update(rows=built, stats=stats, new_rows=[r for r in built if r["chunk_id"] not in have],
                         existing_rows=len(built) - len([r for r in built if r["chunk_id"] not in have]))
             if stats.get("unreadable"):
-                plan["failed"].append(f"{version.doc_id}: {'; '.join(stats['unreadable'])}")
+                detail = f"{version.doc_id}: {'; '.join(stats['unreadable'])}"
+                if item["new_rows"] or not have:
+                    plan["failed"].append(detail)
+                else:  # 이미 저장된 시행본이고 넣을 행이 없다. 이번 저장이 바꿀 것이 없으므로 경고만
+                    out(f"  ⚠ {law['name']} {detail} (넣을 행 없음)")
             if stats.get("doc_meta_failed") and item["new_rows"]:
                 out(f"  ⚠ {law['name']} {version.doc_id} 문서 단위 칸 해석 실패 — 이 시행본은 부칙·서식 등 없이 만든다")
             if not built:

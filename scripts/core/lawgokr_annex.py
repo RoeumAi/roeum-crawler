@@ -21,7 +21,7 @@ import requests
 
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
 from scripts.core.annex_units import (
-    LINK_KEYS, annex_number, dict_units, file_url, is_annex_unit, raw_units, unreadable_annex_parts,
+    LINK_KEYS, annex_number, deleted_annex_slots, dict_units, file_url, is_annex_unit, raw_units, unreadable_annex_parts,
 )
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
@@ -109,13 +109,24 @@ def unreadable_annexes(kind: str, record: Optional[dict]) -> list[str]:
     problems = unreadable_annex_parts(body)
     if kind == "adrule" and not dict_units(raw_units(body)):  # 첨부 파일로 대신하는 문서
         files = body.get("첨부파일") or {}
-        names = [str(name) for name in _as_list(files.get("첨부파일명"))]
-        if len(_as_list(files.get("첨부파일링크"))) != len(names):
+        if len(_as_list(files.get("첨부파일링크"))) != len(_as_list(files.get("첨부파일명"))):
             problems.append("첨부파일의 링크 수와 이름 수가 다름")
-        readable = adrule_attachment_files(record, lambda stem: "별표" in stem)
-        problems += [f"읽을 수 없는 형식의 별표 첨부: {name}" for name in names
-                     if "별표" in name and str(PurePosixPath(name).with_suffix("")) not in readable]
     return problems
+
+
+def skipped_annexes(kind: str, record: Optional[dict]) -> dict[str, int]:
+    """정상으로 건너뛰는 별표 건수 {deleted_slot: 파일·본문 없는 삭제 자리, unsupported_format: 추출하지 않는 형식의 첨부}.
+    다시 받아도 달라지지 않으므로 실패가 아니다."""
+    body = (record or {}).get(BODY_KEYS[kind])
+    if not isinstance(body, dict):
+        return {}
+    counts = {"deleted_slot": deleted_annex_slots(body), "unsupported_format": 0}
+    if kind == "adrule" and not dict_units(raw_units(body)):
+        readable = adrule_attachment_files(record, lambda stem: "별표" in stem)
+        names = _as_list((body.get("첨부파일") or {}).get("첨부파일명"))
+        stems = {str(PurePosixPath(str(name)).with_suffix("")) for name in names if "별표" in str(name)}
+        counts["unsupported_format"] = len(stems - set(readable))
+    return {key: count for key, count in counts.items() if count}
 
 
 def law_annexes(record: dict) -> list[Annex]:
@@ -274,6 +285,9 @@ def collect_annex_articles(kind: str, record: Optional[dict], logger,
     unreadable = unreadable_annexes(kind, record)
     for detail in unreadable:
         logger.error(f"별표 응답 읽기 실패: {detail}")
+    for key, count in skipped_annexes(kind, record).items():
+        note_annex(key, count)
+        logger.info(f"별표 건너뜀({key}) {count}건")
     annexes = law_annexes(record) if kind == "law" else adrule_annexes(record)
     if not annexes and not unreadable:
         return [], 0

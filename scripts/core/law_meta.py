@@ -21,11 +21,11 @@
 """
 import html
 import re
-import unicodedata
 from typing import Any, Dict, List, Optional, Set
 
 from scripts.core.annex_units import (
-    LINK_KEYS, annex_number, dict_units, file_url, is_annex_unit, raw_units, unreadable_annex_parts, unreadable_items,
+    LINK_KEYS, annex_number, dict_units, file_url, is_annex_unit, is_deleted_title, raw_units, unreadable_annex_parts,
+    unreadable_items,
 )
 
 META_KEYS = ("addenda", "revision_reason", "abbreviation", "contact_departments",
@@ -34,9 +34,6 @@ META_KEYS = ("addenda", "revision_reason", "abbreviation", "contact_departments"
 _DELETED = re.compile(r"^제(\d+)조(?:의(\d+))?\s*삭제\s*(?:<([^>]*)>)?\s*$")
 _DATE = re.compile(r"(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})")
 _EFFECTIVE_SPLIT = re.compile(r"(\d{8}):")
-# 삭제 자리 제목의 날짜(괄호 없이 붙기도 한다)와 괄호로 감싼 주석
-_FORM_DATE = re.compile(r"(?<!\d)(?:\d{4}|\d{2})\s*\.\s*\d{1,2}\s*\.\s*\d{1,2}(?!\d)")
-_NOTE = re.compile(r"<[^<>]*>|\([^()]*\)|\[[^\[\]]*\]|〈[^〈〉]*〉|《[^《》]*》|【[^【】]*】|〔[^〔〕]*〕")
 
 
 def _as_list(value: Any) -> list:
@@ -135,19 +132,6 @@ def parse_departments(value: Any) -> List[dict]:
     return result
 
 
-def _letters(text: str) -> str:
-    """기호·공백을 뺀 글자."""
-    return "".join(c for c in text if unicodedata.category(c)[0] not in "PSZC")
-
-
-def is_deleted_title(title: str) -> bool:
-    """삭제 자리의 제목인가 — '삭제' 뒤에 날짜나 괄호로 감싼 주석만 남는 경우('삭제', '<삭제>', '삭제 <개정 2017.6.28>').
-    '삭제신청서'·'삭제 요청서(근로자용)' 처럼 괄호 밖에 글이 더 있으면 실제 서식이다."""
-    text = _FORM_DATE.sub("", unicodedata.normalize("NFKC", title))
-    letters = _letters(text)
-    return letters == "삭제" or (letters.startswith("삭제") and _letters(_NOTE.sub("", text)) == "삭제")
-
-
 def parse_forms(units: Any) -> List[dict]:
     result = []
     for unit in dict_units(units):
@@ -173,10 +157,15 @@ def unreadable_meta_parts(record: Optional[dict]) -> List[str]:
         return []
     basic = law.get("기본정보") if isinstance(law.get("기본정보"), dict) else {}
     problems = unreadable_annex_parts(law, forms=True)
-    for label, outer in (("부칙단위", law.get("부칙")), ("부서단위", basic.get("연락부서")), ("조문단위", law.get("조문"))):
+    # 마지막 값: 칸이 목록으로 바로 와도 파서가 읽는가(parse_addenda 만 그렇다)
+    for label, outer, list_ok in (("부칙단위", law.get("부칙"), True), ("부서단위", basic.get("연락부서"), False),
+                                  ("조문단위", law.get("조문"), False)):
         if outer in (None, "", {}):
             continue
-        count = unreadable_items(outer.get(label)) if isinstance(outer, dict) else 1
+        if isinstance(outer, dict):
+            count = unreadable_items(outer.get(label))
+        else:
+            count = unreadable_items(outer) if list_ok and isinstance(outer, list) else 1
         if count:
             problems.append(f"{label} 중 읽을 수 없는 원소 {count}개")
     return problems

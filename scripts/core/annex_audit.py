@@ -42,7 +42,7 @@ from urllib.parse import parse_qs, urlparse
 
 from scripts.core.annex_search_chunks import search_documents
 from scripts.core.identifiers import article_chunk_id
-from scripts.core.annex_units import annex_number
+from scripts.core.annex_units import annex_number, is_annex_kind
 from scripts.core.lawgokr_annex import (
     adrule_annexes, annex_articles, annex_metadata, law_annexes, record_reference_text,
 )
@@ -109,7 +109,7 @@ def listed_annexes(rows) -> dict[str, Counter]:
     """별표 목록 API 행 → {문서 번호: 번호별 개수}. 서식·별지는 빼고, 번호는 저장 행과 같은 모양으로 바꾼다."""
     result: dict[str, Counter] = {}
     for row in rows:
-        if (row.get("별표종류") or "별표") != "별표":
+        if not is_annex_kind(row.get("별표종류")):
             continue
         for seq_field in LIST_SEQ_FIELDS:
             seq = str(row.get(seq_field) or "")

@@ -139,6 +139,14 @@ class BuildRowsTest(unittest.TestCase):
         rows, _ = lh.build_rows(record([]), self.version, now=NOW)
         self.assertEqual(rows, [])
 
+    def test_broken_document_meta_keeps_rows(self):
+        from unittest.mock import patch
+        expected, _ = lh.build_rows(record(), self.version, now=NOW, doc_meta=False)
+        with patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), \
+             self.assertLogs(lh.logger, "WARNING"):
+            rows, _ = lh.build_rows(record(), self.version, now=NOW)
+        self.assertEqual(rows, expected)
+
 
 class LinkChainTest(unittest.TestCase):
     def test_versions_chain_by_article_and_reuse_saved_ids(self):

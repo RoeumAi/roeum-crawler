@@ -20,6 +20,7 @@ def unit(number, text, kind="조문", branch=None, **extra):
 
 RECORD = {"법령": {
     "기본정보": {
+        "법령명_한글": "근로기준법",
         "법령명약칭": "근기법",
         "연락부서": {"부서단위": [{"부서명": "근로기준정책과 - 임금", "부서연락처": "044-202-7548"},
                                   {"부서명": "여성고용정책과", "부서연락처": ""}]},
@@ -190,6 +191,11 @@ class FormsTest(unittest.TestCase):
         self.assertEqual(parse_forms(one), [{"number": "1", "title": "가", "pdf_url": "https://www.law.go.kr/LSW/a",
                                              "hwp_url": "https://www.law.go.kr/LSW/b"}])
 
+    def test_protocol_relative_and_scheme_less_links(self):
+        one = form("0001", "가", 별표서식PDF파일링크="//www.law.go.kr/LSW/a", 별표서식파일링크="www.law.go.kr/LSW/b")
+        self.assertEqual(parse_forms(one), [{"number": "1", "title": "가", "pdf_url": "https://www.law.go.kr/LSW/a",
+                                             "hwp_url": "https://www.law.go.kr/LSW/b"}])
+
     def test_unicode_digit_number_is_ignored_not_raised(self):
         self.assertEqual(parse_forms(form("²", "가", branch="²")), [{"title": "가"}])
 
@@ -291,25 +297,73 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual((again["to_write"], again["unchanged"], again["written"]), (0, 1, 0))
         self.assertEqual(rep["metadata"]["updated_at"], stamp)
 
-    def test_vanished_keys_are_unset_on_representative(self):
+    def stale_rep(self):
+        """원문에서 약칭·서식이 없어진 응답과, 옛 값이 남은 대표 행."""
+        law = RECORD["법령"]
+        record = {"법령": {**law, "기본정보": {**law["기본정보"], "법령명약칭": ""},
+                          "별표": {"별표단위": FORM_UNITS[:1]}}}
+        self.fetch = lambda target, mst: record if mst == "285279" else None
         rep = self.db["law"].docs[2]
-        rep["metadata"].update(forms=[{"title": "옛 서식"}], revision_reason="옛 이유")
-        preview = self.run_tool()
-        self.assertEqual((preview["unset_keys"]["forms"], preview["unset_keys"]["revision_reason"]), (1, 0))
+        rep["metadata"].update(abbreviation="옛 약칭", forms=[{"title": "옛 서식"}])
+        return rep
+
+    def test_vanished_keys_are_kept_without_flag(self):
+        rep = self.stale_rep()
+        stat = self.run_tool(apply=True)
+        self.assertEqual((stat["unset_keys"]["forms"], stat["unset_keys"]["abbreviation"]), (1, 1))
+        self.assertEqual((rep["metadata"]["abbreviation"], rep["metadata"]["forms"]), ("옛 약칭", [{"title": "옛 서식"}]))
+        again = self.run_tool(apply=True)
+        self.assertEqual((again["to_write"], again["written"]), (0, 0))
+
+    def test_flag_unsets_confirmed_keys_and_preview_does_not(self):
+        rep = self.stale_rep()
+        self.run_tool(unset_vanished=True)
         self.assertIn("forms", rep["metadata"])  # 미리 보기는 지우지 않는다
-        self.run_tool(apply=True)
+        self.run_tool(apply=True, unset_vanished=True)
         self.assertNotIn("forms", rep["metadata"])
-        self.assertNotEqual(rep["metadata"]["revision_reason"], "옛 이유")
+        self.assertNotIn("abbreviation", rep["metadata"])
         self.assertEqual((rep["content"], rep["content_hash"]), ("본문", "h"))
 
     def test_only_vanished_key_is_still_a_change(self):
+        rep = self.stale_rep()
         self.run_tool(apply=True)
-        rep = self.db["law"].docs[2]
-        rep["metadata"].update(forms=[{"title": "옛 서식"}], updated_at="2026-10-01")
-        stat = self.run_tool(apply=True)
+        rep["metadata"]["updated_at"] = "2026-10-01"
+        stat = self.run_tool(apply=True, unset_vanished=True)
         self.assertEqual((stat["to_write"], stat["written"]), (1, 1))
-        self.assertNotIn("forms", rep["metadata"])
         self.assertNotEqual(rep["metadata"]["updated_at"], "2026-10-01")
+
+    def test_partial_response_unsets_nothing_even_with_flag(self):
+        """조문·별표·부칙 덩어리가 빠졌거나 껍데기만 온 응답은 저장 칸을 지우거나 비우지 않는다."""
+        stored = {"deleted_articles": [{"article_number": "35"}], "forms": [{"title": "서식"}],
+                  "addenda": [{"text": "부칙"}], "revision_reason": "이유", "abbreviation": "근기법",
+                  "contact_departments": [{"name": "과"}], "article_effective_dates": [{"effective": "2027-01-01"}]}
+        shells = {"조문": {}, "별표": {}, "부칙": {}, "제개정이유": {}}
+        for law in ({"기본정보": {}}, {"기본정보": {}, **shells},
+                    {"기본정보": {"법령ID": "1"}, "별표": {"별표단위": [{}]}}):
+            rep = self.db["law"].docs[2]
+            rep["metadata"].update(stored)
+            self.fetch = lambda target, mst, law=law: {"법령": law}
+            stat = self.run_tool(apply=True, unset_vanished=True, doc_ids={"285279-20261008"})
+            self.assertEqual({k: rep["metadata"].get(k) for k in stored}, stored, law)
+            self.assertEqual((stat["written"], sum(stat["unset_keys"].values())), (0, 0))
+
+    def test_missing_annex_block_keeps_forms(self):
+        rep = self.db["law"].docs[2]
+        rep["metadata"]["forms"] = [{"title": "서식"}]
+        stat = self.run_tool(apply=True, unset_vanished=True)  # RECORD 에는 별표 덩어리가 없다
+        self.assertEqual(rep["metadata"]["forms"], [{"title": "서식"}])
+        self.assertEqual((stat["kept_keys"]["forms"], stat["unset_keys"]["forms"]), (1, 0))
+
+    def test_unset_lines_are_capped(self):
+        from unittest.mock import patch
+        self.stale_rep()
+        self.db["law"].docs.append(law_row(7, "100", "1", 0, forms=[{"title": "옛"}]))
+        record = self.fetch("law", "285279")
+        lines = []
+        with patch.object(tool, "UNSET_LINES", 1):
+            stat = tool.run(self.db, fetch=lambda t, m: record, sleep=lambda s: None, out=lines.append)
+        self.assertEqual(sum("지울 칸" in line for line in lines), 1)
+        self.assertEqual(stat["unset_keys"]["forms"], 2)
 
     def test_one_broken_document_does_not_stop_the_rest(self):
         from unittest.mock import patch

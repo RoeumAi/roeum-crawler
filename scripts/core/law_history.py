@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -22,6 +23,8 @@ from scripts.core.identifiers import article_chunk_id
 from scripts.core.law_meta import iso_day, law_document_meta
 from scripts.core.lawgokr_annex import annexes_from_units
 from scripts.law.logic.version_doc_id import version_doc_id
+
+logger = logging.getLogger(__name__)
 
 SOURCE_ID = "lawgokr-eflaw-history"
 SOURCE_NAME = "국가법령정보센터 (법령 연혁)"
@@ -251,7 +254,12 @@ def build_rows(record: dict, version: Version, *, now: Optional[datetime] = None
     source = prov.provenance(source_id=SOURCE_ID, source_name=SOURCE_NAME, source_url=version.source_url,
                              method=prov.OPENAPI, query=f"eflaw:MST={version.mst}&efYd={version.ef_ymd}", now=now)
     source["license_note"] = LICENSE_NOTE
-    meta_extra = law_document_meta(record) if doc_meta else {}
+    meta_extra: Dict[str, Any] = {}
+    if doc_meta:
+        try:
+            meta_extra = law_document_meta(record)
+        except Exception:  # noqa: BLE001 - 부가 칸 해석 실패로 판본을 버리지 않는다
+            logger.warning("문서 단위 칸 해석 실패: doc_id=%s", version.doc_id, exc_info=True)
 
     rows = []
     for idx, entry in enumerate(entries, 1):

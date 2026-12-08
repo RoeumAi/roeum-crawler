@@ -1064,3 +1064,9 @@ class TestReports:
                                        refresh_exit_code=0, attempts=1, duration_minutes=1)
         assert (result["failed"], result["failedTargets"]) == (0, [])
         assert "별표 누락 3 채움 2 실패 1 번호 불일치 2 표 복원 보류 1" in result["summary"]
+
+
+def test_list_kind_filter_matches_detail_rule():
+    rows = [{"관련법령일련번호": "1", "별표번호": "000100", "별표종류": " 별표 "},
+            {"관련법령일련번호": "1", "별표번호": "000200", "별표종류": "서식"}]
+    assert dict(annex_audit.listed_annexes(rows)["1"]) == {"별표1": 1}

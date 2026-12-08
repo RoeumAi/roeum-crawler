@@ -6,7 +6,7 @@
 대표 행: 문서(doc_id)마다 켜진 조문 행 중 `article_index` 가 가장 앞선 행 하나(검색 조각·별표 제외).
 부칙 같은 긴 글을 조문마다 되풀이해 넣지 않으려는 것이다. 본문·content_hash·embedding_hash 는 건드리지 않는다.
 
-넣는 칸(없는 값은 칸을 만들지 않는다. `deleted_articles` 만 조문 목록을 읽었으면 빈 목록이어도 넣는다):
+넣는 칸(없는 값은 칸을 만들지 않는다. `deleted_articles` 만 조문 단위를 읽었으면 빈 목록이어도 넣는다):
 - `addenda`: [{key, promulgated_on, text}] 부칙(공포본마다 한 덩어리)
 - `revision_reason`: 제개정이유 글
 - `abbreviation`: 법령명약칭
@@ -21,7 +21,7 @@
 """
 import html
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from scripts.core.annex_units import DOWNLOAD_BASE, annex_number, is_annex_unit
 
@@ -135,6 +135,10 @@ def _file_url(value: Any) -> Optional[str]:
     link = next((text for item in _as_list(value) if (text := str(item or "").strip())), None)
     if not link:
         return None
+    if link.startswith("//"):
+        return "https:" + link
+    if link.startswith("www."):
+        return "https://" + link
     if link.startswith("/"):
         return DOWNLOAD_BASE + link
     return "https://" + link[len("http://"):] if link.startswith("http://") else link
@@ -177,7 +181,7 @@ def law_document_meta(record: Optional[dict]) -> Dict[str, Any]:
     if effective_dates:
         meta["article_effective_dates"] = effective_dates
     articles = law.get("조문")
-    if isinstance(articles, dict):
+    if isinstance(articles, dict) and _as_list(articles.get("조문단위")):  # 조문이 빠진 응답으로 저장 목록을 비우지 않는다
         effective_map = {a: e["effective"] for e in effective_dates for a in e["articles"]}
         meta["deleted_articles"] = parse_deleted_articles(articles.get("조문단위"), effective_map)
     annexes = law.get("별표")
@@ -185,3 +189,26 @@ def law_document_meta(record: Optional[dict]) -> Dict[str, Any]:
     if forms:
         meta["forms"] = forms
     return meta
+
+
+def removable_keys(record: Optional[dict]) -> Set[str]:
+    """저장돼 있는데 이번 응답에서 안 나온 칸 중 지워도 되는 것 — 그 칸을 만드는 응답 부분이 와 있고 '없음'이 읽힐 때만.
+
+    여기 없는 칸(부칙·제개정이유·담당부서·삭제 조문)은 안 나온 까닭이 응답 누락인지 가를 수 없어 지우지 않는다.
+    """
+    law = (record or {}).get("법령")
+    basic = law.get("기본정보") if isinstance(law, dict) else None
+    if not isinstance(basic, dict) or not basic.get("법령명_한글"):
+        return set()
+    keys: Set[str] = set()
+    # 약칭이 없는 법령도 칸은 빈 값으로 온다. 시행일 문자열은 해당이 없으면 칸째 없다(2026-12-08 145건 응답)
+    if "법령명약칭" in basic and not str(basic["법령명약칭"] or "").strip():
+        keys.add("abbreviation")
+    if not str(basic.get("조문시행일자문자열") or "").strip():
+        keys.add("article_effective_dates")
+    # 서식: 별표 덩어리가 와 있고 단위가 모두 별표일 때만(덩어리째 없으면 누락과 구별할 수 없다)
+    annexes = law.get("별표")
+    units = _as_list(annexes.get("별표단위")) if isinstance(annexes, dict) else []
+    if units and all(isinstance(u, dict) and str(u.get("별표구분") or "").strip() == "별표" for u in units):
+        keys.add("forms")
+    return keys

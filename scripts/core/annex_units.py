@@ -6,9 +6,14 @@
 DOWNLOAD_BASE = "https://www.law.go.kr"
 
 
+def is_annex_kind(value) -> bool:
+    """구분 값(상세 `별표구분`, 목록 `별표종류`)이 별표(본문을 읽는 표)인가. 빈 값은 별표로 본다."""
+    return str(value or "").strip() in ("", "별표")
+
+
 def is_annex_unit(unit: dict) -> bool:
-    """별표(본문을 읽는 표)인가. 아니면 서식 계열(`서식`·`부록`(서식집) 등)이다."""
-    return str(unit.get("별표구분") or "").strip() in ("", "별표")
+    """상세 응답의 별표 단위인가. 아니면 서식 계열(`서식`·`부록`(서식집) 등)이다."""
+    return is_annex_kind(unit.get("별표구분"))
 
 
 def annex_number(number: str, branch: str = "") -> str:

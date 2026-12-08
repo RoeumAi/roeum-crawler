@@ -43,6 +43,8 @@ class RunReport:
         self.reason_counts: Counter = Counter()
         # 별표 점검·수집 건수(누락·채움·실패·미판독·표 복원) — 일일 요약의 "별표" 줄과 배치 요약에 보인다.
         self.annex_counts: Counter = Counter()
+        # 옛 법령 이름을 확인하지 못한 문서 수(법령ID·연혁 없음). 실패가 아니라 일일 요약·배치 요약에만 보인다.
+        self.former_unknown = 0
         # 별표 대조·채우기 실패(대상 → 문서명·원인·상세). 문서 수집 실패(failed_targets·total_failed)에는 넣지 않는다.
         self.annex_failures: Dict[str, dict] = {}
         # 실패 문서별 설명(대상 → 문서명·원인·상세) — 일일 요약에 붙이는 실패 문서 목록 파일에 쓴다.
@@ -93,6 +95,13 @@ def note_annex(key: str, count: int = 1) -> None:
     report = _current.get()
     if report is not None and count:
         report.annex_counts[key] += count
+
+
+def note_former_unknown() -> None:
+    """옛 법령 이름을 확인하지 못한 문서를 센다. 보고가 없으면(단독 실행) 무시한다."""
+    report = _current.get()
+    if report is not None:
+        report.former_unknown += 1
 
 
 def note_annex_failure(target: str, title: str, reason: str, detail: str = "") -> str:

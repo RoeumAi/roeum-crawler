@@ -25,7 +25,7 @@ from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_art
 from scripts.core.lawgokr_page import dump_error_artifacts, load_rendered_page
 from scripts.core.lawgokr_annex import annex_metadata, collect_annex_articles, stored_unrestored_annexes
 from scripts.core.lawgokr_stable_id import fetch_record, stable_law_id as read_stable_law_id
-from scripts.core.run_report import LAWGOKR_API_ERROR, note_annex, note_failed_document, note_reason
+from scripts.core.run_report import LAWGOKR_API_ERROR, note_failed_document, note_former_unknown, note_reason
 
 logger = get_logger(__name__, scraper_type='law')
 
@@ -335,12 +335,15 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
                 annex_failed = 1
 
         # 옛 이름은 법령ID 로만 물을 수 있다(대체 law_id 는 법령 이름이다). 상세 응답 자체가 없으면(None) 위 별표
-        # 수집이 이미 실패로 남겼다. 응답은 있는데 법령ID 가 없는 것은 다시 받아도 같으므로 실패가 아니라 건수로 알린다.
-        former_titles, former_checked = [], False
+        # 수집이 이미 실패로 남겼다. 법령ID 가 없거나 연혁 목록에 아직 없는 것은 다시 받아도 같을 수 있어 실패가 아니라
+        # 건수로 알리고, 저장된 값은 건드리지 않는다.
+        former_titles = None  # None = 확인 못 함
         if stable_law_id:
             try:
                 former_titles = fetch_former_titles(stable_law_id, unified_doc.get("title", ""))
-                former_checked = True
+                if former_titles is None:
+                    logger.warning(f"연혁 목록에 없어 옛 이름을 확인하지 못함: doc_id={base_doc_id}")
+                    note_former_unknown()
             except Exception as e:  # noqa: BLE001 - 본문은 저장하고 문서는 실패로 남겨 다음 실행이 다시 받는다
                 detail = f"법령 연혁(옛 이름) 조회 실패: {e}"
                 logger.error(f"{detail} (doc_id={base_doc_id})")
@@ -350,7 +353,7 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
                     annex_failed = 1
         elif record:
             logger.warning(f"상세 응답에 법령ID 가 없어 옛 이름을 확인하지 못함: doc_id={base_doc_id}")
-            note_annex("former_unknown")
+            note_former_unknown()
 
         # 2. 각 조마다 독립 문서 생성 및 저장
         action = save_articles(
@@ -361,7 +364,7 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             annex_failed=annex_failed,
             logger=logger,
         )
-        if former_checked and not former_titles:  # 연혁이 정정돼 옛 이름이 없어진 판: 남은 값을 지운다
+        if former_titles == []:  # 연혁이 정정돼 옛 이름이 없어진 판: 남은 값을 지운다
             try:
                 repo.collection.update_many({"doc_id": base_doc_id, f"metadata.{FORMER_TITLES}": {"$exists": True}},
                                             {"$unset": {f"metadata.{FORMER_TITLES}": ""}})

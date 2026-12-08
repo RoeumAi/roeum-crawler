@@ -80,17 +80,21 @@ def describe_scraper(name: str, result: dict | None, under_maintenance: bool = F
     return f"✅ {name}: 변경 없음 (건너뜀 {skipped:,})", "unchanged"
 
 
+def former_title_lines(scrapers: dict) -> list[str]:
+    """옛 법령 이름을 확인하지 못한 문서 줄(실패는 아니다)."""
+    return [f"🏷 {SCRAPERS[key].display_name if key in SCRAPERS else key} 옛 이름 확인 못 함 "
+            f"{_n(result, 'former_unknown'):,}건(법령ID·연혁 없음)"
+            for key, result in scrapers.items() if _n(result, "former_unknown")]
+
+
 def annex_lines(scrapers: dict) -> list[str]:
     """법령·행정규칙 별표 줄. 대조했으면 빠진 것이 없어도 보여 대조가 돌았는지 알 수 있게 한다."""
     lines = []
     for key, result in scrapers.items():
-        counts = dict(result.get("annex") or {})
-        former_unknown = int(counts.pop("former_unknown", 0))  # 별표가 아니라 옛 이름 확인 건수. 같은 통로로 온다
-        name = SCRAPERS[key].display_name if key in SCRAPERS else key
-        if former_unknown:
-            lines.append(f"🏷 {name} 옛 이름 확인 못 함 {former_unknown:,}건(상세 응답에 법령ID 없음)")
+        counts = result.get("annex") or {}
         if not counts:
             continue
+        name = SCRAPERS[key].display_name if key in SCRAPERS else key
         parts = [f"대조 {_n(counts, 'checked'):,}건", f"누락 {_n(counts, 'missing'):,}"]
         parts += [f"{label} {_n(counts, count_key):,}" for count_key, label in (
             ("filled", "채움"), ("check_failed", "대조 실패"), ("check_skipped", "시간 부족으로 대조 건너뜀"),
@@ -257,7 +261,7 @@ def build_message(
         when += f" · {cause} {attempts - 1}회 재시도"
     lines = [when, ""]
     lines += [line for _, _, line, _, _ in rows]
-    annex = annex_lines(scrapers)
+    annex = annex_lines(scrapers) + former_title_lines(scrapers)
     if annex:
         lines += ["", *annex]
     relation_text, _ = relation_line(relation)

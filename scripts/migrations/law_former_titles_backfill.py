@@ -4,7 +4,8 @@
 값은 행의 제목(판본 이름)마다 따로 계산한다. 값의 뜻은 `scripts/core/law_former_titles.py`. 일일 수집은 새로 저장하는 문서에만 같은 칸을 넣는다.
 
 `metadata.former_titles` 한 칸만 `$set` 한다. 본문·해시·임베딩·`metadata.updated_at` 은 건드리지 않는다(재임베딩 없음).
-옛 이름이 없는 행에 이미 값이 있으면 지우지 않고 센다(`kept_without_history`). `--clear` 를 주면 그 칸을 지운다. 연혁 조회가 실패한 법은 건너뛰고 종료코드 1.
+옛 이름이 없는 행에 이미 값이 있으면 지우지 않고 센다(`kept_without_history`). `--clear` 를 주면 그 칸을 지운다. 연혁 조회가 실패한 법은 건너뛰고 종료코드 1. 연혁 목록에 아직 없는 법(`no_history`)과 제목이 빈 행은
+실패가 아니며 건드리지 않는다.
 `--apply` 는 바꾸기 전 값을 남길 `--backup <새 파일>` 이 필요하다(줄마다 `_id`·`law_id`·`before`, 칸이 없었으면 null).
 되돌리기: `before` 가 null 이면 그 행의 칸을 지우고, 아니면 `before` 값으로 `$set` 한다.
 
@@ -55,7 +56,7 @@ def run(db, *, law_ids: Optional[set] = None, apply: bool = False, backup=None, 
         out(f"  법령ID 아님: law_id={value} ({count}행)")
     stat = {"laws": len(documents), "rows": sum(len(v) for v in documents.values()), "fetch_failed": 0,
             "laws_with_former_titles": 0, "laws_to_write": 0, "rows_to_write": 0, "rows_written": 0,
-            "rows_to_clear": 0, "rows_cleared": 0, "kept_without_history": 0, "rows_not_law_id": sum(skipped.values())}
+            "rows_to_clear": 0, "rows_cleared": 0, "kept_without_history": 0, "no_history": 0, "rows_not_law_id": sum(skipped.values())}
     for law_id, rows in sorted(documents.items()):
         try:
             history = fetch(law_id)
@@ -65,11 +66,17 @@ def run(db, *, law_ids: Optional[set] = None, apply: bool = False, backup=None, 
             continue
         finally:
             sleep(REQUEST_INTERVAL_SECONDS)
+        if not history:  # 목록에 아직 없는 새 법령. 실패가 아니며 저장된 값도 건드리지 않는다
+            stat["no_history"] += 1
+            out(f"  연혁 없음: law_id={law_id}")
+            continue
         by_title: Dict[str, List[dict]] = {}
         for row in rows:
             by_title.setdefault(str(row.get("title") or ""), []).append(row)
         found = changed_law = False
         for title, titled in sorted(by_title.items()):
+            if not title.strip():  # 이름을 모르는 행은 무엇이 옛 이름인지 알 수 없다
+                continue
             names = former_titles(history, law_id, title)
             stored = [r for r in titled if (r.get("metadata") or {}).get(META_KEY)]
             if not names:

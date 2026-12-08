@@ -10,6 +10,9 @@ from scripts.core.lawgokr_openapi import OpenApiError
 from scripts.law.logic import scraper as law_scraper
 from scripts.migrations import law_former_titles_backfill as backfill
 from scripts.notify import daily_summary
+from scripts.report import batch_result
+from scripts.core import run_report
+import crawl
 
 
 def row(name, effective, code="연혁", law_id="000130"):
@@ -53,8 +56,8 @@ def test_current_and_old_versions_do_not_see_later_names():
     assert former_titles(RENAME_PENDING, "000130", "처음 법") == []
 
 
-def test_title_missing_from_history_takes_everything_not_upcoming():
-    assert former_titles(RENAME_PENDING, "000130", "목록에 아직 없는 법") == ["처음 법", "지금 법"]
+def test_title_missing_from_history_takes_past_names_but_not_the_current_one():
+    assert former_titles(RENAME_PENDING, "000130", "목록에 아직 없는 법") == ["처음 법"]
 
 
 def test_repealed_law_uses_its_own_title():
@@ -66,11 +69,27 @@ def test_other_law_rows_are_ignored():
     assert former_titles(HISTORY + [row("딴 법", "19800101", law_id="999999")], "000130", CURRENT) == ["남녀고용평등법"]
 
 
-def test_empty_history_is_an_error_not_an_empty_list():
+def api(*rows):
     response = Mock()
-    response.json.return_value = {"LawSearch": {"totalCnt": "0"}}
-    with pytest.raises(OpenApiError):
-        fetch_former_titles("000130", "법", get=lambda *a, **k: response)
+    response.json.return_value = {"LawSearch": {"totalCnt": str(len(rows)), "law": list(rows)}}
+    return lambda *a, **k: response
+
+
+def test_law_not_yet_in_history_is_unknown_not_an_error():
+    assert fetch_former_titles("000130", "법", get=api(), sleep=lambda s: None) is None
+
+
+def test_request_error_is_still_raised():
+    def down(*a, **k):
+        raise OpenApiError("down")
+    with patch("scripts.core.law_former_titles.search", side_effect=down), pytest.raises(OpenApiError):
+        fetch_former_titles("000130", "법", sleep=lambda s: None)
+
+
+def test_unmatched_title_never_lists_the_current_name():
+    history = [row("처음 법", "19900101"), {**row("지금 법", "20200101"), "현행연혁코드": "현행"}]
+    assert former_titles(history, "000130", "표기가 다른 지금 법") == ["처음 법"]
+    assert former_titles(history, "000130", "") == []
 
 
 class Repo:
@@ -123,12 +142,13 @@ def test_daily_save_history_failure_keeps_body_and_marks_incomplete():
     assert result == "" and len(repo.saved) == 2 and repo.marks == [False]
 
 
-def test_daily_save_without_stable_id_is_counted_not_failed():
-    asked = []
-    with patch.object(law_scraper, "note_annex") as noted:
-        result, repo = save(lambda *a: asked.append(a), stable=None, record={"법령": {}})
-    assert result == "new_version" and repo.marks == [True] and asked == []
-    noted.assert_called_once_with("former_unknown")
+@pytest.mark.parametrize("stable, found", [(None, []), ("000130", None)])
+def test_daily_save_that_cannot_check_is_counted_not_failed(stable, found):
+    with patch.object(law_scraper, "note_former_unknown") as noted:
+        result, repo = save(lambda *a: found, stable=stable, record={"법령": {}})
+    assert result == "new_version" and repo.marks == [True]
+    noted.assert_called_once_with()
+    repo.collection.update_many.assert_not_called()
 
 
 def test_daily_save_with_no_former_names_clears_a_stored_value():
@@ -153,9 +173,23 @@ def test_daily_lookup_waits_before_calling_the_api():
     assert waits == [1.0]
 
 
-def test_summary_reports_unknown_former_names_on_their_own_line():
-    lines = daily_summary.annex_lines({"law": {"annex": {"former_unknown": 2}}})
-    assert lines == ["🏷 법령 옛 이름 확인 못 함 2건(상세 응답에 법령ID 없음)"]
+def test_unknown_former_names_are_counted_apart_from_annexes():
+    scrapers = {"law": {"former_unknown": 2}}
+    assert daily_summary.former_title_lines(scrapers) == ["🏷 법령 옛 이름 확인 못 함 2건(법령ID·연혁 없음)"]
+    assert daily_summary.annex_lines(scrapers) == [] and batch_result.annex_totals(scrapers) == {}
+    result, _ = batch_result.build_batch_result(scrapers, missing_attempt=False, last_crawl_exit_code=0,
+                                                refresh_exit_code=0, attempts=1, duration_minutes=1)
+    assert "옛 이름 미확인 2" in result["summary"]
+    report = run_report.start_run_report("law")
+    run_report.note_former_unknown()
+    assert crawl.annex_result(report) == {"former_unknown": 1}
+
+
+def test_backfill_law_without_history_is_not_a_failure():
+    collection = laws()
+    stat = backfill.run({"law": collection}, fetch=lambda law_id: [], sleep=lambda s: None, out=lambda *a: None,
+                        apply=True, backup=io.StringIO(), clear=True)
+    assert (stat["no_history"], stat["fetch_failed"], collection.updates) == (1, 0, [])
 
 
 def test_backfill_counts_rows_whose_law_id_is_not_a_number():

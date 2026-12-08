@@ -12,7 +12,7 @@ AI 쪽 법령 이름 색인(chat_generation)이 옛 이름으로 물어도 지�
 import time
 from typing import Callable, Dict, List, Optional
 
-from scripts.core.lawgokr_openapi import OpenApiError, search
+from scripts.core.lawgokr_openapi import search
 from scripts.core.relations.keys import normalize_name
 from scripts.core.relations.name_resolver import strip_abbreviation
 
@@ -23,33 +23,41 @@ REQUEST_INTERVAL_SECONDS = 1.0  # 일일 저장의 상세 호출 바로 뒤, 그
 def former_titles(history: List[dict], law_id: str, title: str) -> List[str]:
     """연혁 목록 행 → `title` 이라는 이름의 판본에서 본 옛 이름.
 
-    그 이름이 마지막으로 쓰인 판본보다 앞선 판본들의 이름에서 자기 이름을 뺀다. 연혁에 그 이름이 없으면(목록 반영 지연)
-    시행 예정이 아닌 판본 전체를 앞선 것으로 본다.
+    그 이름이 마지막으로 쓰인 판본보다 앞선 판본들의 이름에서 자기 이름을 뺀다. 연혁에 그 이름이 없으면(목록 반영 지연,
+    표기 차이) 시행 예정이 아닌 판본을 앞선 것으로 보되 연혁의 현행 이름은 옛 이름으로 넣지 않는다. 제목이 비면 빈 목록.
     """
     rows = sorted((r for r in history if str(r.get("법령ID") or "") == str(law_id) and str(r.get("법령명한글") or "").strip()),
                   key=lambda r: (str(r.get("시행일자") or ""), str(r.get("공포일자") or "")))
     own = normalize_name(strip_abbreviation(title))
+    if not own:
+        return []
     matched = [i for i, r in enumerate(rows) if normalize_name(r["법령명한글"]) == own]
-    earlier = rows[:matched[-1]] if matched else [r for r in rows if r.get("현행연혁코드") != "시행예정"]
+    excluded = {own}
+    if matched:
+        earlier = rows[:matched[-1]]
+    else:
+        earlier = [r for r in rows if r.get("현행연혁코드") != "시행예정"]
+        excluded |= {normalize_name(r["법령명한글"]) for r in rows if r.get("현행연혁코드") == "현행"}
     names: Dict[str, str] = {}
     for row in earlier:
         name = str(row["법령명한글"]).strip()
-        if normalize_name(name) != own:
+        if normalize_name(name) not in excluded:
             names[normalize_name(name)] = name
     return list(names.values())
 
 
 def fetch_history(law_id: str, get: Optional[Callable] = None) -> List[dict]:
-    """법령 하나의 연혁 목록. 이 법령ID 의 행을 하나도 못 받으면 OpenApiError(빈 목록으로 넘기지 않는다)."""
+    """법령 하나의 연혁 목록. 요청·응답 오류는 예외이고, 목록에 아직 없는 새 법령은 빈 목록이다."""
     history = list(search("eflaw", {"LID": law_id, "nw": "1,2,3"}, row_keys=("law",), get=get,
                           pause_seconds=REQUEST_INTERVAL_SECONDS))
-    if not any(str(r.get("법령ID") or "") == str(law_id) for r in history):
-        raise OpenApiError(f"law.go.kr Open API 법령 연혁이 비어 있음: LID={law_id}")
-    return history
+    return [r for r in history if str(r.get("법령ID") or "") == str(law_id)]
 
 
 def fetch_former_titles(law_id: str, title: str, get: Optional[Callable] = None,
-                        sleep: Callable[[float], None] = time.sleep) -> List[str]:
-    """일일 저장이 쓴다. 앞선 Open API 호출과 간격을 두고 부른다."""
+                        sleep: Callable[[float], None] = time.sleep) -> Optional[List[str]]:
+    """일일 저장이 쓴다. 앞선 Open API 호출과 간격을 두고 부른다. 확인할 수 없으면(연혁 없음·빈 제목) None."""
     sleep(REQUEST_INTERVAL_SECONDS)
-    return former_titles(fetch_history(law_id, get), law_id, title)
+    history = fetch_history(law_id, get)
+    if not history or not strip_abbreviation(title).strip():
+        return None
+    return former_titles(history, law_id, title)

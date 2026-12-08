@@ -10,12 +10,13 @@
 import re
 from typing import Optional, Tuple
 
-_NAME_NOISE = re.compile(r"[\sㆍ·・]")
+# 공백과 가운뎃점 자리에 섞여 쓰이는 글자: . · (U+00B7) ㆍ(U+318D) ‧(U+2027) ・(U+30FB)
+_NAME_NOISE = re.compile(r"[\s.\u00b7\u318d\u2027\u30fb]")
 _CLAUSE = re.compile(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?")
 
 
 def normalize_name(name: str) -> str:
-    """법령 이름 비교·키용(띄어쓰기·가운뎃점 모양 차이 무시)."""
+    """법령 이름 비교·키용(띄어쓰기·가운뎃점 모양 차이 무시, 마침표를 가운뎃점으로 쓴 인용 포함). 이름 비교는 이 함수만 쓴다."""
     return _NAME_NOISE.sub("", name or "")
 
 

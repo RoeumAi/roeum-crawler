@@ -26,6 +26,22 @@ def test_key_builders():
     assert keys.adrule_key("22131") == "adrule:22131"
 
 
+def test_normalize_name_treats_middle_dot_variants_and_spaces_as_same():
+    # 인용 글('일.가정')과 저장 제목('일ㆍ가정')의 가운뎃점 모양: . · ㆍ ‧ ・ 와 공백
+    for mark in (".", "\u00b7", "\u318d", "\u2027", "\u30fb", " ", ""):
+        assert keys.normalize_name(f"일{mark}가정") == "일가정", repr(mark)
+    assert keys.normalize_name("초\u318d중등 교육법") == keys.normalize_name("초.중등교육법") == "초중등교육법"
+    assert keys.normalize_name("가-나(다)법, 라") == "가-나(다)법,라"  # 다른 기호는 그대로
+    assert keys.lawname_key("초.중등교육법", "20") == "lawname:초중등교육법:20"
+
+
+def test_name_resolver_matches_dot_variants():
+    r = NameResolver()
+    r.add_law("1", "남녀고용평등과 일\u318d가정 양립 지원에 관한 법률")
+    for mark in (".", "\u2027", "\u30fb"):
+        assert r.resolve(f"남녀고용평등과 일{mark}가정 양립 지원에 관한 법률") == "1"
+
+
 def test_name_resolver_names_abbreviation_and_ambiguity():
     r = NameResolver()
     r.add_law("1", "남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률", ["남녀고용평등법"])

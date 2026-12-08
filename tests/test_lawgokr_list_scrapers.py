@@ -85,6 +85,18 @@ class LawListTest(Base):
         self.assertTrue(is_extra_law("관공서의공휴일에관한규정"))
         self.assertFalse(is_extra_law("민법 시행령"))
 
+    def test_current_extra_targets_match_the_same_under_shared_name_rule(self):
+        from scripts.core.extra_targets import EXTRA_ADRULE_NAMES, EXTRA_LAW_NAMES, is_extra_adrule, is_extra_law
+        from scripts.core.relations.keys import normalize_name
+        names = EXTRA_LAW_NAMES + EXTRA_ADRULE_NAMES
+        for name in names:  # 지금 목록에는 점 모양 글자가 없어 공백만 지우던 때와 비교 값이 같다
+            self.assertEqual(normalize_name(name), "".join(name.split()), name)
+        self.assertTrue(all(is_extra_law(n) and is_extra_law("".join(n.split())) for n in EXTRA_LAW_NAMES))
+        self.assertTrue(all(is_extra_adrule(n) and is_extra_adrule("".join(n.split())) for n in EXTRA_ADRULE_NAMES))
+        self.assertEqual(len({normalize_name(n) for n in names}), len(names))
+        self.assertFalse(is_extra_law(None))
+        self.assertTrue(is_extra_law("초ㆍ중등교육법", names=("초.중등교육법",)))
+
 
 class CaseListTest(Base):
     def test_union_by_referenced_law_without_duplicates(self):

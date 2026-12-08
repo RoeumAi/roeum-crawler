@@ -10,9 +10,8 @@
 import re
 from typing import Optional, Tuple
 
-# 공백과 가운뎃점 자리에 섞여 쓰이는 글자: . · (U+00B7) ㆍ(U+318D) ‧(U+2027) ・(U+30FB)
-# 가운뎃점으로 쓰이는 글자들: . · ㆍ ‧ ・ ． ･ ∙
-_DOTS = re.compile(r"[.\u00b7\u318d\u2027\u30fb\uff0e\uff65\u2219]")
+# 가운뎃점으로 쓰이는 글자들: . · ㆍ ‧ ・ ． ･ ∙ ᆞ • ⋅
+_DOTS = re.compile(r"[.\u00b7\u318d\u2027\u30fb\uff0e\uff65\u2219\u119e\u2022\u22c5]")
 _NAME_NOISE = re.compile(r"(?<!\d)\.(?!\d)")
 _CLAUSE = re.compile(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?")
 

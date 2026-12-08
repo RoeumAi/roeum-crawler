@@ -3,11 +3,11 @@
 범위 기준(`SCOPE_ORG_CODES`, 판례·헌재·법제처해석례 범위)에는 넣지 않는다 — 넣으면 판례 수집이 크게 늘어난다
 (11-15 개인정보 보호법 사례). 여기 이름은 법령·행정규칙 본문 수집에만 쓴다.
 
-이름은 법제처 목록의 법령명·행정규칙명과 띄어쓰기 차이만 무시하고 **정확히 같은 것만** 받는다
+이름은 법제처 목록의 법령명·행정규칙명과 띄어쓰기·가운뎃점 모양 차이만 무시하고(`keys.normalize_name`) **정확히 같은 것만** 받는다
 (`민법` 이 `민법 시행령` 따위를 끌어오지 않게). 목록에서 못 찾으면 실패로 보고한다(`list-extra:<이름>`).
 저장은 고용노동부 소관 법령과 같은 경로·같은 문서 모양이다. AI 검색 대상에 넣는 일은 이 저장소 밖(AI 영역)이다.
 """
-import re
+from scripts.core.relations.keys import normalize_name
 
 # 법령(eflaw 현행·시행예정). 3단(법률·시행령·시행규칙)이 있는 것은 이름마다 따로 적는다.
 EXTRA_LAW_NAMES = (
@@ -23,10 +23,6 @@ EXTRA_ADRULE_NAMES = (
     "퇴직연금감독규정",              # 금융위원회 고시 — 퇴직급여법 위임
     "퇴직연금감독규정시행세칙",       # 금융감독원 세칙
 )
-
-
-def normalize_name(name: str) -> str:
-    return re.sub(r"\s+", "", name or "")
 
 
 def is_extra_law(name: str, names=EXTRA_LAW_NAMES) -> bool:

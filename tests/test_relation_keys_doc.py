@@ -32,7 +32,7 @@ def test_normalize_name_treats_middle_dot_variants_and_spaces_as_same():
         assert keys.normalize_name(f"일{mark}가정") == "일가정", repr(mark)
     assert keys.normalize_name("초\u318d중등 교육법") == keys.normalize_name("초.중등교육법") == "초중등교육법"
     assert keys.normalize_name("가-나(다)법, 라") == "가-나(다)법,라"  # 다른 기호는 그대로
-    for mark in ("\uff0e", "\uff65", "\u2219"):
+    for mark in ("\uff0e", "\uff65", "\u2219", "\u119e", "\u2022", "\u22c5"):
         assert keys.normalize_name(f"일{mark}가정") == "일가정", repr(mark)
 
 

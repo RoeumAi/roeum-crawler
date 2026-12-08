@@ -165,7 +165,7 @@ def unreadable_form_parts(record: Optional[dict]) -> List[str]:
             continue
         for key in LINK_KEYS:
             if any(value not in (None, "", {}) and not isinstance(value, str) for value in as_units(unit.get(key))):
-                problems.append(f"{unit.get('별표구분')} {unit.get('별표번호') or '?'} 의 {key} 값을 읽을 수 없음")
+                problems.append(f"{unit.get('별표구분')} {annex_number(unit.get('별표번호') or '', unit.get('별표가지번호') or '') or '?'} 의 {key} 값을 읽을 수 없음")
     return problems
 
 

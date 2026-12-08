@@ -212,7 +212,7 @@ class FormsTest(unittest.TestCase):
         units = ["깨짐", None, 3, form("0001", "표", kind="별표", 별표서식PDF파일링크=5),
                  form("0002", "서식", 별표서식PDF파일링크=[{"content": "/x"}, 5, "/LSW/a"])]
         self.assertEqual(unreadable_form_parts({"법령": {"별표": {"별표단위": units}}}), [
-            "별표단위 중 읽을 수 없는 원소 3개", "서식 0002 의 별표서식PDF파일링크 값을 읽을 수 없음"])
+            "별표단위 중 읽을 수 없는 원소 3개", "서식 2 의 별표서식PDF파일링크 값을 읽을 수 없음"])
         self.assertEqual(parse_forms(units), [{"number": "2", "title": "서식", "pdf_url": "https://www.law.go.kr/LSW/a"}])
         for block in ("글", ["글"]):
             record = {"법령": {"별표": block}}

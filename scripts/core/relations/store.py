@@ -15,17 +15,20 @@ class RelationStore:
     def write(self, doc: dict, existing: Optional[dict], *, apply: bool, force: bool = False) -> Decision:
         """`existing`(이미 읽은 저장 문서)과 견줘 판정하고 반영한다. apply 가 거짓이면 판정만 한다.
 
-        새 문서를 쓰면 `held` 기록은 함께 사라진다. 쓰지 않을 때도 `held` 만 최신 판정에 맞춘다(간선·updated_at 은 그대로)."""
+        새 문서를 쓰면 `held` 기록은 함께 사라진다. "pending" 은 간선이 달라졌으면 `merged` 를 쓰고, 같으면 간선·updated_at 은
+        두고 `held` 만 갱신한다. 그 밖에 쓰지 않는 판정은 남은 `held` 를 지운다."""
         decision = decide_write(existing, doc, force=force)
         if not apply:
             return decision
         if decision.verdict in ("write", "removed"):
             self.collection.replace_one({"_id": doc["_id"]}, doc, upsert=True)
-        elif decision.held != existing.get("held"):
-            kept = {k: v for k, v in existing.items() if k != "held"}
-            if decision.held:
-                kept["held"] = decision.held
-            self.collection.replace_one({"_id": doc["_id"]}, kept)
+        elif decision.verdict == "pending":
+            changed = decision.merged["edges_hash"] != existing.get("edges_hash")
+            kept = {**(decision.merged if changed else existing), "held": decision.held}
+            if kept != existing:
+                self.collection.replace_one({"_id": doc["_id"]}, kept)
+        elif existing.get("held"):
+            self.collection.replace_one({"_id": doc["_id"]}, {k: v for k, v in existing.items() if k != "held"})
         return decision
 
     def stale_owners(self, live_owner_keys: Iterable[str], kinds=("delegation", "hierarchy")) -> List[str]:

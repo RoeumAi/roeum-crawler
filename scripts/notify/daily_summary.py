@@ -188,7 +188,7 @@ def relation_line(relation: dict | None) -> tuple[str | None, bool]:
     skipped = sum((relation.get("skipped") or {}).values())
     if skipped:
         line += f" · 키 없는 대상 {skipped:,}건 제외"
-    return line, bool(held or failed or removed or relation.get("stopped_early"))
+    return line, bool(held or failed or removed or _n(relation, "pending_new") or relation.get("stopped_early"))
 
 
 def build_message(

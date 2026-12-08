@@ -40,6 +40,13 @@ def now_iso() -> str:
     return datetime.now().isoformat()
 
 
+def with_extra_edges(document: Dict, extra: List[dict]) -> Dict:
+    """문서에 간선을 더한 사본. 간선에서 나오는 칸(`edges`·`to_keys`·`counts.edges`·`edges_hash`)만 다시 만든다."""
+    edges = sorted([*document["edges"], *extra], key=lambda e: json.dumps(e, ensure_ascii=False, sort_keys=True))
+    return {**document, "edges": edges, "to_keys": collect_to_keys(edges),
+            "counts": {**document["counts"], "edges": len(edges)}, "edges_hash": edges_hash(edges)}
+
+
 def build_doc(kind: str, owner: Dict, source: Dict, edges: List[dict], *, unresolved: int = 0,
               now: Optional[str] = None, parser_version: int = PARSER_VERSION) -> Dict:
     """관계 문서 한 개. `_id` = `{kind}:{owner.key}`."""

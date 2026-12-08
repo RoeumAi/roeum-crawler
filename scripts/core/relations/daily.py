@@ -4,12 +4,13 @@
 (수집 실패로 세지 않고 일일 요약 줄만 WARN 으로 만든다, 설계 8절). 결과는 `--out` JSON 으로 남겨 일일 요약이 읽는다.
 
 판본(MST)이 같아도 법제처 연결 자료는 달라질 수 있어(2026-12-08 핵심 18건 위임 간선이 같은 날 3,331 → 3,437) 매번 다시
-계산한다(`recheck`). 해시가 같으면 쓰지 않고, 간선이 빠지는 쓰기는 `sync_plan.decide_write` 가 보류한다.
+계산한다(`recheck`). 해시가 같으면 쓰지 않고, 간선을 빼는 것은 `sync_plan.decide_write` 가 보류한다.
 """
 import argparse
 import json
 import logging
 import time
+from datetime import date
 
 from scripts.core.config import RELATION_SYNC
 
@@ -25,6 +26,7 @@ def run(out_path: str = "") -> dict:
         from scripts.core.relations.sync import run_sync
         summary = run_sync(get_mongo_db(), apply=True, scope=RELATION_SYNC.scope, recheck=True,
                            pause_seconds=RELATION_SYNC.pause_seconds, maintenance=probe_maintenance,
+                           start_offset=date.today().toordinal(),
                            deadline=time.monotonic() + RELATION_SYNC.time_budget_seconds)
         result = summary.as_dict()
     except Exception as exc:  # noqa: BLE001 - 단계 전체 실패도 일일 실행을 막지 않는다

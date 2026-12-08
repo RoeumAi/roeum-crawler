@@ -139,14 +139,15 @@ class BuildRowsTest(unittest.TestCase):
         rows, _ = lh.build_rows(record([]), self.version, now=NOW)
         self.assertEqual(rows, [])
 
-    def test_broken_document_meta_keeps_rows(self):
-        from unittest.mock import patch
-        expected, _ = lh.build_rows(record(), self.version, now=NOW, doc_meta=False)
-        with patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), \
-             self.assertLogs(lh.logger, "WARNING"):
-            rows, stats = lh.build_rows(record(), self.version, now=NOW)
-        self.assertEqual(rows, expected)
-        self.assertEqual(stats["doc_meta_failed"], 1)
+    def test_forms_on_first_row_and_unreadable_form_fails_the_version(self):
+        form = {"별표번호": "0001", "별표구분": "서식", "별표제목": "신청서"}
+        rows, _ = lh.build_rows(record(annexes=[form]), self.version, now=NOW)
+        self.assertEqual(rows[0]["metadata"]["forms"], [{"number": "1", "title": "신청서"}])
+        broken = record(annexes=[{**form, "별표서식PDF파일링크": 5}])
+        with self.assertRaisesRegex(ValueError, "서식 목록 읽기 실패"):
+            lh.build_rows(broken, self.version, now=NOW)
+        rows, _ = lh.build_rows(broken, self.version, now=NOW, doc_meta=False)
+        self.assertNotIn("forms", rows[0]["metadata"])
 
 
 class LinkChainTest(unittest.TestCase):
@@ -324,79 +325,6 @@ class RunTest(unittest.TestCase):
             calls = api.detail_calls
             self.run_it(FakeLaw(), api, cache_dir=tmp)
         self.assertEqual(api.detail_calls, calls)
-
-    def test_doc_meta_failure_is_counted_in_report(self):
-        from unittest.mock import patch
-        lines = []
-        with patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), \
-             self.assertLogs(lh.logger, "WARNING"):
-            result = backfill.run(args(), FakeLaw(), out=lines.append, get=FakeApi())
-        total = result["total"]
-        self.assertGreater(total["doc_meta_failed"], 0)
-        self.assertEqual(total["failed"], 0)
-        self.assertTrue(any(f"문서 단위 칸 해석 실패 {total['doc_meta_failed']}" in line for line in lines))
-
-    def test_doc_meta_failure_blocks_apply(self):
-        from unittest.mock import patch
-        law = FakeLaw()
-        before = len(law.docs)
-        with tempfile.TemporaryDirectory() as tmp, \
-             patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), \
-             self.assertLogs(lh.logger, "ERROR"):
-            backup = Path(tmp) / "backup.jsonl"
-            result = backfill.run(args(apply=True, backup=str(backup)), law, out=lambda line: None, get=FakeApi())
-            self.assertFalse(backup.exists())
-        self.assertTrue(result["aborted"])
-        self.assertEqual(len(law.docs), before)
-
-    def test_doc_meta_failure_without_new_rows_does_not_block(self):
-        from unittest.mock import patch
-        law = FakeLaw()
-        with tempfile.TemporaryDirectory() as tmp:
-            self.run_it(law, apply=True, backup=str(Path(tmp) / "first.jsonl"))
-            with patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), self.assertLogs(lh.logger, "ERROR"):
-                result, _ = self.run_it(law, apply=True, backup=str(Path(tmp) / "again.jsonl"))
-        self.assertEqual(result["total"]["doc_meta_failed"], 0)
-        self.assertNotIn("aborted", result)
-
-    def test_preview_exits_1_on_doc_meta_failure(self):
-        from unittest.mock import patch
-        total = {"failed": 0, "doc_meta_failed": 1}
-        with patch.object(backfill, "run", return_value={"total": total}):
-            self.assertEqual(backfill.main(["--no-db"]), 1)
-            total["doc_meta_failed"] = 0
-            self.assertEqual(backfill.main(["--no-db"]), 0)
-
-    def test_unreadable_response_parts_block_apply(self):
-        broken = record()
-        broken["법령"]["조문"]["조문단위"].append("깨짐")
-        self.assertEqual(lh.unreadable_version_parts(broken), ["조문·항·호·목 중 읽을 수 없는 원소 1개"])
-        self.assertEqual(lh.unreadable_version_parts(record()), [])
-        nested = {"법령": {"조문": {"조문단위": [{"항": [{"호": ["깨짐", {"목": "깨짐"}]}]}]}}}
-        self.assertEqual(lh.unreadable_version_parts(nested), ["조문·항·호·목 중 읽을 수 없는 원소 2개"])
-        law = FakeLaw()
-        before = len(law.docs)
-        from unittest.mock import patch
-        with tempfile.TemporaryDirectory() as tmp, \
-             patch.object(lh, "unreadable_version_parts", return_value=["별표 칸을 읽을 수 없음"]):
-            result, _ = self.run_it(law, apply=True, backup=str(Path(tmp) / "b.jsonl"))
-        self.assertTrue(result["aborted"])
-        self.assertEqual(len(law.docs), before)
-
-    def test_unreadable_parts_of_a_fully_stored_version_do_not_block(self):
-        from unittest.mock import patch
-        law = FakeLaw()
-        with tempfile.TemporaryDirectory() as tmp:
-            self.run_it(law, apply=True, backup=str(Path(tmp) / "first.jsonl"))
-            with patch.object(lh, "unreadable_version_parts", return_value=["별표 칸을 읽을 수 없음"]):
-                result, lines = self.run_it(law, apply=True, backup=str(Path(tmp) / "again.jsonl"))
-        self.assertEqual(result["total"]["failed"], 0)
-        self.assertNotIn("aborted", result)
-        self.assertIn("(넣을 행 없음)", "\n".join(lines))
-
-    def test_unresolved_name_is_a_failure(self):
-        result, _ = self.run_it(FakeLaw(), law=["최저임금법 시행령", "없는 법"])
-        self.assertEqual(result["total"]["failed"], 1)
 
     def test_failed_version_blocks_apply(self):
         class BrokenApi(FakeApi):

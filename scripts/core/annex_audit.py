@@ -42,9 +42,9 @@ from urllib.parse import parse_qs, urlparse
 
 from scripts.core.annex_search_chunks import search_documents
 from scripts.core.identifiers import article_chunk_id
-from scripts.core.annex_units import annex_number, is_annex_kind
+from scripts.core.annex_units import annex_number
 from scripts.core.lawgokr_annex import (
-    adrule_annexes, annex_articles, annex_metadata, law_annexes, record_reference_text, unreadable_annexes,
+    adrule_annexes, annex_articles, annex_metadata, law_annexes, record_reference_text,
 )
 from scripts.core.lawgokr_openapi import ORG_CODES, PAGE_SIZE, search
 from scripts.core.lawgokr_stable_id import fetch_record
@@ -108,19 +108,13 @@ LIST_SEQ_FIELDS = ("관련법령일련번호", "관련행정규칙일련번호")
 def listed_annexes(rows) -> dict[str, Counter]:
     """별표 목록 API 행 → {문서 번호: 번호별 개수}. 서식·별지는 빼고, 번호는 저장 행과 같은 모양으로 바꾼다."""
     result: dict[str, Counter] = {}
-    bare = 0
     for row in rows:
-        if not is_annex_kind(row.get("별표종류")):
+        if (row.get("별표종류") or "별표") != "별표":
             continue
-        seqs = [seq for seq_field in LIST_SEQ_FIELDS if (seq := str(row.get(seq_field) or ""))]
-        if not seqs:  # 어느 문서인지 알 수 없어 다시 시도할 대상이 없다. 세고 진행한다
-            bare += 1
-            note_annex("list_row_unreadable")
-            logger.warning(f"별표 목록 행에 문서 번호가 없음: {row.get('별표명') or ''}")
-        for seq in seqs:
-            result.setdefault(seq, Counter())[f"별표{list_row_number(row)}"] += 1
-    if bare and not result:  # 모든 행이 그러면 응답 모양이 바뀐 것이다. 목록 실패로 올린다
-        raise RuntimeError(f"별표 목록 {bare}행 모두 문서 번호가 없음")
+        for seq_field in LIST_SEQ_FIELDS:
+            seq = str(row.get(seq_field) or "")
+            if seq:
+                result.setdefault(seq, Counter())[f"별표{list_row_number(row)}"] += 1
     return result
 
 
@@ -299,10 +293,6 @@ def repair_document(repo, kind: Kind, document: StoredDocument, record: Optional
     if record is None:
         result.failures.append((LAWGOKR_API_ERROR, "별표 목록 조회 실패(상세 API)"))
         return result
-    unreadable = unreadable_annexes(kind.collection, record)
-    if unreadable:  # 단위가 하나라도 빠지면 같은 번호의 순번(-2, -3)이 밀려 다른 별표를 넣을 수 있다
-        result.failures.extend((LAWGOKR_API_ERROR, detail) for detail in unreadable)
-        return result
     absent = absent_annexes(kind.annexes(record), document.annex_numbers)
     if not absent:
         result.unmatched = True
@@ -438,8 +428,7 @@ def find_gaps(kind: Kind, documents: list, upcoming_ids: set, listed: Optional[d
                 note_annex("unlisted")
                 continue
         checked += 1
-        # 이미 받은 상세에 읽지 못한 부분이 있으면 빠진 것이 안 보여도 채우기 단계로 넘겨 실패로 남긴다
-        if count or (record is not None and unreadable_annexes(kind.collection, record)):
+        if count:
             numbering_only = record is None and len(document.annex_numbers) >= sum(listed[seq].values())
             gaps.append(Gap(document, count, record, numbering_only))
     return gaps, checked, unreadable

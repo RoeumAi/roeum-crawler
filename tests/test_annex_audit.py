@@ -276,33 +276,6 @@ class TestAudit:
         assert sorted(row["metadata"]["article_index"] for row in active) == [1, 2, 3, 4, 5]
         assert {row["metadata"]["total_articles"] for row in active} == {5}
 
-    def test_broken_unit_is_a_failure_even_when_nothing_readable_is_missing(self, db, monkeypatch):
-        save_law(monkeypatch, url=UPCOMING_URL, upcoming=True, effective="2099-12-31")
-        record = {"법령": {"기본정보": {"법령ID": "000100"}, "별표": {"별표단위": ["깨짐"]}}}
-        report, failed = self.audit(db, [item(UPCOMING_URL, upcoming=True)], OTHER_LISTED, fetch=lambda t, d: record)
-        assert failed == ["law:annex:doc:100-20991231"]
-        assert (report.annex_counts["failed"], report.annex_counts["unmatched"]) == (1, 0)
-
-    def test_list_row_without_document_number_is_only_counted(self):
-        report = start_run_report("law")
-        rows = [{"별표번호": "000100", "별표종류": "별표"}] * 2
-        listed = annex_audit.listed_annexes(rows + [{"별표번호": "000100", "관련법령일련번호": "100"}])
-        assert list(listed) == ["100"]
-        assert report.annex_counts["list_row_unreadable"] == 2 and not report.annex_failures
-
-    def test_list_where_no_row_has_a_document_number_fails(self):
-        with pytest.raises(RuntimeError, match="문서 번호가 없음"):
-            annex_audit.listed_annexes([{"별표번호": "000100", "별표종류": "별표"}])
-
-    def test_unreadable_unit_stops_filling_that_document(self, db, monkeypatch):
-        save_law(monkeypatch, url=UPCOMING_URL, upcoming=True, effective="2099-12-31")
-        record = law_record(1, 2)
-        record["법령"]["별표"]["별표단위"].insert(0, "깨짐")
-        before = len(rows_of(db))
-        report, failed = self.audit(db, [item(UPCOMING_URL, upcoming=True)], OTHER_LISTED, fetch=lambda t, d: record)
-        assert failed == ["law:annex:doc:100-20991231"] and len(rows_of(db)) == before
-        assert not report.annex_counts["filled"]
-
     def test_out_of_time_upcoming_versions_are_not_fetched(self, db, monkeypatch):
         save_law(monkeypatch, url=UPCOMING_URL, upcoming=True, effective="2099-12-31")
         report, failed = self.audit(db, [item(UPCOMING_URL, upcoming=True)], OTHER_LISTED, time_limit_seconds=0)
@@ -347,12 +320,9 @@ class TestAudit:
     def test_one_document_crashing_does_not_stop_the_others(self, db, monkeypatch):
         save_many_laws(db, monkeypatch, 2)
         items, listed = many(2)
-        def fetch(target, doc_id):
-            if doc_id == "100":
-                return {"법령": {"별표": {"별표단위": ["깨짐"]}}}
-            return law_record(1)
-
-        report, failed = self.audit(db, items, listed, fetch=fetch)
+        report, failed = self.audit(db, items, listed,
+                                    fetch=lambda t, d: {"법령": {"별표": {"별표단위": ["깨짐"]}}} if d == "100"
+                                    else law_record(1))
         assert failed == ["law:annex:doc:100"] and report.annex_counts["filled"] == 1
 
     def test_list_api_failure_is_recorded_not_silent(self, db, monkeypatch):
@@ -1094,9 +1064,3 @@ class TestReports:
                                        refresh_exit_code=0, attempts=1, duration_minutes=1)
         assert (result["failed"], result["failedTargets"]) == (0, [])
         assert "별표 누락 3 채움 2 실패 1 번호 불일치 2 표 복원 보류 1" in result["summary"]
-
-
-def test_list_kind_filter_matches_detail_rule():
-    rows = [{"관련법령일련번호": "1", "별표번호": "000100", "별표종류": " 별표 "},
-            {"관련법령일련번호": "1", "별표번호": "000200", "별표종류": "서식"}]
-    assert dict(annex_audit.listed_annexes(rows)["1"]) == {"별표1": 1}

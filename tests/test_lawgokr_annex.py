@@ -76,27 +76,6 @@ class CollectTest(unittest.TestCase):
             self.assertEqual(annex.collect_annex_articles("law", LAW_RECORD, Mock()), ([], 1))
 
 
-class UnreadableUnitTest(unittest.TestCase):
-    def test_broken_element_fails_the_document(self):
-        from scripts.core.run_report import LAWGOKR_API_ERROR, start_run_report
-        report = start_run_report("law")
-        record = {"법령": {"별표": {"별표단위": ["깨짐"]}}}
-        self.assertEqual(annex.collect_annex_articles("law", record, Mock(), doc_id="7"), ([], 1))
-        detail = report.document_details["law:doc:7"]
-        self.assertEqual(detail["reason"], LAWGOKR_API_ERROR)
-        self.assertIn("읽을 수 없는 원소 1개", detail["detail"])
-
-    def test_readable_annexes_are_kept_when_one_element_is_broken(self):
-        record = {"법령": {"별표": {"별표단위": ["깨짐", {"별표번호": "0001", "별표내용": "| 표 |"}]}}}
-        rows, failed = annex.collect_annex_articles("law", record, Mock())
-        self.assertEqual(([r["article_number"] for r in rows], failed), (["별표1"], 1))
-
-    def test_adrule_falls_back_to_attachments_when_no_unit_is_readable(self):
-        record = {"AdmRulService": {"별표": {"별표단위": ["깨짐"]},
-                                    "첨부파일": {"첨부파일링크": "http://x/a", "첨부파일명": "[별표 1] 기준.pdf"}}}
-        self.assertEqual([a.article_number for a in annex.adrule_annexes(record)], ["별표1"])
-
-
 class PartialAnnexTest(unittest.TestCase):
     def test_partial_annex_is_success_with_persisted_quality_warning(self):
         # Availability and completeness are independent; keep unread pages as metadata.

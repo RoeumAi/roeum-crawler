@@ -92,7 +92,7 @@ aws ecs run-task --cluster my-roum-cluster --task-definition roeum-crawler --lau
 핵심 법령 18건(근로기준법·최저임금법·퇴직급여법·남녀고용평등법·고용보험법·산업안전보건법과 각 시행령·시행규칙)의 2015년 이후 과거 시행본을 `law` 컬렉션에 **옛 판본 행**(`is_active=false`, `metadata.history=true`)으로 새로 넣는다. 기존 행은 바꾸지 않는다. 법제처 공식 Open API(`eflaw`)만 쓰며 추출 서버가 필요 없다. 규칙·서버 영향·되돌리기: `docs/law-history-backfill.md`.
 
 - 미리 보기(기본)는 법령별 시행본 수·행 수·문서 크기(벡터 포함 추정)·겹침과 사슬 연결 표본을 출력한다. `--cache-dir` 에 상세 응답을 저장해 두면 저장 실행이 같은 응답을 쓴다. 법제처 호출은 시행본마다 1번(약 420번, 호출 사이 `--pause` 초)이라 수십 분 걸린다.
-- `--apply` 는 `--backup <새 파일>`(넣은 행의 `_id` 목록)이 필수이고, 계획에 실패(법령ID를 정하지 못한 이름, 넣을 행이 있거나 저장 행이 없는 시행본의 응답에서 읽지 못한 조문·별표, 넣을 행이 있는 시행본의 문서 단위 칸 해석 실패 포함)가 있으면 저장하지 않고, 미리 보기도 종료코드 1이다. 연혁 행은 `fix:law-meta` 대상이 아니라 나중에 채울 수 없기 때문이다. 다시 실행하면 빠진 행만 채운다.
+- `--apply` 는 `--backup <새 파일>`(넣은 행의 `_id` 목록)이 필수이고, 계획에 실패가 있으면 저장하지 않는다. 다시 실행하면 빠진 행만 채운다. 서식 목록(`metadata.forms`)을 다 읽지 못한 시행본도 실패로 센다(`--skip-doc-meta` 면 문서 단위 칸 없이 넣는다).
 
 ```bash
 python3 manual.py import:law-history --cache-dir /tmp/law-history-cache                # 미리 보기(운영 DB 읽기만)
@@ -160,7 +160,6 @@ python3 manual.py pdf-reparse --include-complete --apply     # complete 였던 �
 
 - 빠진 별표: 일일 대조와 같은 경로로 별표 행만 새로 넣는다. 추출 서버가 필요하므로 ECS 태스크로 돌린다.
 - 깨진 표: 저장된 별표 행의 본문·`content_hash`·`source_version_id`·`metadata.document_blocks`·`extraction_quality`·`updated_at` 만 제자리에서 바꾼다(`is_active`·`is_upcoming`·`version`·`previous_version_id`·`update_summary`·임베딩 칸은 그대로). `updated_at` 이 바뀌므로 공개 페이지·사이트맵 lastmod·서버 내보내기가 바뀐 문서로 본다. 검색 조각은 본문이 바뀐 것만 해시와 `updated_at` 을 바꾼다. 빠진 별표를 넣은 문서는 `total_articles` 를 바꾼 대표 행의 `updated_at` 도 갱신한다(본문이 그대로라 해시는 두고, 이 두 칸은 `--backup` 에 남지 않는다). 야간 임베딩 작업은 `content_hash` 가 `embedding_hash` 와 달라진 행을 다시 임베딩한다. 긴 별표는 검색 조각을 새 본문으로 다시 나누고, 짧아져 더 나누지 않으면 `metadata.search_part_count` 를 지운다. 추출 서버가 필요 없어 로컬에서 돌릴 수 있고, `--backup` 파일(바꾸기 전 행, 벡터 포함)이 필수다.
-- 상세 응답의 별표를 다 읽지 못한 문서(깨진 원소·링크 값 등)는 넣기·표 복원을 **하나도 하지 않고** 실패로 센다(같은 번호의 별표 순번이 밀려 다른 별표를 고칠 수 있다). 미리 보기도 종료코드 1이다. 파일 없는 삭제 자리와 추출하지 않는 형식(zip·xlsx 등)의 첨부는 실패가 아니다.
 - 복원 보류: PDF 추출 결과의 글자(머리 줄·표 앞뒤 문단·'비고'·각주 포함)가 복원본에 하나라도 없으면 그 별표는 고치지 않는다(쪽마다 되풀이된 표 머리 줄과 가운뎃점 모양 차이는 제외). 미리 보기의 '복원 보류' 줄에 사유가 나온다.
 - 반영하면 공개 법률 페이지 갱신 신호(`LEGALDB_DISPATCH_TOKEN`)를 보낸다. 토큰이 없으면 건너뛰었다고 출력하며, 다음 일일 실행이 같은 신호를 보낸다.
 - **이미 저장된 깨진 표를 고치는 길은 이 명령(`--only tables --apply --backup`)뿐이다.** 일일 실행은 저장된 별표 행의 표를 고치지 않는다. 새 판이나 그 판에 없던 별표만 되살려 저장하고, 같은 판을 다시 저장할 때 복원 없이 저장된 별표는 PDF 결과 그대로 둔다(이미 되살려 저장한 별표는 다시 되살려 유지한다).
@@ -210,7 +209,7 @@ ECS 일회성 실행(`aws ecs run-task` 명령 덮어쓰기)은 끝나면 파일
 | `fix:annex-reextract` | 기본=목록 | 깨진 기호·못 읽은 쪽 별표를 원본에서 다시 추출(위 "깨진 기호·못 읽은 쪽 다시 추출") |
 | `fix:annex-text` | 기본=미리보기 | 별표 본문의 `<br>` 흔적 정리와 못 고치는 품질 문제 건수 확인(위 "별표 본문 `<br>` 정리") |
 | `fix:annex` | 기본=미리보기 | 빠진 법령·행정규칙 별표를 채우고 깨진 표를 법령 API 선 그림으로 되살린다(위 "빠진 별표·깨진 표") |
-| `fix:law-meta` | 기본=미리보기 | 법령(`law`) 켜진 문서마다 상세 API(`target=law&MST=`)를 한 번 불러 **대표 행**(별표 아닌 조문 행 중 `article_index` 가 가장 앞선 행, 문서당 하나)의 `metadata` 에 `addenda`(부칙)·`revision_reason`(제개정이유)·`abbreviation`(약칭)·`contact_departments`(담당부서·전화)·`article_effective_dates`(문서 시행일과 다른 조문 시행일)·`deleted_articles`(삭제 조 `article_number`·`deleted_on`, 시행 전이면 `effective`)·`forms`(별지 서식 목록 `number`·`title`·`pdf_url`·`hwp_url`, 삭제 자리는 `deleted`)를 넣는다. 본문·`content_hash`·`embedding_hash` 는 그대로(재임베딩 없음), 값이 바뀐 대표 행만 `updated_at` 갱신. 일일 수집은 새로 저장하는 문서에 같은 칸을 넣고 이미 저장된 문서는 이 도구로 한 번 채운다. 저장된 칸이 이번 응답에서 안 나오면 기본은 그대로 두고, `--unset-vanished` 를 함께 줄 때만 응답에 근거가 있는 `abbreviation`(빈 값으로 옴)·`article_effective_dates`(시행일 문자열 없음)·`forms`(별표 덩어리에 서식이 없음)를 지운다(미리 보기 `unset_keys`·`kept_keys`). 한 문서의 해석·쓰기 실패는 세고 계속한다(`parse_failed`·`write_failed`). 응답 일부를 읽지 못한 문서는 `parse_failed` 로 세고 쓰지 않는다. 조회 실패·본체 없음·MST 없음까지 하나라도 있으면 종료코드 1. 되돌리기: 대표 행에서 위 일곱 칸을 지운다. `--doc-id`·`--limit`·`--samples`·`--unset-vanished` |
+| `fix:law-meta` | 기본=미리보기 | 법령(`law`) 켜진 문서마다 상세 API(`target=law&MST=`)를 한 번 불러 **대표 행**(별표 아닌 조문 행 중 `article_index` 가 가장 앞선 행, 문서당 하나)의 `metadata` 에 `addenda`(부칙)·`revision_reason`(제개정이유)·`abbreviation`(약칭)·`contact_departments`(담당부서·전화)·`article_effective_dates`(문서 시행일과 다른 조문 시행일)·`deleted_articles`(삭제 조 `article_number`·`deleted_on`, 시행 전이면 `effective`)·`forms`(별지 서식 목록 `number`·`title`·`pdf_url`·`hwp_url`, 삭제 자리는 `deleted`)를 넣는다. 본문·`content_hash`·`embedding_hash` 는 그대로(재임베딩 없음), 값이 바뀐 대표 행만 `updated_at` 갱신. 일일 수집은 새로 저장하는 문서에 같은 칸을 넣고 이미 저장된 문서는 이 도구로 한 번 채운다. 되돌리기: 대표 행에서 위 일곱 칸을 지운다. 서식 목록을 다 읽지 못한 문서는 `forms` 만 쓰지 않고(`forms_unreadable`) 종료코드 1. `--doc-id`·`--limit`·`--samples` |
 | `fix:rescrape-paragraphs` | 기본=미리보기 | 문단 없이 한 줄로 저장된 행정심판재결례·헌재결정례·법제처해석례·판례(웹 수집분)를 원문에서 다시 받아 문단을 살린다. `--collection admin_decc --limit 20`으로 먼저 확인 |
 | `fix:split-paragraphs` | 기본=미리보기 | 원문을 다시 받을 수 없는 한 줄 본문(옛 CSV로 넣은 판례 등)을 판결문 번호(1. 가. 1) 가) (1) ○) 앞에서 문단으로 나눈다. 공백만 빈 줄로 바꿔 임베딩은 그대로. `--collection case --samples 5`로 먼저 확인 |
 | `fix:law-current-version` | 기본=미리보기 | 같은 `doc_id`에 시행일이 둘 이상인 법령을 버전별 `doc_id`로 나누고(현행본은 유지), 그 때문에 꺼진 현행본을 되살린다. 본문·임베딩은 그대로. `--apply`에는 새 `--backup` 파일 필수. 적용 뒤 `refresh_current_status`가 겹친 현행본을 정리한다. | `python3 manual.py fix:law-current-version` |

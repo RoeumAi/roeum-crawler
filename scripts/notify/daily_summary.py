@@ -92,14 +92,13 @@ def annex_lines(scrapers: dict) -> list[str]:
         parts += [f"{label} {_n(counts, count_key):,}" for count_key, label in (
             ("filled", "채움"), ("check_failed", "대조 실패"), ("check_skipped", "시간 부족으로 대조 건너뜀"),
             ("upcoming_unreadable", "시행 예정본 상세 실패 문서"),
-            ("list_page_failed", "목록 쪽 실패"), ("list_row_unreadable", "문서 번호를 못 읽은 목록 행"), ("list_unknown", "목록 일부 실패로 판단 못 함 문서"),
+            ("list_page_failed", "목록 쪽 실패"), ("list_unknown", "목록 일부 실패로 판단 못 함 문서"),
             ("failed", "채우기 실패 문서"), ("deferred_documents", "다음 실행 문서"),
             ("deferred_annexes", "시간 부족으로 미룬 별표"), ("unmatched", "목록·상세 번호 불일치 문서"),
             ("unmatched_capped", "번호 불일치 상한으로 확인 안 한 문서"),
             ("unlisted", "목록에 없어 판단 안 함"), ("no_seq", "문서 번호 없음"), ("unchecked", "시간 부족 미대조"),
             ("extract_failed", "수집 중 추출 실패 별표"), ("partial", "일부 쪽 미판독"),
             ("table_restored", "표 복원"), ("table_held", "표 복원 보류"),
-            ("deleted_slot", "삭제 자리"), ("unsupported_format", "추출 안 하는 형식 첨부"),
             ("total_sync_failed", "total_articles 맞춤 실패 문서"),
             ("total_resynced", "total_articles 다시 맞춘 문서")) if _n(counts, count_key)]
         lines.append(f"📎 {name} 별표: {' · '.join(parts)}")

@@ -2,10 +2,10 @@
 import unittest
 
 from scripts.core.database.source_versioning import sha256_content
-from scripts.core.lawgokr_annex import annexes_from_units, law_annexes, skipped_annexes, unreadable_annexes
+from scripts.core.lawgokr_annex import annexes_from_units
 from scripts.core.run_report import start_run_report
 from scripts.core.law_meta import (
-    unreadable_meta_parts,
+    unreadable_form_parts,
     law_document_meta, parse_article_effective_dates, parse_deleted_articles, parse_addenda, parse_forms, _lines,
 )
 from scripts.law.logic.scraper import _article_doc_builder
@@ -128,7 +128,7 @@ class SaveIntegrationTest(unittest.TestCase):
         self.assertEqual(saved[0]["metadata"]["deleted_articles"], [{"article_number": "3", "deleted_on": "2001-02-03"}])
         self.assertNotIn("deleted_articles", saved[1]["metadata"])
 
-    def test_meta_parse_failure_saves_rows_but_fails_the_document(self):
+    def test_unreadable_form_link_fails_the_document(self):
         from unittest.mock import Mock, patch
         from scripts.law.logic import scraper as law_scraper
         repo = Mock()
@@ -138,36 +138,15 @@ class SaveIntegrationTest(unittest.TestCase):
             doc["doc_id"], {"action": "insert", "version": 1, "changed_fields": []})
         doc = {"doc_id": "law-1", "title": "t", "sub_title": "", "content": "[제1조(목적)]\n가",
                "metadata": {"source_url": "https://example.invalid"}}
+        record = {"법령": {"별표": {"별표단위": [form("0001", "서식"), form("0002", "링크 이상", 별표서식PDF파일링크=5)]}}}
         with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \
              patch.object(law_scraper, "UnifiedDocumentRepository", return_value=repo), \
-             patch.object(law_scraper, "fetch_record", return_value={"법령": {}}), \
-             patch.object(law_scraper, "law_document_meta", side_effect=ValueError("boom")), \
-             patch.object(law_scraper, "collect_annex_articles", return_value=([], 0)):
+             patch.object(law_scraper, "fetch_record", return_value=record):
             report = start_run_report("law")
             self.assertEqual(law_scraper.save_to_mongodb(doc), "")
-        repo.upsert_with_change_detection.assert_called_once()
+        self.assertEqual(len(repo.upsert_with_change_detection.call_args.args[0]["metadata"]["forms"]), 2)
         repo.mark_save_complete.assert_called_once_with("https://example.invalid", complete=False)
-        self.assertIn("boom", report.document_details["law:doc:law-1"]["detail"])
-
-    def test_unreadable_form_unit_fails_the_document(self):
-        from unittest.mock import Mock, patch
-        from scripts.law.logic import scraper as law_scraper
-        repo = Mock()
-        repo.collection.find_one.return_value = None
-        repo.collection.find.return_value = []
-        repo.upsert_with_change_detection.side_effect = lambda doc: (
-            doc["doc_id"], {"action": "insert", "version": 1, "changed_fields": []})
-        doc = {"doc_id": "law-1", "title": "t", "sub_title": "", "content": "[제1조(목적)]\n가",
-               "metadata": {"source_url": "https://example.invalid"}}
-        record = {"법령": {"별표": {"별표단위": [form("0001", "서식"), "깨짐"]}}}
-        with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \
-             patch.object(law_scraper, "UnifiedDocumentRepository", return_value=repo), \
-             patch.object(law_scraper, "fetch_record", return_value=record), \
-             patch.object(law_scraper, "collect_annex_articles", return_value=([], 0)):
-            report = start_run_report("law")
-            self.assertEqual(law_scraper.save_to_mongodb(doc), "")
-        self.assertEqual(len(repo.upsert_with_change_detection.call_args.args[0]["metadata"]["forms"]), 1)
-        self.assertIn("읽을 수 없는 원소 1개", report.document_details["law:doc:law-1"]["detail"])
+        self.assertIn("값을 읽을 수 없음", report.document_details["law:doc:law-1"]["detail"])
 
 
 def form(number, title, branch="00", kind="서식", **extra):
@@ -223,65 +202,24 @@ class FormsTest(unittest.TestCase):
         for title in ("삭제 요청서(근로자용)", "(개정) 삭제 신청서", "&lt;삭제&gt; 신청서"):
             self.assertNotIn("deleted", parse_forms(form("0001", title))[0], title)
 
-    def test_annex_without_file_and_text_and_unreadable_attachment(self):
-        empty = {"법령": {"별표": {"별표단위": [form("0003", "표", kind="별표")]}}}
-        empty["법령"]["별표"]["별표단위"][0].pop("별표서식PDF파일링크", None)
-        empty["법령"]["별표"]["별표단위"][0].pop("별표서식파일링크", None)
-        self.assertEqual(unreadable_annexes("law", empty), ["별표 0003 에 파일 링크도 본문도 없음"])
-        # 추출하지 않는 형식(zip·xlsx·jpg)의 별표 첨부는 실패가 아니라 건수. 같은 이름의 hwp 가 있으면 그것도 아니다
-        files = {"첨부파일링크": ["x/a", "x/b", "x/c", "x/d", "x/e"],
-                 "첨부파일명": ["[별표 1] 기준.zip", "고시 본문.zip", "[별표 2] 표.xlsx", "[별표 3] 그림.jpg", "[별표 3] 그림.hwp"]}
-        record = {"AdmRulService": {"첨부파일": files}}
-        self.assertEqual(unreadable_annexes("adrule", record), [])
-        self.assertEqual(skipped_annexes("adrule", record), {"unsupported_format": 2})
-        files = {"첨부파일링크": "http://x/a", "첨부파일명": ["[별표 1] 기준.hwp", "[별표 1] 기준.zip"]}
-        self.assertEqual(unreadable_annexes("adrule", {"AdmRulService": {"첨부파일": files}}),
-                         ["첨부파일의 링크 수와 이름 수가 다름"])
-
-    def test_deleted_annex_slot_without_file_is_not_a_failure(self):
-        units = [{"별표번호": "0001", "별표구분": "별표", "별표제목": "삭제 &lt;2020. 1. 1.&gt;"},
-                 {"별표번호": "0002", "별표구분": "별표", "별표제목": "[별표 2] 삭제", "별표내용": [[""]]}]
-        record = {"법령": {"별표": {"별표단위": units}}}
-        self.assertEqual(unreadable_annexes("law", record), [])
-        self.assertEqual(skipped_annexes("law", record), {"deleted_slot": 2})
-        self.assertEqual(law_annexes(record), [])
-
     def test_deleted_form_title_with_label_prefix(self):
         for title in ("[별지 제3호서식] 삭제 <2017.6.28>", "별지 제3호의2서식 삭제", "<별지 1> 삭제", "별표 2. 삭제"):
             self.assertTrue(parse_forms(form("0001", title))[0].get("deleted"), title)
         for title in ("[별지 제3호서식] 삭제 신청서", "별지 삭제요청서"):
             self.assertNotIn("deleted", parse_forms(form("0001", title))[0], title)
 
-    def test_addenda_given_as_a_list_is_read_not_failed(self):
-        addenda = [{"부칙키": "1", "부칙공포일자": "20200101", "부칙내용": "부칙"}]
-        record = {"법령": {"부칙": addenda}}
-        self.assertEqual(unreadable_meta_parts(record), [])
-        self.assertEqual([a["key"] for a in law_document_meta(record)["addenda"]], ["1"])
-        self.assertEqual(unreadable_meta_parts({"법령": {"부칙": ["깨짐"]}}), ["부칙단위 중 읽을 수 없는 원소 1개"])
-        self.assertEqual(unreadable_meta_parts({"법령": {"부칙": "깨짐"}}), ["부칙단위 중 읽을 수 없는 원소 1개"])
-
-    def test_unreadable_elements_are_skipped_by_both_readers(self):
-        units = ["깨짐", None, 3, form("0001", "표", kind="별표", 별표내용="| 표 |"),
+    def test_unreadable_form_parts(self):
+        units = ["깨짐", None, 3, form("0001", "표", kind="별표", 별표서식PDF파일링크=5),
                  form("0002", "서식", 별표서식PDF파일링크=[{"content": "/x"}, 5, "/LSW/a"])]
-        self.assertEqual([a.article_number for a in annexes_from_units(units)], ["별표1"])
-        record = {"법령": {"별표": {"별표단위": units}}}
-        self.assertEqual(unreadable_annexes("law", record), ["별표단위 중 읽을 수 없는 원소 3개"])
-        self.assertEqual(unreadable_meta_parts(record), [
+        self.assertEqual(unreadable_form_parts({"법령": {"별표": {"별표단위": units}}}), [
             "별표단위 중 읽을 수 없는 원소 3개", "서식 0002 의 별표서식PDF파일링크 값을 읽을 수 없음"])
         self.assertEqual(parse_forms(units), [{"number": "2", "title": "서식", "pdf_url": "https://www.law.go.kr/LSW/a"}])
-        for block in ("글", ["글"], None):  # 별표 덩어리 모양이 달라도 두 쪽 모두 없는 것으로 본다
+        for block in ("글", ["글"]):
             record = {"법령": {"별표": block}}
-            self.assertEqual(law_annexes(record), [])
+            self.assertEqual(unreadable_form_parts(record), ["별표 칸을 읽을 수 없음"])
             self.assertNotIn("forms", law_document_meta(record))
-            self.assertEqual(bool(unreadable_annexes("law", record)), block is not None)
-            self.assertEqual(bool(unreadable_meta_parts(record)), block is not None)
-
-    def test_unreadable_meta_blocks_and_missing_body(self):
-        record = {"법령": {"부칙": {"부칙단위": ["깨짐"]}, "기본정보": {"연락부서": {"부서단위": [1]}}, "조문": "깨짐"}}
-        self.assertEqual(len(unreadable_meta_parts(record)), 3)
-        self.assertEqual(unreadable_meta_parts({"Law": {}}), [])  # 본체 없음은 부르는 쪽이 따로 센다
-        self.assertEqual(unreadable_annexes("adrule", {"Law": {}}), ["상세 응답에 AdmRulService 본체가 없음"])
-        self.assertEqual(unreadable_annexes("law", None), [])
+        for record in (None, {}, {"Law": {}}, {"법령": {}}, {"법령": {"별표": {"별표단위": FORM_UNITS}}}):
+            self.assertEqual(unreadable_form_parts(record), [], record)
 
     def test_every_non_annex_kind_is_a_form_and_annexes_get_the_rest(self):
         units = [form("0001", "서식", kind="서식 "), form("0000", "관계 서식집", kind="부록"), form("0002", "별지", kind="별지"),
@@ -307,14 +245,6 @@ class FormsTest(unittest.TestCase):
         self.assertNotIn("forms", law_document_meta({"법령": {"별표": {"별표단위": [form("0000", "")]}}}))
         self.assertEqual(parse_forms([form("0002", ""), form("0000", "", 별표서식파일링크="/LSW/a")]),
                          [{"number": "2", "title": ""}, {"title": "", "hwp_url": "https://www.law.go.kr/LSW/a"}])
-
-    def test_annex_rows_use_the_same_link_rule(self):
-        for link, expected in (("//www.law.go.kr/LSW/a", "https://www.law.go.kr/LSW/a"),
-                               ("www.law.go.kr/LSW/a", "https://www.law.go.kr/LSW/a"),
-                               ("http://www.law.go.kr/LSW/a", "https://www.law.go.kr/LSW/a"),
-                               (["", "/LSW/a"], "https://www.law.go.kr/LSW/a")):
-            unit_ = form("0001", "표", kind="별표", 별표서식PDF파일링크=link)
-            self.assertEqual(annexes_from_units(unit_)[0].url, expected, link)
 
     def test_parser_module_does_not_load_network_stack(self):
         import subprocess
@@ -414,121 +344,15 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual((again["to_write"], again["unchanged"], again["written"]), (0, 1, 0))
         self.assertEqual(rep["metadata"]["updated_at"], stamp)
 
-    def stale_rep(self):
-        """원문에서 약칭·서식이 없어진 응답과, 옛 값이 남은 대표 행."""
-        law = RECORD["법령"]
-        record = {"법령": {**law, "기본정보": {**law["기본정보"], "법령명약칭": ""},
-                          "별표": {"별표단위": FORM_UNITS[:1]}}}
+    def test_unreadable_forms_keep_stored_list_and_fill_the_rest(self):
+        record = {"법령": {**RECORD["법령"], "별표": {"별표단위": [form("0001", "새 서식"), "깨짐"]}}}
         self.fetch = lambda target, mst: record if mst == "285279" else None
         rep = self.db["law"].docs[2]
-        rep["metadata"].update(abbreviation="옛 약칭", forms=[{"title": "옛 서식"}])
-        return rep
-
-    def test_vanished_keys_are_kept_without_flag(self):
-        rep = self.stale_rep()
+        rep["metadata"]["forms"] = [{"title": "옛 서식"}]
         stat = self.run_tool(apply=True)
-        self.assertEqual((stat["unset_keys"]["forms"], stat["unset_keys"]["abbreviation"]), (1, 1))
-        self.assertEqual((rep["metadata"]["abbreviation"], rep["metadata"]["forms"]), ("옛 약칭", [{"title": "옛 서식"}]))
-        again = self.run_tool(apply=True)
-        self.assertEqual((again["to_write"], again["written"]), (0, 0))
-
-    def test_flag_unsets_confirmed_keys_and_preview_does_not(self):
-        rep = self.stale_rep()
-        self.run_tool(unset_vanished=True)
-        self.assertIn("forms", rep["metadata"])  # 미리 보기는 지우지 않는다
-        self.run_tool(apply=True, unset_vanished=True)
-        self.assertNotIn("forms", rep["metadata"])
-        self.assertNotIn("abbreviation", rep["metadata"])
-        self.assertEqual((rep["content"], rep["content_hash"]), ("본문", "h"))
-
-    def test_only_vanished_key_is_still_a_change(self):
-        rep = self.stale_rep()
-        self.run_tool(apply=True)
-        rep["metadata"]["updated_at"] = "2026-10-01"
-        stat = self.run_tool(apply=True, unset_vanished=True)
-        self.assertEqual((stat["to_write"], stat["written"]), (1, 1))
-        self.assertNotEqual(rep["metadata"]["updated_at"], "2026-10-01")
-
-    def test_partial_response_unsets_nothing_even_with_flag(self):
-        """조문·별표·부칙 덩어리가 빠졌거나 껍데기만 온 응답은 저장 칸을 지우거나 비우지 않는다."""
-        stored = {"deleted_articles": [{"article_number": "35"}], "forms": [{"title": "서식"}],
-                  "addenda": [{"text": "부칙"}], "revision_reason": "이유", "abbreviation": "근기법",
-                  "contact_departments": [{"name": "과"}], "article_effective_dates": [{"effective": "2027-01-01"}]}
-        shells = {"조문": {}, "별표": {}, "부칙": {}, "제개정이유": {}}
-        for law in ({"기본정보": {}}, {"기본정보": {}, **shells},
-                    {"기본정보": {"법령ID": "1"}, "별표": {"별표단위": [{}]}}):
-            rep = self.db["law"].docs[2]
-            rep["metadata"].update(stored)
-            self.fetch = lambda target, mst, law=law: {"법령": law}
-            stat = self.run_tool(apply=True, unset_vanished=True, doc_ids={"285279-20261008"})
-            self.assertEqual({k: rep["metadata"].get(k) for k in stored}, stored, law)
-            self.assertEqual((stat["written"], sum(stat["unset_keys"].values())), (0, 0))
-
-    def test_response_with_no_values_still_unsets_confirmed_keys(self):
-        rep = self.db["law"].docs[2]
-        rep["metadata"].update(abbreviation="옛 약칭", forms=[{"title": "옛"}])
-        self.fetch = lambda target, mst: {"법령": {"기본정보": {"법령명_한글": "법", "법령명약칭": ""},
-                                                  "별표": {"별표단위": [form("0001", "표", kind="별표")]}}}
-        lines = []
-        stat = tool.run(self.db, apply=True, unset_vanished=True, doc_ids={"285279-20261008"},
-                        fetch=self.fetch, sleep=lambda s: None, out=lines.append)
-        self.assertEqual((stat["no_law_body"], stat["written"]), (0, 1))
-        self.assertNotIn("forms", rep["metadata"])
-        self.assertNotIn("abbreviation", rep["metadata"])
-        sample = next(line for line in lines if "[표본]" in line)
-        self.assertIn("새 칸: 없음 · 지울 칸: abbreviation, forms", sample)
-
-    def test_unreadable_element_keeps_forms(self):
-        rep = self.stale_rep()
-        self.fetch("law", "285279")["법령"]["별표"] = {"별표단위": [form("0001", "표", kind="별표"), "깨짐"]}
-        self.run_tool(apply=True, unset_vanished=True)
-        self.assertIn("forms", rep["metadata"])
-
-    def test_blank_kind_counts_as_annex_for_unset(self):
-        rep = self.stale_rep()
-        record = self.fetch("law", "285279")
-        record["법령"]["별표"] = {"별표단위": [form("0001", "표", kind="")]}
-        self.run_tool(apply=True, unset_vanished=True)
-        self.assertNotIn("forms", rep["metadata"])
-
-    def test_missing_annex_block_keeps_forms(self):
-        rep = self.db["law"].docs[2]
-        rep["metadata"]["forms"] = [{"title": "서식"}]
-        stat = self.run_tool(apply=True, unset_vanished=True)  # RECORD 에는 별표 덩어리가 없다
-        self.assertEqual(rep["metadata"]["forms"], [{"title": "서식"}])
-        self.assertEqual((stat["kept_keys"]["forms"], stat["unset_keys"]["forms"]), (1, 0))
-
-    def test_unset_lines_are_capped(self):
-        from unittest.mock import patch
-        self.stale_rep()
-        self.db["law"].docs.append(law_row(7, "100", "1", 0, forms=[{"title": "옛"}]))
-        record = self.fetch("law", "285279")
-        lines = []
-        with patch.object(tool, "UNSET_LINES", 1):
-            stat = tool.run(self.db, fetch=lambda t, m: record, sleep=lambda s: None, out=lines.append)
-        self.assertEqual(sum("지울 칸" in line for line in lines), 1)
-        self.assertEqual(stat["unset_keys"]["forms"], 2)
-
-    def test_one_broken_document_does_not_stop_the_rest(self):
-        from unittest.mock import patch
-        real = tool.law_document_meta
-
-        def parse(record):
-            if record == "깨짐":
-                raise ValueError("깨진 응답")
-            return real(record)
-        self.db["law"].docs.append(law_row(7, "100", "1", 0))  # 정렬상 285279 보다 앞
-        self.fetch = lambda target, mst: "깨짐" if mst == "100" else RECORD if mst == "285279" else None
-        with patch.object(tool, "law_document_meta", parse):
-            stat = self.run_tool(apply=True)
-        self.assertEqual((stat["parse_failed"], stat["written"]), (1, 1))
-
-    def test_one_failed_write_does_not_stop_the_rest(self):
-        self.db["law"].docs.append(law_row(7, "100", "1", 0))
-        self.fetch = lambda target, mst: RECORD if mst in ("100", "285279") else None
-        self.db["law"].fail_update = lambda update, filter_: filter_.get("_id") == 7
-        stat = self.run_tool(apply=True)
-        self.assertEqual((stat["write_failed"], stat["written"]), (1, 1))
+        self.assertEqual((stat["forms_unreadable"], stat["forms_total"], stat["written"]), (1, 0, 1))
+        self.assertEqual(rep["metadata"]["forms"], [{"title": "옛 서식"}])
+        self.assertEqual(rep["metadata"]["abbreviation"], "근기법")
 
     def test_doc_id_filter(self):
         self.run_tool(doc_ids={"222"})
@@ -536,10 +360,10 @@ class BackfillTest(unittest.TestCase):
 
 
 class BackfillExitCodeTest(unittest.TestCase):
-    def test_every_unfilled_document_makes_exit_1(self):
+    def test_fetch_or_form_failure_makes_exit_1(self):
         from unittest.mock import patch
-        for key in ("", *tool.FAILURE_KEYS):
-            stat = {name: int(name == key) for name in tool.FAILURE_KEYS}
+        for key in ("", "fetch_failed", "forms_unreadable"):
+            stat = {name: int(name == key) for name in ("fetch_failed", "forms_unreadable")}
             with patch.object(tool, "run", return_value=stat), \
                  patch("scripts.core.database.mongo_client.get_mongo_db"):
                 self.assertEqual(tool.main([]), int(bool(key)), key)

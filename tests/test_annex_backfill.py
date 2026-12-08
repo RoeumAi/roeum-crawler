@@ -198,23 +198,3 @@ def test_restore_output_is_markdown_of_blocks():
     content, blocks = broken_pdf()
     result = box.restore_broken_table(content[:1500], blocks, LAYOUT)
     assert result.content == blocks_markdown(result.blocks)
-
-
-def test_preview_exits_1_when_a_response_cannot_be_read(monkeypatch):
-    totals = dict.fromkeys(("documents", "missing_documents", "missing", "restore", "held", "errors"), 0)
-    monkeypatch.setattr("scripts.core.database.mongo_client.get_mongo_db", lambda: None)
-    monkeypatch.setattr(backfill, "run", lambda *a, **k: totals)
-    assert backfill.main([]) == 0
-    totals["errors"] = 1
-    assert backfill.main([]) == 1
-
-
-@pytest.mark.parametrize("only", ["tables", "missing", "all"])
-def test_nothing_is_written_when_annex_numbers_can_shift(db, tmp_path, only):
-    broken = {"법령": {"별표": {"별표단위": ["깨짐", unit(7, LAYOUT), unit(8)]}}}
-    before = copy.deepcopy(db["law"].docs)
-    totals = backfill.run(db, ["law"], only=only, apply=True, backup=str(tmp_path / "b.jsonl"),
-                          fetch=lambda target, doc_id: broken, interval=0, out=lambda line: None)
-    assert db["law"].docs == before
-    # 같은 실패를 두 번 세지 않는다
-    assert (totals["errors"], totals["failed"], totals["restore"], totals["missing"]) == (1, 0, 0, 0)

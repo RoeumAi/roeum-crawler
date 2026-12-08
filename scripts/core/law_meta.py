@@ -6,7 +6,7 @@
 대표 행: 문서(doc_id)마다 켜진 조문 행 중 `article_index` 가 가장 앞선 행 하나(검색 조각·별표 제외).
 부칙 같은 긴 글을 조문마다 되풀이해 넣지 않으려는 것이다. 본문·content_hash·embedding_hash 는 건드리지 않는다.
 
-넣는 칸(없는 값은 칸을 만들지 않는다. `deleted_articles` 만 조문 단위를 읽었으면 빈 목록이어도 넣는다):
+넣는 칸(없는 값은 칸을 만들지 않는다. `deleted_articles` 만 조문 목록을 읽었으면 빈 목록이어도 넣는다):
 - `addenda`: [{key, promulgated_on, text}] 부칙(공포본마다 한 덩어리)
 - `revision_reason`: 제개정이유 글
 - `abbreviation`: 법령명약칭
@@ -21,11 +21,10 @@
 """
 import html
 import re
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 from scripts.core.annex_units import (
-    LINK_KEYS, annex_number, dict_units, file_url, is_annex_unit, is_deleted_title, raw_units, unreadable_annex_parts,
-    unreadable_items,
+    LINK_KEYS, annex_number, as_units, dict_units, file_url, is_annex_unit, is_deleted_title, raw_units,
 )
 
 META_KEYS = ("addenda", "revision_reason", "abbreviation", "contact_departments",
@@ -147,27 +146,26 @@ def parse_forms(units: Any) -> List[dict]:
     return result
 
 
-def unreadable_meta_parts(record: Optional[dict]) -> List[str]:
-    """law_document_meta 가 읽지 못해 건너뛰는 것의 설명. 비어 있지 않으면 칸이 일부 빠진 것이라 부르는 쪽이 실패로 남긴다.
+def unreadable_form_parts(record: Optional[dict]) -> List[str]:
+    """서식 목록에서 읽지 못해 빠지는 것의 설명. 비어 있지 않으면 `forms` 가 일부라는 뜻이라 부르는 쪽이 실패로 남긴다.
 
-    법령 본체가 없는 응답은 부르는 쪽이 따로 다룬다(칸을 만들지 않는다).
+    법령 본체가 없는 응답은 부르는 쪽이 따로 다룬다.
     """
     law = (record or {}).get("법령")
     if not isinstance(law, dict):
         return []
-    basic = law.get("기본정보") if isinstance(law.get("기본정보"), dict) else {}
-    problems = unreadable_annex_parts(law, forms=True)
-    # 마지막 값: 칸이 목록으로 바로 와도 파서가 읽는가(parse_addenda 만 그렇다)
-    for label, outer, list_ok in (("부칙단위", law.get("부칙"), True), ("부서단위", basic.get("연락부서"), False),
-                                  ("조문단위", law.get("조문"), False)):
-        if outer in (None, "", {}):
+    block = law.get("별표")
+    if block not in (None, "", {}) and not isinstance(block, dict):
+        return ["별표 칸을 읽을 수 없음"]
+    units = raw_units(law)
+    broken = len(units) - len(dict_units(units))
+    problems = [f"별표단위 중 읽을 수 없는 원소 {broken}개"] if broken else []
+    for unit in dict_units(units):
+        if is_annex_unit(unit):
             continue
-        if isinstance(outer, dict):
-            count = unreadable_items(outer.get(label))
-        else:
-            count = unreadable_items(outer) if list_ok and isinstance(outer, list) else 1
-        if count:
-            problems.append(f"{label} 중 읽을 수 없는 원소 {count}개")
+        for key in LINK_KEYS:
+            if any(value not in (None, "", {}) and not isinstance(value, str) for value in as_units(unit.get(key))):
+                problems.append(f"{unit.get('별표구분')} {unit.get('별표번호') or '?'} 의 {key} 값을 읽을 수 없음")
     return problems
 
 
@@ -195,33 +193,10 @@ def law_document_meta(record: Optional[dict]) -> Dict[str, Any]:
     if effective_dates:
         meta["article_effective_dates"] = effective_dates
     articles = law.get("조문")
-    if isinstance(articles, dict) and _as_list(articles.get("조문단위")):  # 조문이 빠진 응답으로 저장 목록을 비우지 않는다
+    if isinstance(articles, dict):
         effective_map = {a: e["effective"] for e in effective_dates for a in e["articles"]}
         meta["deleted_articles"] = parse_deleted_articles(articles.get("조문단위"), effective_map)
     forms = parse_forms(raw_units(law))
     if forms:
         meta["forms"] = forms
     return meta
-
-
-def removable_keys(record: Optional[dict]) -> Set[str]:
-    """저장돼 있는데 이번 응답에서 안 나온 칸 중 지워도 되는 것 — 그 칸을 만드는 응답 부분이 와 있고 '없음'이 읽힐 때만.
-
-    여기 없는 칸(부칙·제개정이유·담당부서·삭제 조문)은 안 나온 까닭이 응답 누락인지 가를 수 없어 지우지 않는다.
-    """
-    law = (record or {}).get("법령")
-    basic = law.get("기본정보") if isinstance(law, dict) else None
-    if not isinstance(basic, dict) or not basic.get("법령명_한글"):
-        return set()
-    keys: Set[str] = set()
-    # 약칭이 없는 법령도 칸은 빈 값으로 온다. 시행일 문자열은 해당이 없으면 칸째 없다(2026-12-08 145건 응답)
-    if "법령명약칭" in basic and not str(basic["법령명약칭"] or "").strip():
-        keys.add("abbreviation")
-    if not str(basic.get("조문시행일자문자열") or "").strip():
-        keys.add("article_effective_dates")
-    # 서식: 별표 덩어리가 와 있고 단위가 모두 별표일 때만(덩어리째 없으면 누락과 구별할 수 없다)
-    units = raw_units(law)
-    # 읽을 수 없는 원소가 섞였으면 서식이 없다고 단정하지 않는다
-    if units and len(dict_units(units)) == len(units) and all(is_annex_unit(u) for u in units):
-        keys.add("forms")
-    return keys

@@ -20,9 +20,7 @@ from typing import Callable, Collection, Optional
 import requests
 
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
-from scripts.core.annex_units import (
-    LINK_KEYS, annex_number, deleted_annex_slots, dict_units, file_url, is_annex_unit, raw_units, unreadable_annex_parts,
-)
+from scripts.core.annex_units import DOWNLOAD_BASE, annex_number, is_annex_unit
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
 )
@@ -60,12 +58,12 @@ def _flatten(value) -> str:
 
 def annexes_from_units(units) -> list[Annex]:
     annexes = []
-    for unit in dict_units(units):  # 건너뛴 원소는 unreadable_annexes 로 세어 부르는 쪽이 실패로 남긴다
+    for unit in _as_list(units):
         if not is_annex_unit(unit):
             continue  # 별지 서식은 빈 양식이라 넣지 않는다
         number = annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", ""))
         title = (unit.get("별표제목") or "").strip()
-        pdf, hwp = (file_url(unit.get(key)) for key in LINK_KEYS)
+        pdf, hwp = unit.get("별표서식PDF파일링크"), unit.get("별표서식파일링크")
         link = pdf or hwp or ""
         layout = _flatten(unit.get("별표내용"))
         text = layout if not link else ""
@@ -74,7 +72,7 @@ def annexes_from_units(units) -> list[Annex]:
         annexes.append(Annex(
             article_number=f"별표{number}",
             title=f"[별표 {number}] {title}".replace("[별표 ]", "[별표]").strip(),
-            url=link,
+            url=(DOWNLOAD_BASE + link if link.startswith("/") else link),
             file_name=(unit.get("별표PDF파일명") if pdf else unit.get("별표HWP파일명")) or f"별표{number}.{'pdf' if pdf else 'hwp'}",
             text=text,
             layout=layout,
@@ -95,42 +93,8 @@ def unique_numbers(annexes: list[Annex]) -> list[Annex]:
     return result
 
 
-BODY_KEYS = {"law": "법령", "adrule": "AdmRulService"}
-
-
-def unreadable_annexes(kind: str, record: Optional[dict]) -> list[str]:
-    """상세 응답에서 읽지 못해 별표가 빠질 수 있는 것의 설명. 조회 실패(None)는 부르는 쪽이 따로 다룬다.
-    빈 응답({})은 Open API 호출(request_json)이 이미 오류로 올려 여기 오지 않는다."""
-    if not record:
-        return []
-    body = record.get(BODY_KEYS[kind])
-    if not isinstance(body, dict):
-        return [f"상세 응답에 {BODY_KEYS[kind]} 본체가 없음"]
-    problems = unreadable_annex_parts(body)
-    if kind == "adrule" and not dict_units(raw_units(body)):  # 첨부 파일로 대신하는 문서
-        files = body.get("첨부파일") or {}
-        if len(_as_list(files.get("첨부파일링크"))) != len(_as_list(files.get("첨부파일명"))):
-            problems.append("첨부파일의 링크 수와 이름 수가 다름")
-    return problems
-
-
-def skipped_annexes(kind: str, record: Optional[dict]) -> dict[str, int]:
-    """정상으로 건너뛰는 별표 건수 {deleted_slot: 파일·본문 없는 삭제 자리, unsupported_format: 추출하지 않는 형식의 첨부}.
-    다시 받아도 달라지지 않으므로 실패가 아니다."""
-    body = (record or {}).get(BODY_KEYS[kind])
-    if not isinstance(body, dict):
-        return {}
-    counts = {"deleted_slot": deleted_annex_slots(body), "unsupported_format": 0}
-    if kind == "adrule" and not dict_units(raw_units(body)):
-        readable = adrule_attachment_files(record, lambda stem: "별표" in stem)
-        names = _as_list((body.get("첨부파일") or {}).get("첨부파일명"))
-        stems = {str(PurePosixPath(str(name)).with_suffix("")) for name in names if "별표" in str(name)}
-        counts["unsupported_format"] = len(stems - set(readable))
-    return {key: count for key, count in counts.items() if count}
-
-
 def law_annexes(record: dict) -> list[Annex]:
-    return annexes_from_units(raw_units((record or {}).get("법령")))
+    return annexes_from_units((((record or {}).get("법령") or {}).get("별표") or {}).get("별표단위"))
 
 
 ANNEX_NAME = re.compile(r"\[?\s*별표\s*(\d+)?(?:\s*의\s*(\d+))?\s*\]?")
@@ -158,8 +122,8 @@ def adrule_attachment_files(record: Optional[dict], keep: Callable[[str], bool])
 
 def adrule_annexes(record: dict) -> list[Annex]:
     service = (record or {}).get("AdmRulService") or {}
-    units = raw_units(service)
-    if dict_units(units):  # 읽을 수 있는 단위가 하나도 없으면 첨부 파일로 대신한다
+    units = (service.get("별표") or {}).get("별표단위") if isinstance(service.get("별표"), dict) else None
+    if units:
         return annexes_from_units(units)
     by_stem = adrule_attachment_files(record, lambda stem: "별표" in stem)
     annexes = []
@@ -282,14 +246,8 @@ def collect_annex_articles(kind: str, record: Optional[dict], logger,
         logger.error("별표 목록 조회 실패(Open API) — 다음 실행에서 다시 시도")
         failed(LAWGOKR_API_ERROR, "별표 목록 조회 실패")
         return [], 1
-    unreadable = unreadable_annexes(kind, record)
-    for detail in unreadable:
-        logger.error(f"별표 응답 읽기 실패: {detail}")
-    for key, count in skipped_annexes(kind, record).items():
-        note_annex(key, count)
-        logger.info(f"별표 건너뜀({key}) {count}건")
     annexes = law_annexes(record) if kind == "law" else adrule_annexes(record)
-    if not annexes and not unreadable:
+    if not annexes:
         return [], 0
     articles, failures = [], []
     reference = record_reference_text(record)
@@ -309,7 +267,6 @@ def collect_annex_articles(kind: str, record: Optional[dict], logger,
         logger.warning(f"별표 fallback 저장 {len(partial)}건: {detail} — 사용 가능한 본문 저장, 품질 경고 별도 기록")
     note_annex("partial", len(partial))
     note_annex("extract_failed", len(failures))
-    failures = [(LAWGOKR_API_ERROR, detail) for detail in unreadable] + failures
     if failures:
         # One upper document failure, while every successful annex is retained.
         failed(failures[0][0], '; '.join(detail for _, detail in failures))

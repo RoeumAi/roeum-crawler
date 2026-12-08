@@ -11,7 +11,6 @@
 """
 from __future__ import annotations
 
-import logging
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -20,11 +19,9 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from scripts.core import provenance as prov
 from scripts.core.database.source_versioning import enrich_source_document
 from scripts.core.identifiers import article_chunk_id
-from scripts.core.law_meta import iso_day, law_document_meta, unreadable_meta_parts
-from scripts.core.lawgokr_annex import law_annexes, unreadable_annexes
+from scripts.core.law_meta import iso_day, law_document_meta, unreadable_form_parts
+from scripts.core.lawgokr_annex import annexes_from_units
 from scripts.law.logic.version_doc_id import version_doc_id
-
-logger = logging.getLogger(__name__)
 
 SOURCE_ID = "lawgokr-eflaw-history"
 SOURCE_NAME = "국가법령정보센터 (법령 연혁)"
@@ -91,7 +88,7 @@ def plan_versions(rows: Iterable[dict], law_id: str, since_year: int = DEFAULT_S
       시행된 적이 없다(AI 시점 조회 키 `(law_id, 조번호, 시행일)` 이 겹치지 않게 하는 규칙이기도 하다).
     - 같은 MST 가 시행일을 나눠 가지면 시행일마다 한 시행본이다(조항별 분할 시행).
     """
-    stats = {"listed": 0, "before_since": 0, "same_day_superseded": 0, "not_history": 0, "unreadable_rows": 0}
+    stats = {"listed": 0, "before_since": 0, "same_day_superseded": 0, "not_history": 0}
     best: Dict[str, dict] = {}
     for row in rows:
         if str(row.get("법령ID") or "") != str(law_id):
@@ -100,7 +97,6 @@ def plan_versions(rows: Iterable[dict], law_id: str, since_year: int = DEFAULT_S
         ef = str(row.get("시행일자") or "")
         mst = str(row.get("법령일련번호") or "")
         if not re.fullmatch(r"\d{8}", ef) or not mst:
-            stats["unreadable_rows"] += 1
             continue
         if row.get("현행연혁코드") not in (None, "", "연혁"):
             stats["not_history"] += 1   # 현행·시행예정은 일일 수집이 맡는다
@@ -159,32 +155,6 @@ def _walk(node: dict, level: int = 0) -> List[str]:
     return []
 
 
-def _unreadable_nodes(node: dict, level: int = 0) -> int:
-    """_walk 가 dict 가 아니라 건너뛰는 항·호·목 원소 수."""
-    for current in range(level, len(_CONTENT_KEYS)):
-        items = _as_list(node.get(_CONTENT_KEYS[current][0]))
-        if not items:
-            continue
-        readable = [i for i in items if isinstance(i, dict)]
-        deeper = sum(_unreadable_nodes(i, current + 1) for i in readable)
-        if readable:
-            return len(items) - len(readable) + deeper
-        return len(items) + _unreadable_nodes(node, current + 1)
-    return 0
-
-
-def unreadable_version_parts(record: Optional[dict]) -> List[str]:
-    """이 시행본에서 읽지 못해 조문·별표 행이 빠지거나 줄어드는 것의 설명."""
-    law = (record or {}).get("법령")
-    block = law.get("조문") if isinstance(law, dict) else None
-    if block not in (None, "", {}) and not isinstance(block, dict):
-        return ["조문 칸을 읽을 수 없음"]
-    units = _as_list((block or {}).get("조문단위"))
-    count = sum(1 if not isinstance(u, dict) else _unreadable_nodes(u) for u in units)
-    problems = [f"조문·항·호·목 중 읽을 수 없는 원소 {count}개"] if count else []
-    return problems + unreadable_annexes("law", record)
-
-
 def article_units(record: Optional[dict]) -> List[dict]:
     law = (record or {}).get("법령")
     units = ((law or {}).get("조문") or {}).get("조문단위") if isinstance(law, dict) else None
@@ -230,7 +200,7 @@ def parse_annexes(record: Optional[dict]) -> Tuple[List[dict], dict]:
     글이 없는 별표(파일만 있음)는 넣지 않고 센다. 별지 서식은 빈 양식이라 넣지 않는다(일일 수집과 같다).
     """
     annexes, stats = [], {"annex_without_text": 0}
-    for annex in law_annexes(record):
+    for annex in annexes_from_units((((record or {}).get("법령") or {}).get("별표") or {}).get("별표단위")):
         text = annex.layout.strip()
         if not text:
             stats["annex_without_text"] += 1
@@ -268,9 +238,6 @@ def build_rows(record: dict, version: Version, *, now: Optional[datetime] = None
     articles, stats = parse_articles(record)
     annexes, annex_stats = parse_annexes(record)
     stats.update(annex_stats)
-    unreadable = unreadable_version_parts(record)
-    if unreadable:
-        stats["unreadable"] = unreadable
     entries = articles + annexes
     if not entries:
         return [], stats
@@ -284,17 +251,10 @@ def build_rows(record: dict, version: Version, *, now: Optional[datetime] = None
     source = prov.provenance(source_id=SOURCE_ID, source_name=SOURCE_NAME, source_url=version.source_url,
                              method=prov.OPENAPI, query=f"eflaw:MST={version.mst}&efYd={version.ef_ymd}", now=now)
     source["license_note"] = LICENSE_NOTE
-    meta_extra: Dict[str, Any] = {}
-    if doc_meta:
-        try:
-            problems = unreadable_meta_parts(record)
-            meta_extra = law_document_meta(record)
-            if problems:
-                logger.error("문서 단위 칸 일부를 읽지 못함: doc_id=%s: %s", version.doc_id, "; ".join(problems))
-                stats["doc_meta_failed"] = 1
-        except Exception:  # noqa: BLE001 - 부가 칸 해석 실패로 판본을 버리지 않는다(실행 보고에 실패로 센다)
-            logger.error("문서 단위 칸 해석 실패: doc_id=%s", version.doc_id, exc_info=True)
-            stats["doc_meta_failed"] = 1
+    form_problems = unreadable_form_parts(record) if doc_meta else []
+    if form_problems:  # 연혁 행은 fix:law-meta 대상이 아니라 나중에 못 채운다. 시행본을 실패로 센다
+        raise ValueError(f"서식 목록 읽기 실패: {'; '.join(form_problems)} (--skip-doc-meta 로 문서 단위 칸 없이 넣을 수 있음)")
+    meta_extra = law_document_meta(record) if doc_meta else {}
 
     rows = []
     for idx, entry in enumerate(entries, 1):

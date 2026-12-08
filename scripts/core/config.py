@@ -197,10 +197,10 @@ SCRAPERS = {
         display_name='노동위원회 결정문',
         dept_code='1492000',
         collection_name='nlrc_decision',
-        max_concurrent=1,
+        max_concurrent=3,
         list_page_url='https://www.law.go.kr/DRF/lawSearch.do?target=nlrc',
         retry_save_incomplete=True,
-        max_new_per_run=1500,
+        max_new_per_run=4000,
         time_budget_seconds=110 * 60,
     ),
     'committee_decision': ScraperConfig(

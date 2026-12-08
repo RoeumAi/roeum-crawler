@@ -33,6 +33,8 @@ API_WORKERS = 6
 
 
 ACTIVE = {"metadata.is_active": {"$ne": False}}
+# 본문을 다 못 읽은 행 — 공개(내보내기는 활성 행만 읽는다)·완료 판정에서 뺀다.
+INCOMPLETE = {"$or": [{"metadata.save_incomplete": True}, {"metadata.pdf_extraction_status": "partial"}]}
 FILE_SOURCED = {**ACTIVE, "metadata.source_file_keys": {"$exists": True}}
 
 
@@ -98,6 +100,16 @@ def quarantine_partial_write(collection, doc_id: str) -> int:
     return result.modified_count
 
 
+def settle_version(db, doc_id: str, status: str) -> str:
+    """다시 넣은 `adrule_history` 버전을 확정한다. 실패했거나 본문 일부를 못 읽었으면 그 doc_id 의 활성 행을 꺼서
+    공개되지 않게 하고(다음 실행에서 다시 시도) "incomplete" 를 돌려준다."""
+    collection = db[HISTORY]
+    if status == "success" and collection.count_documents({"doc_id": doc_id, **ACTIVE, **INCOMPLETE}) == 0:
+        return "success"
+    collection.update_many({"doc_id": doc_id, **ACTIVE}, {"$set": {"metadata.is_active": False}})
+    return "incomplete" if status == "success" else status
+
+
 def save_target(target: dict):
     from scripts.adrule.logic.scraper import SaveTarget
 
@@ -108,7 +120,6 @@ def save_target(target: dict):
 
 
 async def _rescrape(db, targets: list[dict], out) -> list[dict]:
-    from scripts.adrule.history_import import settle_version
     from scripts.adrule.logic.scraper import scrape_and_save
 
     results = []

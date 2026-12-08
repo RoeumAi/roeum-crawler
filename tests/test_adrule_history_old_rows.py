@@ -69,6 +69,15 @@ class MemorySaveTest(unittest.TestCase):
         self.assertEqual(("22271", "2024-01-01", True), (meta["adrule_id"], meta["effective"], meta["history"]))
         self.assertTrue(rows[0]["content_hash"] and rows[0]["_id"])
 
+    def test_array_fields_match_like_mongo(self):
+        db = MemoryDB()
+        db["adrule"].insert_one({"keys": ["a", "b"]})
+        for flt, found in (({"keys": "a"}, 1), ({"keys": {"$in": ["b", "z"]}}, 1), ({"keys": {"$ne": "a"}}, 0),
+                           ({"keys": {"$nin": ["z"]}}, 1)):
+            self.assertEqual(found, len(db["adrule"].find(flt)), flt)
+        with self.assertRaises(NotImplementedError):
+            db["adrule"].find_one({"keys.name": "a"})
+
     def test_unknown_operator_is_an_error(self):
         db = MemoryDB()
         db["adrule"].insert_one({"a": 1})
@@ -162,6 +171,9 @@ class FormTableTest(unittest.TestCase):
         ("가는 별지 1과 같고, 나는 별지 2와 같다.", [("", "[별지 1]\n표", False)], ["별지 2"]),
         ("[별지]와 같다.", [], ["별지"]),
         ("신청서는 별지 제1호 서식과 같다.", [], []),
+        ("요율은 별지 제1호와 같다.", [("", "[별지]\n광업 57", False)], []),
+        ("요율은 별지 2와 같다.", [("", "[별지]\n광업 57", False)], ["별지 2"]),
+        ("요율은 별지 1과 같다.", [("별지 제1호", "광업 57", True)], []),
     )
 
     def test_missing_form_tables(self):
@@ -319,6 +331,49 @@ class ReplaceSwitchedOffTest(unittest.TestCase):
         self.assertEqual({"old-1", "old-2"}, {line["row"]["_id"] for line in lines if line.get("replaced")})
         self.assertEqual([0.1], next(line["row"]["embedding"] for line in lines if line.get("replaced")))
         self.assertTrue(lines[0].get("replaced"))                              # 지우기 전에 백업
+
+    def pointing_current_row(self, db, target="old-1"):
+        db["adrule"].find_one({"doc_id": "NOW"})["metadata"]["previous_version_id"] = target
+
+    def test_row_pointed_at_by_the_current_row_keeps_its_id(self):
+        db = self.db()
+        db["adrule"].find_one({"_id": "old-1"})["chunk_id"] = "adrule:OFF:article:1"
+        self.pointing_current_row(db)
+        self.run_rule(db, self.read, apply=True, backup=io.StringIO())
+        self.assertEqual(["old-1"], [r["_id"] for r in db["adrule"].find({"doc_id": "OFF"})])
+        self.assertTrue(db["adrule"].find_one({"_id": "old-1"})["metadata"]["history"])
+
+    def test_version_is_not_replaced_when_a_pointed_row_has_no_heir(self):
+        db = self.db()
+        self.pointing_current_row(db, "old-2")                                 # chunk_id "gone": 새 행에 같은 칸이 없다
+        report = self.run_rule(db, self.read, apply=True, backup=io.StringIO())
+        self.assertIn("이을 새 행이 없어", report["failed"][0]["reason"])
+        self.assertEqual({"OFF": 2}, hi.switched_off_versions(db, "22271"))
+
+    def test_interrupted_save_is_not_published_and_is_redone(self):
+        db = MemoryDB()
+        rows = saved_rows("A", "2024-01-01", n=2)
+        planned = [version("A", "2024-01-01")]
+
+        def run():
+            return hi.import_rule(db, "22271", planned, lambda _v: ("success", rows), run_id="r", apply=True,
+                                  backup=io.StringIO(), out=lambda *_: None)
+
+        def half(docs, ordered=True):
+            db["adrule"].insert_one(docs[0])
+            raise RuntimeError("down")
+
+        db["adrule"].insert_many = half
+        with self.assertRaises(RuntimeError):
+            run()
+        self.assertEqual([], db["adrule"].find({"metadata.history": True}))
+        self.assertEqual({"A": 1}, hi.switched_off_versions(db, "22271"))
+        del db["adrule"].insert_many
+        run()
+        published = db["adrule"].find({"metadata.history": True})
+        self.assertEqual(2, len(published))
+        self.assertTrue(all("history_pending" not in r["metadata"] for r in published))
+        self.assertEqual({}, hi.switched_off_versions(db, "22271"))
 
     def test_unreadable_version_keeps_the_stored_rows_and_is_retried(self):
         db = self.db()

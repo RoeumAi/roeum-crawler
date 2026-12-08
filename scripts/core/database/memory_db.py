@@ -5,13 +5,20 @@
 """
 from bson import ObjectId
 
-_FILTER_OPS = {"$ne": lambda value, arg: value != arg,
-               "$in": lambda value, arg: value in arg,
-               "$nin": lambda value, arg: value not in arg}
+def _eq(value, arg) -> bool:
+    """Mongo 처럼 배열 칸은 배열 전체나 원소 하나가 같으면 맞다."""
+    return value == arg or (isinstance(value, list) and arg in value)
+
+
+_FILTER_OPS = {"$ne": lambda value, arg: not _eq(value, arg),
+               "$in": lambda value, arg: any(_eq(value, a) for a in arg),
+               "$nin": lambda value, arg: not any(_eq(value, a) for a in arg)}
 
 
 def _get(doc: dict, path: str):
     for part in path.split("."):
+        if isinstance(doc, list):
+            raise NotImplementedError(f"메모리 DB 는 배열 안쪽 경로를 모른다: {path}")
         doc = doc.get(part) if isinstance(doc, dict) else None
     return doc
 
@@ -27,7 +34,7 @@ def _matches(doc: dict, flt: dict) -> bool:
                     raise NotImplementedError(f"메모리 DB 가 모르는 조건: {op}")
                 if not _FILTER_OPS[op](value, arg):
                     return False
-        elif value != cond:
+        elif not _eq(value, cond):
             return False
     return True
 
@@ -62,6 +69,11 @@ class MemoryCollection:
 
     def delete_many(self, flt: dict) -> None:
         self.docs = [d for d in self.docs if not _matches(d, flt)]
+
+    def replace_one(self, flt: dict, doc: dict) -> None:
+        found = self.find_one(flt)
+        if found is not None:
+            self.docs[self.docs.index(found)] = doc
 
     def distinct(self, field: str, flt=None) -> list:
         return sorted({_get(d, field) for d in self.find(flt)}, key=str)

@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 from scripts.adrule import history_import as hi
+from scripts.migrations import adrule_attachment_body as body
 from scripts.adrule.logic.scraper import SaveTarget
 from scripts.core.lawgokr_stable_id import adrule_basic_meta
 from scripts.migrations import adrule_record_meta as arm
@@ -249,16 +250,16 @@ class RetryAndPublishTest(unittest.TestCase):
 
     def test_incomplete_save_is_deactivated_and_reported(self):
         db = self.db([hist_row("A", save_incomplete=True), hist_row("A")])
-        self.assertEqual("incomplete", hi.settle_version(db, "A", "success"))
-        self.assertEqual(0, db["adrule_history"].count_documents({"doc_id": "A", **hi.ACTIVE}))
+        self.assertEqual("incomplete", body.settle_version(db, "A", "success"))
+        self.assertEqual(0, db["adrule_history"].count_documents({"doc_id": "A", **body.ACTIVE}))
 
     def test_partial_pdf_and_failed_saves_are_deactivated(self):
         db = self.db([hist_row("A", pdf_extraction_status="partial"), hist_row("B")])
-        self.assertEqual("incomplete", hi.settle_version(db, "A", "success"))
-        self.assertEqual("failed", hi.settle_version(db, "B", "failed"))
-        self.assertEqual(set(), set(db["adrule_history"].distinct("doc_id", hi.ACTIVE)))
+        self.assertEqual("incomplete", body.settle_version(db, "A", "success"))
+        self.assertEqual("failed", body.settle_version(db, "B", "failed"))
+        self.assertEqual(set(), set(db["adrule_history"].distinct("doc_id", body.ACTIVE)))
 
     def test_complete_save_stays_active(self):
         db = self.db([hist_row("A", pdf_extraction_status="complete")])
-        self.assertEqual("success", hi.settle_version(db, "A", "success"))
-        self.assertEqual(["A"], db["adrule_history"].distinct("doc_id", hi.ACTIVE))
+        self.assertEqual("success", body.settle_version(db, "A", "success"))
+        self.assertEqual(["A"], db["adrule_history"].distinct("doc_id", body.ACTIVE))

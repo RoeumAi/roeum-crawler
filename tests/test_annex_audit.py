@@ -320,9 +320,12 @@ class TestAudit:
     def test_one_document_crashing_does_not_stop_the_others(self, db, monkeypatch):
         save_many_laws(db, monkeypatch, 2)
         items, listed = many(2)
-        report, failed = self.audit(db, items, listed,
-                                    fetch=lambda t, d: {"법령": {"별표": {"별표단위": ["깨짐"]}}} if d == "100"
-                                    else law_record(1))
+        def fetch(target, doc_id):
+            if doc_id == "100":
+                raise RuntimeError("깨짐")
+            return law_record(1)
+
+        report, failed = self.audit(db, items, listed, fetch=fetch)
         assert failed == ["law:annex:doc:100"] and report.annex_counts["filled"] == 1
 
     def test_list_api_failure_is_recorded_not_silent(self, db, monkeypatch):

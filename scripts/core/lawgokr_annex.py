@@ -20,7 +20,7 @@ from typing import Callable, Collection, Optional
 import requests
 
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
-from scripts.core.annex_units import annex_number, file_url, is_annex_unit
+from scripts.core.annex_units import annex_number, as_units, dict_units, file_url, is_annex_unit, raw_units
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
 )
@@ -58,7 +58,10 @@ def _flatten(value) -> str:
 
 def annexes_from_units(units) -> list[Annex]:
     annexes = []
-    for unit in _as_list(units):
+    readable = dict_units(units)
+    if len(readable) < len(as_units(units)):
+        logger.warning("별표단위 중 읽을 수 없는 원소 %d개를 건너뜀", len(as_units(units)) - len(readable))
+    for unit in readable:
         if not is_annex_unit(unit):
             continue  # 별지 서식은 빈 양식이라 넣지 않는다
         number = annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", ""))
@@ -94,7 +97,7 @@ def unique_numbers(annexes: list[Annex]) -> list[Annex]:
 
 
 def law_annexes(record: dict) -> list[Annex]:
-    return annexes_from_units((((record or {}).get("법령") or {}).get("별표") or {}).get("별표단위"))
+    return annexes_from_units(raw_units((record or {}).get("법령")))
 
 
 ANNEX_NAME = re.compile(r"\[?\s*별표\s*(\d+)?(?:\s*의\s*(\d+))?\s*\]?")
@@ -122,7 +125,7 @@ def adrule_attachment_files(record: Optional[dict], keep: Callable[[str], bool])
 
 def adrule_annexes(record: dict) -> list[Annex]:
     service = (record or {}).get("AdmRulService") or {}
-    units = (service.get("별표") or {}).get("별표단위") if isinstance(service.get("별표"), dict) else None
+    units = raw_units(service)
     if units:
         return annexes_from_units(units)
     by_stem = adrule_attachment_files(record, lambda stem: "별표" in stem)

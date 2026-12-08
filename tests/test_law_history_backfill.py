@@ -333,8 +333,21 @@ class RunTest(unittest.TestCase):
             result = backfill.run(args(), FakeLaw(), out=lines.append, get=FakeApi())
         total = result["total"]
         self.assertGreater(total["doc_meta_failed"], 0)
-        self.assertEqual(total["failed"], 0)  # 저장은 막지 않는다
+        self.assertEqual(total["failed"], 0)
         self.assertTrue(any(f"문서 단위 칸 해석 실패 {total['doc_meta_failed']}" in line for line in lines))
+
+    def test_doc_meta_failure_blocks_apply(self):
+        from unittest.mock import patch
+        law = FakeLaw()
+        before = len(law.docs)
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), \
+             self.assertLogs(lh.logger, "WARNING"):
+            backup = Path(tmp) / "backup.jsonl"
+            result = backfill.run(args(apply=True, backup=str(backup)), law, out=lambda line: None, get=FakeApi())
+            self.assertFalse(backup.exists())
+        self.assertTrue(result["aborted"])
+        self.assertEqual(len(law.docs), before)
 
     def test_failed_version_blocks_apply(self):
         class BrokenApi(FakeApi):

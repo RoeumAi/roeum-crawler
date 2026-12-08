@@ -7,6 +7,23 @@ from typing import Optional
 DOWNLOAD_BASE = "https://www.law.go.kr"
 
 
+def raw_units(body) -> list:
+    """상세 응답 본체(`법령`·`AdmRulService`)의 `별표.별표단위` 원소 그대로. 하나면 목록으로 감싸고 없으면 빈 목록."""
+    block = body.get("별표") if isinstance(body, dict) else None
+    return as_units(block.get("별표단위") if isinstance(block, dict) else None)
+
+
+def as_units(value) -> list:
+    if value in (None, "", {}):
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def dict_units(value) -> list:
+    """`별표단위` 값에서 읽을 수 있는 단위(dict)만. 별표 수집과 서식 목록이 같은 원소를 건너뛴다."""
+    return [unit for unit in as_units(value) if isinstance(unit, dict)]
+
+
 def is_annex_kind(value) -> bool:
     """구분 값(상세 `별표구분`, 목록 `별표종류`)이 별표(본문을 읽는 표)인가. 빈 값은 별표로 본다."""
     return str(value or "").strip() in ("", "별표")
@@ -27,9 +44,9 @@ def annex_number(number: str, branch: str = "") -> str:
 
 
 def file_url(value) -> Optional[str]:
-    """파일 링크 칸(문자열 또는 목록) → 비어 있지 않은 첫 값의 https 전체 주소. 값이 없으면 None."""
+    """파일 링크 칸(문자열 또는 목록) → 비어 있지 않은 첫 글자 값의 https 전체 주소. 값이 없으면 None."""
     items = value if isinstance(value, list) else [value]
-    link = next((text for item in items if (text := str(item or "").strip())), None)
+    link = next((text for item in items if isinstance(item, str) and (text := item.strip())), None)
     if not link:
         return None
     if link.startswith("//"):

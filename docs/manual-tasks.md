@@ -92,7 +92,7 @@ aws ecs run-task --cluster my-roum-cluster --task-definition roeum-crawler --lau
 핵심 법령 18건(근로기준법·최저임금법·퇴직급여법·남녀고용평등법·고용보험법·산업안전보건법과 각 시행령·시행규칙)의 2015년 이후 과거 시행본을 `law` 컬렉션에 **옛 판본 행**(`is_active=false`, `metadata.history=true`)으로 새로 넣는다. 기존 행은 바꾸지 않는다. 법제처 공식 Open API(`eflaw`)만 쓰며 추출 서버가 필요 없다. 규칙·서버 영향·되돌리기: `docs/law-history-backfill.md`.
 
 - 미리 보기(기본)는 법령별 시행본 수·행 수·문서 크기(벡터 포함 추정)·겹침과 사슬 연결 표본을 출력한다. `--cache-dir` 에 상세 응답을 저장해 두면 저장 실행이 같은 응답을 쓴다. 법제처 호출은 시행본마다 1번(약 420번, 호출 사이 `--pause` 초)이라 수십 분 걸린다.
-- `--apply` 는 `--backup <새 파일>`(넣은 행의 `_id` 목록)이 필수이고, 계획에 실패가 있으면 저장하지 않는다. 다시 실행하면 빠진 행만 채운다.
+- `--apply` 는 `--backup <새 파일>`(넣은 행의 `_id` 목록)이 필수이고, 계획에 실패(문서 단위 칸 해석 실패 포함)가 있으면 저장하지 않는다. 연혁 행은 `fix:law-meta` 대상이 아니라 나중에 채울 수 없기 때문이다. 다시 실행하면 빠진 행만 채운다.
 
 ```bash
 python3 manual.py import:law-history --cache-dir /tmp/law-history-cache                # 미리 보기(운영 DB 읽기만)

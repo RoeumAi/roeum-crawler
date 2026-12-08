@@ -114,7 +114,7 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
             stat["parse_failed"] += 1
             out(f"  해석 실패: {doc_id} (MST {mst}): {type(exc).__name__}: {exc}")
             continue
-        if not wanted:
+        if not wanted and not removable_keys(record):
             stat["no_law_body"] += 1
             out(f"  법령 본체 없음: {doc_id} (MST {mst})")
             continue
@@ -146,7 +146,8 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
         if shown < samples:
             shown += 1
             out(f"  [표본] doc_id={doc_id} MST={mst} 대표 행 {rep.get('article_number')} 새 칸: "
-                + ", ".join(f"{k}({len(json.dumps(v, ensure_ascii=False))}자)" for k, v in changed.items()))
+                + (", ".join(f"{k}({len(json.dumps(v, ensure_ascii=False))}자)" for k, v in changed.items()) or "없음")
+                + (f" · 지울 칸: {', '.join(removed)}" if removed else ""))
             for key in ("abbreviation", "deleted_articles", "article_effective_dates", "forms"):
                 if key in changed:
                     out(f"      {key}: {json.dumps(changed[key], ensure_ascii=False)[:400]}")

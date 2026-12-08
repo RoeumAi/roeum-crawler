@@ -256,6 +256,11 @@ def run(args, collection, out=print, get=None) -> dict:
         out("계획에 실패한 시행본이 있어 저장하지 않는다(다시 실행하거나 --law 로 나눠 실행).")
         result["aborted"] = True
         return result
+    if total["doc_meta_failed"]:
+        # 연혁 행은 is_active=false 라 fix:law-meta 가 보지 않고, 다시 실행해도 있는 행은 건너뛴다. 빈 채로 넣으면 못 채운다.
+        out("문서 단위 칸 해석에 실패한 시행본이 있어 저장하지 않는다(원인을 고친 뒤 다시 실행. 그 칸 없이 넣으려면 --skip-doc-meta).")
+        result["aborted"] = True
+        return result
     with open(args.backup, "x", encoding="utf-8") as backup:
         backup.write(json.dumps({"run_id": args.run_id, "created_at": datetime.now().isoformat(),
                                  "note": "넣은 행의 _id 목록(되돌릴 때 _id 로 지운다). 기존 행은 바꾸지 않았다."},
@@ -294,7 +299,7 @@ def main(argv=None) -> int:
         from scripts.core.database.mongo_client import get_mongo_db
         collection = get_mongo_db()["law"]
     result = run(args, collection)
-    failed = result["total"]["failed"] or result.get("done", {}).get("failed_versions")
+    failed = result["total"]["failed"] or result.get("aborted") or result.get("done", {}).get("failed_versions")
     return 1 if failed else 0
 
 

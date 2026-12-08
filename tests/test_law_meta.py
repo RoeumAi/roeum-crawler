@@ -2,7 +2,7 @@
 import unittest
 
 from scripts.core.database.source_versioning import sha256_content
-from scripts.core.lawgokr_annex import annexes_from_units
+from scripts.core.lawgokr_annex import annexes_from_units, law_annexes
 from scripts.core.law_meta import (
     law_document_meta, parse_article_effective_dates, parse_deleted_articles, parse_addenda, parse_forms, _lines,
 )
@@ -184,6 +184,22 @@ class FormsTest(unittest.TestCase):
         for title in ("삭제 2017년 정비 신청서", "삭제 2017. 6. 28. 이전 신청서", "삭제신청서", "삭제 요청서", "삭제(개인정보) 신청서", "개인정보 삭제"):
             self.assertNotIn("deleted", parse_forms(form("0001", title))[0], title)
 
+    def test_deleted_marker_survives_punctuation_and_dates(self):
+        for title in ("삭제.", "삭제 [2017. 6. 28.]", "삭제 &lt;2017. 6. 28.&gt; &lt;2018. 1. 1.&gt;", "(삭제)",
+                      "삭제 ［２０１７．６．２８．］", "삭제 &lt;'17. 6. 28.&gt;"):
+            self.assertTrue(parse_forms(form("0001", title))[0].get("deleted"), title)
+
+    def test_unreadable_elements_are_skipped_by_both_readers(self):
+        units = ["깨짐", None, 3, form("0001", "표", kind="별표", 별표내용="| 표 |"),
+                 form("0002", "서식", 별표서식PDF파일링크=[{"content": "/x"}, 5, "/LSW/a"])]
+        with self.assertLogs("scripts.core.lawgokr_annex", "WARNING"):
+            self.assertEqual([a.article_number for a in annexes_from_units(units)], ["별표1"])
+        self.assertEqual(parse_forms(units), [{"number": "2", "title": "서식", "pdf_url": "https://www.law.go.kr/LSW/a"}])
+        for block in ("글", ["글"], None):  # 별표 덩어리 모양이 달라도 두 쪽 모두 없는 것으로 본다
+            record = {"법령": {"별표": block}}
+            self.assertEqual(law_annexes(record), [])
+            self.assertNotIn("forms", law_document_meta(record))
+
     def test_every_non_annex_kind_is_a_form_and_annexes_get_the_rest(self):
         units = [form("0001", "서식", kind="서식 "), form("0000", "관계 서식집", kind="부록"), form("0002", "별지", kind="별지"),
                  form("0003", "별표", kind=" 별표 ", 별표내용="| 표 |"), form("0004", "구분 없음", kind="", 별표내용="| 표 |")]
@@ -364,6 +380,26 @@ class BackfillTest(unittest.TestCase):
             stat = self.run_tool(apply=True, unset_vanished=True, doc_ids={"285279-20261008"})
             self.assertEqual({k: rep["metadata"].get(k) for k in stored}, stored, law)
             self.assertEqual((stat["written"], sum(stat["unset_keys"].values())), (0, 0))
+
+    def test_response_with_no_values_still_unsets_confirmed_keys(self):
+        rep = self.db["law"].docs[2]
+        rep["metadata"].update(abbreviation="옛 약칭", forms=[{"title": "옛"}])
+        self.fetch = lambda target, mst: {"법령": {"기본정보": {"법령명_한글": "법", "법령명약칭": ""},
+                                                  "별표": {"별표단위": [form("0001", "표", kind="별표")]}}}
+        lines = []
+        stat = tool.run(self.db, apply=True, unset_vanished=True, doc_ids={"285279-20261008"},
+                        fetch=self.fetch, sleep=lambda s: None, out=lines.append)
+        self.assertEqual((stat["no_law_body"], stat["written"]), (0, 1))
+        self.assertNotIn("forms", rep["metadata"])
+        self.assertNotIn("abbreviation", rep["metadata"])
+        sample = next(line for line in lines if "[표본]" in line)
+        self.assertIn("새 칸: 없음 · 지울 칸: abbreviation, forms", sample)
+
+    def test_unreadable_element_keeps_forms(self):
+        rep = self.stale_rep()
+        self.fetch("law", "285279")["법령"]["별표"] = {"별표단위": [form("0001", "표", kind="별표"), "깨짐"]}
+        self.run_tool(apply=True, unset_vanished=True)
+        self.assertIn("forms", rep["metadata"])
 
     def test_blank_kind_counts_as_annex_for_unset(self):
         rep = self.stale_rep()

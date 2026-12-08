@@ -16,14 +16,15 @@
   deleted_on 은 꺾쇠 안 날짜(읽지 못하면 null), effective 는 그 조가 문서 시행일보다 늦게 시행될 때만(공포본 응답이라 시행 전
   삭제가 섞인다)
 - `forms`: [{number?, title, pdf_url?, hwp_url?, deleted?}](`title` 은 늘 있고 빈 문자열일 수 있다) 별지 서식 목록(응답 `별표단위` 중 `별표구분` 이 별표가 아닌 것: '서식', 서식집인 '부록' 등). 응답의 서식
-  단위를 빼지 않는다(제목·번호·링크가 모두 빈 단위만 제외). 제목 전체가 '삭제 <날짜>' 표시인 자리는 `deleted: true`. 파일 본문은 받지 않는다(임베딩 없음).
+  단위를 빼지 않는다(제목·번호·링크가 모두 빈 단위만 제외). 제목에서 날짜·기호를 걷어 낸 나머지가 '삭제' 뿐인 자리는 `deleted: true`. 파일 본문은 받지 않는다(임베딩 없음).
   number 는 별표 행과 같은 모양('1', '3의2'), 파일 링크는 판본마다 바뀐다
 """
 import html
 import re
+import unicodedata
 from typing import Any, Dict, List, Optional, Set
 
-from scripts.core.annex_units import annex_number, file_url, is_annex_unit
+from scripts.core.annex_units import annex_number, dict_units, file_url, is_annex_unit, raw_units
 
 META_KEYS = ("addenda", "revision_reason", "abbreviation", "contact_departments",
              "article_effective_dates", "deleted_articles", "forms")
@@ -33,8 +34,7 @@ _DATE = re.compile(r"(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})")
 _EFFECTIVE_SPLIT = re.compile(r"(\d{8}):")
 # 제목 전체가 삭제 표시인 서식 자리: '삭제', '삭  제 <2017. 6. 28.>', '삭제(2017.6.28)', '삭제 〈2017. 6. 28.〉',
 # '삭제 2017. 6. 28.'. '삭제신청서' 는 실제 서식이다
-_DELETED_FORM = re.compile(
-    r"삭\s*제\s*(?:[<〈＜][^>〉＞]*[>〉＞]|[(（][\d.\s]*[)）]|\d{4}\s*\.\s*\d{1,2}\s*\.\s*\d{1,2}\s*\.?)?")
+_FORM_DATE = re.compile(r"(?<!\d)(?:\d{4}|\d{2})\s*\.\s*\d{1,2}\s*\.\s*\d{1,2}(?!\d)")
 
 
 def _as_list(value: Any) -> list:
@@ -133,15 +133,21 @@ def parse_departments(value: Any) -> List[dict]:
     return result
 
 
+def is_deleted_title(title: str) -> bool:
+    """삭제 자리의 제목인가 — 날짜와 괄호·마침표 같은 기호·공백을 걷어 내고 남는 글이 '삭제' 뿐인가."""
+    rest = _FORM_DATE.sub("", unicodedata.normalize("NFKC", title))
+    return "".join(c for c in rest if unicodedata.category(c)[0] not in "PSZC") == "삭제"
+
+
 def parse_forms(units: Any) -> List[dict]:
     result = []
-    for unit in _as_list(units):
-        if not isinstance(unit, dict) or is_annex_unit(unit):
+    for unit in dict_units(units):
+        if is_annex_unit(unit):
             continue
         title = " ".join(html.unescape(str(unit.get("별표제목") or "")).split())
         item = {"number": annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", "")), "title": title,
                 "pdf_url": file_url(unit.get("별표서식PDF파일링크")), "hwp_url": file_url(unit.get("별표서식파일링크")),
-                "deleted": bool(_DELETED_FORM.fullmatch(title))}
+                "deleted": is_deleted_title(title)}
         if not (title or item["number"] or item["pdf_url"] or item["hwp_url"]):
             continue  # 가리킬 것이 하나도 없는 빈 단위
         result.append({k: v for k, v in item.items() if v or k == "title"})
@@ -175,8 +181,7 @@ def law_document_meta(record: Optional[dict]) -> Dict[str, Any]:
     if isinstance(articles, dict) and _as_list(articles.get("조문단위")):  # 조문이 빠진 응답으로 저장 목록을 비우지 않는다
         effective_map = {a: e["effective"] for e in effective_dates for a in e["articles"]}
         meta["deleted_articles"] = parse_deleted_articles(articles.get("조문단위"), effective_map)
-    annexes = law.get("별표")
-    forms = parse_forms(annexes.get("별표단위") if isinstance(annexes, dict) else None)
+    forms = parse_forms(raw_units(law))
     if forms:
         meta["forms"] = forms
     return meta
@@ -198,8 +203,8 @@ def removable_keys(record: Optional[dict]) -> Set[str]:
     if not str(basic.get("조문시행일자문자열") or "").strip():
         keys.add("article_effective_dates")
     # 서식: 별표 덩어리가 와 있고 단위가 모두 별표일 때만(덩어리째 없으면 누락과 구별할 수 없다)
-    annexes = law.get("별표")
-    units = _as_list(annexes.get("별표단위")) if isinstance(annexes, dict) else []
-    if units and all(isinstance(u, dict) and is_annex_unit(u) for u in units):
+    units = raw_units(law)
+    # 읽을 수 없는 원소가 섞였으면 서식이 없다고 단정하지 않는다
+    if units and len(dict_units(units)) == len(units) and all(is_annex_unit(u) for u in units):
         keys.add("forms")
     return keys

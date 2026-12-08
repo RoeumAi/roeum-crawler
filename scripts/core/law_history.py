@@ -21,7 +21,7 @@ from scripts.core import provenance as prov
 from scripts.core.database.source_versioning import enrich_source_document
 from scripts.core.identifiers import article_chunk_id
 from scripts.core.law_meta import iso_day, law_document_meta
-from scripts.core.lawgokr_annex import annexes_from_units
+from scripts.core.lawgokr_annex import law_annexes
 from scripts.law.logic.version_doc_id import version_doc_id
 
 logger = logging.getLogger(__name__)
@@ -203,7 +203,7 @@ def parse_annexes(record: Optional[dict]) -> Tuple[List[dict], dict]:
     글이 없는 별표(파일만 있음)는 넣지 않고 센다. 별지 서식은 빈 양식이라 넣지 않는다(일일 수집과 같다).
     """
     annexes, stats = [], {"annex_without_text": 0}
-    for annex in annexes_from_units((((record or {}).get("법령") or {}).get("별표") or {}).get("별표단위")):
+    for annex in law_annexes(record):
         text = annex.layout.strip()
         if not text:
             stats["annex_without_text"] += 1

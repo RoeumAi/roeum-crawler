@@ -60,6 +60,9 @@ class MemoryCollection:
     def find_one(self, flt=None, projection=None):
         return next(iter(self.find(flt)), None)
 
+    def delete_many(self, flt: dict) -> None:
+        self.docs = [d for d in self.docs if not _matches(d, flt)]
+
     def distinct(self, field: str, flt=None) -> list:
         return sorted({_get(d, field) for d in self.find(flt)}, key=str)
 

@@ -149,13 +149,61 @@ class SameDayTest(unittest.TestCase):
                          [(v["doc_id"], v["superseded_by"], v["effective_to"]) for v in planned])
 
 
-class AnnexTableGuardTest(unittest.TestCase):
-    def test_body_pointing_to_a_missing_table_is_rejected(self):
+class FormTableTest(unittest.TestCase):
+    """본문이 "별지(N)와 같다"면 그 번호의 별지가 저장 행에 있어야 한다. 별표는 별지를 대신하지 못한다."""
+
+    CASES = (
+        ("보상기준 금액은 다음과 같다.", [], []),
+        ("요율은 별지와 같다.", [], ["별지"]),
+        ("요율은 별지와 같다.", [("별표", "[별표 1] 요율", True)], ["별지"]),
+        ("요율은 별지와 같다.", [("", "[별지] 사업종류별 요율\n광업 57", False)], []),
+        ("요율은 별지 1과 같다.", [("", "[별지 2] 다른 표", False)], ["별지 1"]),
+        ("요율은 [별지 제1호]와 같다.", [("", "<별지 제1호>\n광업 57", False)], []),
+        ("가는 별지 1과 같고, 나는 별지 2와 같다.", [("", "[별지 1]\n표", False)], ["별지 2"]),
+        ("[별지]와 같다.", [], ["별지"]),
+        ("신청서는 별지 제1호 서식과 같다.", [], []),
+    )
+
+    def test_missing_form_tables(self):
+        for body, others, expected in self.CASES:
+            rows = [{"article_number": "1", "content": body, "metadata": {}}]
+            rows += [{"article_number": number, "content": content, "metadata": {"is_annex": annex}}
+                     for number, content, annex in others]
+            with self.subTest(body=body, others=others):
+                self.assertEqual(expected, hi.missing_form_tables(rows))
+
+    def test_rejected_with_the_missing_number(self):
         rows = saved_rows("A", "2024-01-01")
-        rows[0]["content"] = '2024년도 "사업종류별 산재보험료율"은 별지와 같다.'
+        rows[0]["content"] = "요율은 별지와 같다."
         self.assertIn("별지", hi.reject_reason("success", rows, version("A", "2024-01-01"), "22271"))
-        rows.append({**saved_rows("A", "2024-01-01", is_annex=True)[0], "_id": "A-annex"})
-        self.assertIsNone(hi.reject_reason("success", rows, version("A", "2024-01-01"), "22271"))
+
+
+class VersionPlanTableTest(unittest.TestCase):
+    """(연혁 검색 결과, 이미 있는 doc_id) → 읽을 판본 / 시행일이 같아 밀려난 판본."""
+
+    ROWS = (("A", "20230101"), ("B", "20240101"), ("C", "20240101"), ("D", "20250101"))
+
+    def rows(self):
+        return [row(doc_id, "고시", f"2022120{i}", effective, str(i), adrule_id="22271")
+                for i, (doc_id, effective) in enumerate(self.ROWS, 1)]
+
+    def test_plan(self):
+        for existing, expected in ((set(), [("A", "C"), ("C", "D")]), ({"A"}, [("C", "D")]), ({"A", "C"}, [])):
+            with self.subTest(existing=existing):
+                planned = hi.plan_history(self.rows(), "22271", existing)
+                self.assertEqual(expected, [(v["doc_id"], v["superseded_by"]) for v in planned])
+
+    def test_same_day_earlier_notices(self):
+        self.assertEqual({"B": "C"}, hi.same_day_replaced(self.rows(), "22271"))
+
+    def test_stored_same_day_earlier_notice_is_listed_for_cleanup(self):
+        db = MemoryDB()
+        db["adrule"].insert_many([stored("B", "2024-01-01", 1, None)])
+        with patch.object(hi, "search_versions", return_value=self.rows()), \
+             patch("scripts.core.database.mongo_client.get_mongo_db", return_value=db), \
+             patch("sys.stdout", io.StringIO()) as out:
+            hi.main(["--adrule-id", "22271", "--query", "q"])
+        self.assertIn("정리 대상(같은 시행일의 뒤 발령본 있음): B(뒤 C)", out.getvalue())
 
 
 def stored(doc_id, effective, number, previous, **meta):
@@ -227,47 +275,56 @@ def switched_off(doc_id, effective, **meta):
     return r
 
 
-class AdoptTest(unittest.TestCase):
-    """일일 수집이 끈 옛 판본(연혁 표시 없음)은 다시 읽지 않고 표시와 사슬만 더한다."""
+class ReplaceSwitchedOffTest(unittest.TestCase):
+    """일일 수집이 끈 판본은 원문에서 다시 읽어, 저장된 꺼진 행을 백업한 뒤 새 연혁 행으로 바꾼다."""
 
-    def test_only_fully_switched_off_versions_without_history_are_adoptable(self):
+    def db(self, **meta):
         db = MemoryDB()
         current = saved_rows("NOW", "2026-01-01")[0]
         del current["metadata"]["history"]
-        db["adrule"].insert_many([current, switched_off("OFF", "2025-01-01"), stored("H", "2024-01-01", 1, None)])
-        self.assertEqual(["OFF"], list(hi.switched_off_versions(db, "22271")))
+        old = {**switched_off("OFF", "2025-01-01", **meta), "_id": "old-1", "embedding": [0.1]}
+        older = {**switched_off("OFF", "2025-01-01"), "_id": "old-2", "chunk_id": "gone"}
+        db["adrule"].insert_many([current, old, older, stored("A", "2024-01-01", 1, None)])
+        return db
 
-    def test_adoptable_rows_take_the_latest_content_and_skip_search_parts(self):
-        old = switched_off("OFF", "2025-01-01", version=1)
-        newer = {**switched_off("OFF", "2025-01-01", version=2), "_id": "newer"}
-        part = {**switched_off("OFF", "2025-01-01", search_only=True), "_id": "part", "chunk_id": "p"}
-        rows, reason = hi.adoptable_rows([old, newer, part], version("OFF", "2025-01-01"), "22271")
-        self.assertEqual((["newer"], None), ([r["_id"] for r in rows], reason))
+    def read(self, _version):
+        part = {**saved_rows("OFF", "2025-01-01")[0], "_id": "part", "chunk_id": "part"}
+        part["metadata"]["search_only"] = True
+        return "success", [saved_rows("OFF", "2025-01-01")[0], part]
 
-    def test_incomplete_or_quarantined_versions_are_not_adopted(self):
-        for meta in ({"save_incomplete": True}, {"quarantine": {"reason": "x"}}):
-            rows, reason = hi.adoptable_rows([switched_off("OFF", "2025-01-01", **meta)], version("OFF", "2025-01-01"), "22271")
-            self.assertEqual([], rows)
-            self.assertTrue(reason)
-
-    def test_apply_marks_the_old_version_and_keeps_content(self):
-        db = MemoryDB()
-        db["adrule"].insert_many([stored("A", "2024-01-01", 1, None), switched_off("OFF", "2025-01-01")])
+    def run_rule(self, db, extract, apply, backup=None):
         planned = [version("OFF", "2025-01-01", "2025-12-31", "NOW")]
-        backup = io.StringIO()
-        preview = hi.import_rule(db, "22271", planned, None, run_id="r", apply=False, backup=None, out=lambda *_: None)
-        self.assertEqual((1, 0), (preview["adopted"], preview["rows"]))
-        self.assertNotIn("history", db["adrule"].find_one({"doc_id": "OFF"})["metadata"])
-        report = hi.import_rule(db, "22271", planned, None, run_id="r", apply=True, backup=backup, out=lambda *_: None)
-        found = db["adrule"].find_one({"doc_id": "OFF"})
-        meta = found["metadata"]
-        self.assertEqual((True, False, "2025-12-31", "NOW", 2, "A-1"),
-                         (meta["history"], meta["is_active"], meta["effective_to"], meta["superseded_by"],
-                          meta["version"], meta["previous_version_id"]))
-        self.assertEqual("2025-01-01 금액 1", found["content"])
-        self.assertEqual(1, report["adopted"])
-        line = json.loads(backup.getvalue().splitlines()[0])
-        self.assertEqual((True, "OFF-1", None), (line["adopt"], line["_id"], line["before"]["history"]))
+        return hi.import_rule(db, "22271", planned, extract, run_id="r", apply=apply, backup=backup, out=lambda *_: None)
+
+    def test_only_fully_switched_off_unquarantined_documents_are_replaceable(self):
+        self.assertEqual({"OFF": 2}, hi.switched_off_versions(self.db(), "22271"))
+        self.assertEqual({}, hi.switched_off_versions(self.db(quarantine={"reason": "x"}), "22271"))
+
+    def test_preview_counts_rows_to_replace_without_writing(self):
+        db = self.db()
+        report = self.run_rule(db, self.read, apply=False)
+        self.assertEqual((1, 2, 1), (report["replace_docs"], report["replace_rows"], report["rows"]))
+        self.assertEqual(4, len(db["adrule"].find({})))
+
+    def test_apply_backs_up_then_replaces_with_a_new_history_row(self):
+        db, backup = self.db(), io.StringIO()
+        self.run_rule(db, self.read, apply=True, backup=backup)
+        rows = db["adrule"].find({"doc_id": "OFF"})
+        self.assertEqual(["OFF-1"], [r["_id"] for r in rows])                  # 검색 조각은 넣지 않는다
+        meta = rows[0]["metadata"]
+        self.assertEqual((True, False, 2, "A-1"),
+                         (meta["history"], meta["is_active"], meta["version"], meta["previous_version_id"]))
+        self.assertNotIn("is_searchable", rows[0])
+        lines = [json.loads(line) for line in backup.getvalue().splitlines()]
+        self.assertEqual({"old-1", "old-2"}, {line["row"]["_id"] for line in lines if line.get("replaced")})
+        self.assertEqual([0.1], next(line["row"]["embedding"] for line in lines if line.get("replaced")))
+        self.assertTrue(lines[0].get("replaced"))                              # 지우기 전에 백업
+
+    def test_unreadable_version_keeps_the_stored_rows_and_is_retried(self):
+        db = self.db()
+        report = self.run_rule(db, lambda _v: ("failed", []), apply=True, backup=io.StringIO())
+        self.assertEqual(1, len(report["failed"]))
+        self.assertEqual({"OFF": 2}, hi.switched_off_versions(db, "22271"))
 
 
 class ArgsTest(unittest.TestCase):

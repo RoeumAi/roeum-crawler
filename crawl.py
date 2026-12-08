@@ -411,7 +411,7 @@ async def run_single_scraper(
         mode: "full" (전체) 또는 "update" (증분)
     """
     config = get_scraper_config(scraper_type)
-    # 설정의 동시 수는 상한이다(위원회 수집기는 1건씩). CLI --concurrent 는 그 안에서만 늘린다.
+    # 설정의 동시 수는 상한이다(노동위 3건·재심사 1건씩, 요청 간격은 두 수집기가 같이 쓰는 Pacer 가 정한다). CLI --concurrent 는 그 안에서만 늘린다.
     if max_concurrent > config.max_concurrent:
         print(f"ℹ️  {config.display_name}: 동시 처리 {max_concurrent} → {config.max_concurrent} (수집기 설정 상한)")
         max_concurrent = config.max_concurrent

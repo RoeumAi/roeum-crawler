@@ -22,7 +22,7 @@ from scripts.core import provenance as prov
 from scripts.core.config import LAWGO_OC
 from scripts.core.database.section_chunks import save_section_chunks
 from scripts.core.lawgokr_openapi import SERVICE_URL, OpenApiError, ScopeCheckStore, request_json, search
-from scripts.core.run_report import record_failure, retry_detail_fetch, strip_oc
+from scripts.core.run_report import note_queue_wait, record_failure, retry_detail_fetch, strip_oc
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +67,8 @@ TARGETS = {
 
 
 class Pacer:
-    """요청 시작 사이를 최소 간격만큼 띄운다. 여러 스레드가 같이 써도 한 번에 하나씩 지나간다."""
+    """요청 시작 사이를 최소 간격만큼 띄운다. 여러 스레드가 같이 쓰면 **온 순서대로** 한 번에 하나씩 지나간다
+    (잠금만 두면 순서가 보장되지 않아 스레드가 적은 수집기가 계속 밀릴 수 있다)."""
 
     def __init__(self, interval: float, clock: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], None] = time.sleep):
@@ -75,21 +76,34 @@ class Pacer:
         self._clock = clock
         self._sleep = sleep
         self._next = 0.0
-        self._lock = threading.Lock()
+        self._turn = threading.Condition()
+        self._issued = 0   # 나눠 준 번호표
+        self._serving = 0  # 지금 지나갈 번호
 
-    def wait(self) -> None:
-        with self._lock:
+    def wait(self) -> float:
+        """차례와 간격을 기다리고, 기다린 시간(초)을 돌려준다."""
+        started = self._clock()
+        with self._turn:
+            ticket = self._issued
+            self._issued += 1
+            self._turn.wait_for(lambda: self._serving == ticket)
+        try:
             delay = self._next - self._clock()
             if delay > 0:
                 self._sleep(delay)
             self._next = self._clock() + self.interval
+        finally:
+            with self._turn:
+                self._serving += 1
+                self._turn.notify_all()
+        return self._clock() - started
 
 
 _pacer = Pacer(REQUEST_INTERVAL_SECONDS)
 
 
 def paced_get(*args, **kwargs):
-    _pacer.wait()
+    note_queue_wait(_pacer.wait())
     return requests.get(*args, **kwargs)
 
 

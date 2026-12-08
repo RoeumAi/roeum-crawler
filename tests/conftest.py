@@ -7,7 +7,9 @@ def no_lawgokr_api(monkeypatch):
     from scripts.adrule.logic import scraper as adrule_scraper
     from scripts.law.logic import scraper as law_scraper
     monkeypatch.setattr(law_scraper, "fetch_record", lambda target, doc_id: {})
-    monkeypatch.setattr(law_scraper, "fetch_former_titles", lambda law_id, title: [])
+    monkeypatch.setattr(law_scraper, "fetch_former_titles", lambda law_id, title: ([], None))
+    import crawl
+    monkeypatch.setattr(crawl, "recheck_former_titles", lambda config: None)
     monkeypatch.setattr(adrule_scraper, "fetch_record", lambda target, doc_id: {})
     from scripts.core import annex_audit
     real_search = annex_audit.search

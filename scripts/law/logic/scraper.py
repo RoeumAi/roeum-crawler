@@ -16,7 +16,7 @@ from scripts.utils.logger_config import get_logger
 from scripts.core.lawgokr_markup import SUBTITLE_SELECTOR, TITLE_SELECTOR
 from scripts.core.database.unified_repository import UnifiedDocumentRepository
 from scripts.core.identifiers import article_chunk_id
-from scripts.core.law_former_titles import META_KEY as FORMER_TITLES, fetch_former_titles
+from scripts.core.law_former_titles import META_KEY as FORMER_TITLES, NO_LAW_ID, UNCHECKED_KEY, clear_stale, fetch_former_titles
 from scripts.core.law_meta import law_document_meta, unreadable_form_parts
 from scripts.law.logic.version_doc_id import resolve_version_doc_id
 from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_articles_by_number 는 기존 import 경로 유지
@@ -198,7 +198,8 @@ def save_to_file(data, filename):
 
 
 def _article_doc_builder(unified_doc: Dict, base_doc_id: str, law_id: str, dept_code: Optional[str],
-                         document_meta: Optional[Dict] = None, former_titles: Optional[List[str]] = None):
+                         document_meta: Optional[Dict] = None, former_titles: Optional[List[str]] = None,
+                         former_unchecked: Optional[str] = None):
     def build_doc(idx: int, article: Dict, total: int) -> Dict:
         # doc_id는 법령 기본 ID (lsiSeq) 유지, article_number 필드로 조문 구분
         article_doc = {
@@ -230,6 +231,8 @@ def _article_doc_builder(unified_doc: Dict, base_doc_id: str, law_id: str, dept_
 
         if former_titles:  # 제명이 바뀌기 전 이름. 읽는 쪽이 아무 행이나 보므로 모든 행에 둔다
             article_doc["metadata"][FORMER_TITLES] = former_titles
+        if former_unchecked:
+            article_doc["metadata"][UNCHECKED_KEY] = former_unchecked
 
         # 시행예정 여부
         article_doc["metadata"]["is_upcoming"] = unified_doc.get("is_upcoming", False)
@@ -334,40 +337,28 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
                 note_failed_document(f"doc:{base_doc_id}", unified_doc.get("title", ""), LAWGOKR_API_ERROR, detail)
                 annex_failed = 1
 
-        # 옛 이름은 법령ID 로만 물을 수 있다(대체 law_id 는 법령 이름이다). 상세 응답 자체가 없으면(None) 위 별표
-        # 수집이 이미 실패로 남겼다. 법령ID 가 없거나 연혁 목록에 아직 없는 것은 다시 받아도 같을 수 있어 실패가 아니라
-        # 건수로 알리고, 저장된 값은 건드리지 않는다.
-        former_titles = None  # None = 확인 못 함
+        # 옛 이름은 법령ID 로만 물을 수 있다(대체 law_id 는 법령 이름이다). 확인하지 못해도 문서 실패가 아니다: 사유별
+        # 건수로 알리고, 다시 물을 수 있으면(법령ID 있음) 행에 표시를 남겨 다음 실행이 연혁만 확인한다.
+        former_titles, unchecked = None, None  # former_titles None = 확인 못 함(저장된 값은 그대로 둔다)
         if stable_law_id:
-            try:
-                former_titles = fetch_former_titles(stable_law_id, unified_doc.get("title", ""))
-                if former_titles is None:
-                    logger.warning(f"연혁 목록에 없어 옛 이름을 확인하지 못함: doc_id={base_doc_id}")
-                    note_former_unknown()
-            except Exception as e:  # noqa: BLE001 - 본문은 저장하고 문서는 실패로 남겨 다음 실행이 다시 받는다
-                detail = f"법령 연혁(옛 이름) 조회 실패: {e}"
-                logger.error(f"{detail} (doc_id={base_doc_id})")
-                if not annex_failed:
-                    note_reason(LAWGOKR_API_ERROR)
-                    note_failed_document(f"doc:{base_doc_id}", unified_doc.get("title", ""), LAWGOKR_API_ERROR, detail)
-                    annex_failed = 1
-        elif record:
-            logger.warning(f"상세 응답에 법령ID 가 없어 옛 이름을 확인하지 못함: doc_id={base_doc_id}")
-            note_former_unknown()
+            former_titles, unchecked = fetch_former_titles(stable_law_id, unified_doc.get("title", ""))
+        if former_titles is None:
+            reason = unchecked or NO_LAW_ID
+            logger.warning(f"옛 이름을 확인하지 못함({reason}): doc_id={base_doc_id}")
+            note_former_unknown(reason)
 
         # 2. 각 조마다 독립 문서 생성 및 저장
         action = save_articles(
             repo, articles,
-            build_doc=_article_doc_builder(unified_doc, base_doc_id, law_id, dept_code, document_meta, former_titles),
+            build_doc=_article_doc_builder(unified_doc, base_doc_id, law_id, dept_code, document_meta, former_titles, unchecked),
             log_action=_log_action,
             source_url=unified_doc.get("metadata", {}).get("source_url"),
             annex_failed=annex_failed,
             logger=logger,
         )
-        if former_titles == []:  # 연혁이 정정돼 옛 이름이 없어진 판: 남은 값을 지운다
+        if action and former_titles is not None:  # 저장이 끝난 판만: 표시와 낡은 값을 지운다
             try:
-                repo.collection.update_many({"doc_id": base_doc_id, f"metadata.{FORMER_TITLES}": {"$exists": True}},
-                                            {"$unset": {f"metadata.{FORMER_TITLES}": ""}})
+                clear_stale(repo.collection, base_doc_id, former_titles)
             except Exception as e:  # noqa: BLE001 - 저장은 끝났다. 남은 값은 fix:former-titles --clear 가 지운다
                 logger.warning(f"낡은 옛 이름 지우기 실패: doc_id={base_doc_id}: {e}")
         return action

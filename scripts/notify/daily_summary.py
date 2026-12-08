@@ -80,11 +80,21 @@ def describe_scraper(name: str, result: dict | None, under_maintenance: bool = F
     return f"✅ {name}: 변경 없음 (건너뜀 {skipped:,})", "unchanged"
 
 
+FORMER_UNKNOWN_LABELS = {"no_history": "연혁 없음", "title_mismatch": "제목 불일치", "fetch_failed": "조회 실패",
+                         "no_law_id": "법령ID 없음"}
+
+
 def former_title_lines(scrapers: dict) -> list[str]:
-    """옛 법령 이름을 확인하지 못한 문서 줄(실패는 아니다)."""
-    return [f"🏷 {SCRAPERS[key].display_name if key in SCRAPERS else key} 옛 이름 확인 못 함 "
-            f"{_n(result, 'former_unknown'):,}건(법령ID·연혁 없음)"
-            for key, result in scrapers.items() if _n(result, "former_unknown")]
+    """옛 법령 이름을 확인하지 못한 문서 줄(실패는 아니다). 사유별로 나눈다."""
+    lines = []
+    for key, result in scrapers.items():
+        reasons = {k: int(v) for k, v in (result.get("former_unknown") or {}).items() if int(v)}
+        if not reasons:
+            continue
+        name = SCRAPERS[key].display_name if key in SCRAPERS else key
+        parts = " · ".join(f"{FORMER_UNKNOWN_LABELS.get(k, k)} {v:,}" for k, v in sorted(reasons.items()))
+        lines.append(f"🏷 {name} 옛 이름 확인 못 함 {sum(reasons.values()):,}건({parts})")
+    return lines
 
 
 def annex_lines(scrapers: dict) -> list[str]:

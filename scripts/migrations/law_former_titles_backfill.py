@@ -5,7 +5,8 @@
 
 `metadata.former_titles` 한 칸만 `$set` 한다. 본문·해시·임베딩·`metadata.updated_at` 은 건드리지 않는다(재임베딩 없음).
 옛 이름이 없는 행에 이미 값이 있으면 지우지 않고 센다(`kept_without_history`). `--clear` 를 주면 그 칸을 지운다. 연혁 조회가 실패한 법은 건너뛰고 종료코드 1. 연혁 목록에 아직 없는 법(`no_history`)과 제목이 빈 행은
-실패가 아니며 건드리지 않는다.
+실패가 아니며 건드리지 않는다. 제목이 연혁 이름과 맞지 않는 행(`rows_title_mismatch`)도 건드리지 않는다.
+`--law-id` 는 6자리로 맞추고, 저장된 행이 없는 ID 가 있으면 종료코드 1.
 `--apply` 는 바꾸기 전 값을 남길 `--backup <새 파일>` 이 필요하다(줄마다 `_id`·`law_id`·`before`, 칸이 없었으면 null).
 되돌리기: `before` 가 null 이면 그 행의 칸을 지우고, 아니면 `before` 값으로 `$set` 한다.
 
@@ -54,9 +55,12 @@ def run(db, *, law_ids: Optional[set] = None, apply: bool = False, backup=None, 
     documents = stored_rows(collection, law_ids, skipped)
     for value, count in sorted(skipped.items()):
         out(f"  법령ID 아님: law_id={value} ({count}행)")
-    stat = {"laws": len(documents), "rows": sum(len(v) for v in documents.values()), "fetch_failed": 0,
+    not_found = sorted((law_ids or set()) - set(documents))
+    for law_id in not_found:
+        out(f"  경고: 저장된 행이 없는 법령ID: {law_id}")
+    stat = {"law_ids_not_found": len(not_found), "laws": len(documents), "rows": sum(len(v) for v in documents.values()), "fetch_failed": 0,
             "laws_with_former_titles": 0, "laws_to_write": 0, "rows_to_write": 0, "rows_written": 0,
-            "rows_to_clear": 0, "rows_cleared": 0, "kept_without_history": 0, "no_history": 0, "rows_not_law_id": sum(skipped.values())}
+            "rows_to_clear": 0, "rows_cleared": 0, "kept_without_history": 0, "no_history": 0, "rows_title_mismatch": 0, "rows_not_law_id": sum(skipped.values())}
     for law_id, rows in sorted(documents.items()):
         try:
             history = fetch(law_id)
@@ -78,6 +82,10 @@ def run(db, *, law_ids: Optional[set] = None, apply: bool = False, backup=None, 
             if not title.strip():  # 이름을 모르는 행은 무엇이 옛 이름인지 알 수 없다
                 continue
             names = former_titles(history, law_id, title)
+            if names is None:  # 연혁의 어느 이름과도 맞지 않는 제목: 추정하지 않고 값도 건드리지 않는다
+                stat["rows_title_mismatch"] += len(titled)
+                out(f"  제목 불일치: law_id={law_id} {title} ({len(titled)}행)")
+                continue
             stored = [r for r in titled if (r.get("metadata") or {}).get(META_KEY)]
             if not names:
                 if not clear:
@@ -129,7 +137,7 @@ def main(argv=None) -> int:
     from scripts.core.database.mongo_client import get_mongo_db
     backup = open(args.backup, "x", encoding="utf-8") if args.apply else None
     try:
-        stat = run(get_mongo_db(), law_ids=set(args.law_id) or None, apply=args.apply, backup=backup,
+        stat = run(get_mongo_db(), law_ids={law_id.zfill(6) for law_id in args.law_id} or None, apply=args.apply, backup=backup,
                    clear=args.clear)
     finally:
         if backup:
@@ -137,7 +145,7 @@ def main(argv=None) -> int:
     print("\n" + json.dumps(stat, ensure_ascii=False, indent=1))
     if not args.apply:
         print("미리 보기만 했다. 반영하려면 --apply --backup <새 파일>")
-    return 1 if stat["fetch_failed"] else 0
+    return 1 if stat["fetch_failed"] or stat["law_ids_not_found"] else 0
 
 
 if __name__ == "__main__":

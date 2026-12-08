@@ -10,12 +10,12 @@
 - 추출 서버(DOCUMENT_EXTRACTION_URL)가 필요하므로 운영에서는 크롤러 ECS 태스크로 돌린다(docs/manual-tasks.md).
 - "…안 고시"(결정 전 공고)와 자기 시행일에 뒤 발령본으로 바뀐 버전(적용된 날이 없다)은 넣지 않는다.
 - 각 버전에 적용 종료일(effective_to = 다음 버전 시행일 전날)과 다음 버전 doc_id(superseded_by)를 남긴다.
-- 일일 수집이 끈 옛 판본(켜진 행 없음, 연혁 표시 없음, 격리 아님)도 같은 방식으로 원문에서 다시 읽는다. 온전히 읽었을 때만
-  저장된 꺼진 행을 백업한 뒤 새 연혁 행으로 바꾼다(서버는 연혁 표시가 있는 행만 읽는다). 미리 보기에 교체 대상 행 수를 낸다.
-  다른 행의 `previous_version_id` 가 가리키는 옛 행은 같은 칸의 새 행이 그 `_id` 를 이어받는다(이을 행이 없으면 교체하지 않는다).
-- 저장은 연혁 표시를 마지막에 켠다. 중간에 끊긴 판본은 공개되지 않고(`history_pending`) 다음 실행이 다시 넣는다.
+- **기존 행은 지우거나 바꾸지 않고 넣기만 한다.** `adrule` 에 이미 있는 판본(행정규칙ID 나 doc_id 로 찾는다)은 상태와 관계없이
+  건너뛰고, 일일 수집이 꺼 둔 판본은 "이미 있음(꺼진 판본)"으로 알리기만 한다.
+- 저장은 연혁 표시를 마지막에 켠다. 중간에 실패하면 이번에 넣은 행을 되돌린다. 프로세스가 끊겨 남은 행(`history_pending`)은
+  공개되지 않으며 계획에 '중단된 저장'으로 알린다(백업의 _id 를 지우면 다음 실행이 다시 넣는다).
 - 본문이 "별지(N)와 같다"는데 그 번호의 별지가 저장 행에 없는 판본은 넣지 않는다(별지 단위는 저장 경로가 빈 서식으로 보고 뺀다).
-- 그 밖의 기존 행은 연혁 행의 사슬 칸만 바뀔 수 있고, 현행 행은 바꾸지 않는다.
+- 이미 있는 연혁 행은 사슬 칸(`version`·`previous_version_id`)만 바뀔 수 있고, 현행 행은 바꾸지 않는다.
 
 기본은 계획만 출력한다. `--extract` 는 본문까지 읽어 행 수·크기를 보고(쓰기 없음), `--apply --backup <새 파일 | ->` 로 저장한다.
 """
@@ -33,7 +33,7 @@ from datetime import date, datetime, timedelta
 from scripts.core.lawgokr_openapi import search
 from bson import json_util
 
-from scripts.core.adrule_history_chain import STORED_PROJECTION, plan_chain, relink_update, slot_key
+from scripts.core.adrule_history_chain import STORED_PROJECTION, plan_chain, relink_update
 from scripts.core.database.memory_db import MemoryDB
 from scripts.core.lawgokr_stable_id import iso_date
 from scripts.migrations.adrule_history_to_adrule import (
@@ -47,8 +47,11 @@ DETAIL_URL = "https://www.law.go.kr/admRulInfoP.do?admRulSeq={doc_id}"
 TARGET = "adrule"
 HISTORY_SOURCE = "import:adrule-history"
 ANNUAL_SINCE_YEAR = 2015  # 법령 과거 시행본(import:law-history)과 같은 시작 해
-# 본문이 표를 별지로 넘기는 말("별지와 같다"·"별지 제1호와 같다"). "…호 서식과 같다"는 빈 양식이라 해당하지 않는다.
-FORM_REFERENCE = re.compile(r"별지(?:\s*(?:제\s*)?(\d+)\s*호?)?\s*[\])>】」]?\s*[와과]\s*같")
+# 본문이 표를 별지로 넘기는 말("별지와 같다"·"별지 제1호와 같다"). "…호 서식과 같다", "…와 같은 신청서"는 빈 양식을 가리키므로
+# 해당하지 않는다.
+FORM_REFERENCE = re.compile(
+    r"별지(?:\s*(?:제\s*)?(\d+)\s*호?)?\s*[\])>】」]?\s*[와과]\s*같"
+    r"(?![은이][^.,\n]{0,20}?(?:서식|양식|대장|(?:신청|청구|신고|보고|확인|통지|통보|증명|계획|동의|명세|결정|확약|위임)서))")
 # 저장 글 안의 별지 제목 줄("[별지 1]"·"<별지 제1호>"). 본문의 "[별지]와 같다" 는 제목이 아니다.
 FORM_HEADING = re.compile(r"(?m)^\s*[\[<【〔]\s*별지(?:\s*(?:제\s*)?(\d+)\s*호?)?[^\]>】〕\n]{0,10}[\]>】〕](?!\s*[와과]\s*같)")
 FORM_ARTICLE = re.compile(r"^별지\s*(?:제\s*)?(\d+)?")  # 행의 article_number 가 별지인 경우("별지1"·"별지 제1호")
@@ -145,9 +148,30 @@ def history_meta(version: dict) -> dict:
     }
 
 
-def existing_doc_ids(db, adrule_id: str) -> set[str]:
-    """다시 읽지 않을 doc_id: `adrule` 에 있는 것(현행·시행예정·옛 판본, 상태와 관계없이)."""
-    return {str(d) for d in db[TARGET].distinct("doc_id", {"metadata.adrule_id": str(adrule_id)})}
+def stored_versions(db, adrule_id: str, doc_ids) -> dict[str, list[dict]]:
+    """`adrule` 에 이미 있는 판본 {doc_id: 행 metadata}. 행정규칙ID 로도, 연혁의 doc_id 로도 찾는다(행정규칙ID 없이 저장된
+    행이 있어도 같은 판본이 두 벌 되지 않게)."""
+    projection = {"doc_id": 1, **{f"metadata.{k}": 1 for k in ("is_active", "history", "history_pending")}}
+    found: dict = {}
+    for flt in ({"metadata.adrule_id": str(adrule_id)}, {"doc_id": {"$in": sorted(doc_ids)}}):
+        for row in db[TARGET].find(flt, projection):
+            found[row["_id"]] = row
+    docs: dict[str, list[dict]] = {}
+    for row in found.values():
+        docs.setdefault(str(row["doc_id"]), []).append(row.get("metadata") or {})
+    return docs
+
+
+def switched_off(stored: dict[str, list[dict]]) -> list[str]:
+    """일일 수집이 꺼 둔 판본(켜진 행도 연혁 표시도 없음). 알리기만 하고 건드리지 않는다."""
+    return sorted(doc_id for doc_id, metas in stored.items()
+                  if all(m.get("is_active") is False and not m.get("history") and not m.get("history_pending")
+                         for m in metas))
+
+
+def interrupted(stored: dict[str, list[dict]]) -> list[str]:
+    """앞선 저장이 중간에 끊겨 공개되지 않은 채 남은 판본."""
+    return sorted(doc_id for doc_id, metas in stored.items() if any(m.get("history_pending") for m in metas))
 
 
 async def _scrape(version: dict, tmp: str, dept_code: str | None) -> tuple[str, list[dict]]:
@@ -195,18 +219,6 @@ def missing_form_tables(rows: list[dict]) -> list[str]:
     return [f"별지 {n}".strip() for n in sorted(referred) if n not in present and not (n == "" and present)]
 
 
-def switched_off_versions(db, adrule_id: str) -> dict[str, int]:
-    """원문에서 다시 읽어 바꿀 판본 {doc_id: 행 수}: 켜진 행이 없고 격리 기록이 없는 문서 가운데, 일일 수집이 끈 것(연혁 표시
-    없음)과 앞선 저장이 중간에 끊긴 것(`history_pending`)."""
-    docs: dict[str, list[dict]] = {}
-    projection = {"doc_id": 1, **{f"metadata.{k}": 1 for k in ("is_active", "history", "history_pending", "quarantine")}}
-    for row in db[TARGET].find({"metadata.adrule_id": str(adrule_id)}, projection):
-        docs.setdefault(str(row["doc_id"]), []).append(row.get("metadata") or {})
-    return {doc_id: len(metas) for doc_id, metas in docs.items()
-            if all(m.get("is_active") is False and not m.get("quarantine") for m in metas)
-            and (any(m.get("history_pending") for m in metas) or not any(m.get("history") for m in metas))}
-
-
 def _old_row(row: dict, run_id: str) -> dict:
     new = to_adrule_row(row, run_id)
     del new["metadata"]["moved_from"]
@@ -219,66 +231,34 @@ def plan_rows(new_docs: dict[str, list[dict]], stored: list[dict], run_id: str) 
     return plan_chain(stored, [_old_row(row, run_id) for rows in new_docs.values() for row in rows])
 
 
-def _replaced_filter(doc_id: str) -> dict:
-    return {"doc_id": doc_id, "metadata.is_active": False}
-
-
-def inherit_referenced_ids(db, doc_id: str, rows: list[dict]) -> str | None:
-    """바꿀 옛 행 가운데 다른 행의 `previous_version_id` 가 가리키는 것은 같은 칸의 새 행이 `_id` 를 이어받는다.
-
-    일일 수집의 현행 행이 꺼진 행을 앞 판본으로 가리키므로, `_id` 가 사라지면 사슬이 끊긴다. 이을 행이 없으면 그 이유."""
-    old = list(db[TARGET].find(_replaced_filter(doc_id), {"doc_id": 1, "chunk_id": 1, "article_number": 1}))
-    old_ids = [row["_id"] for row in old]
-    pointed = {row["metadata"]["previous_version_id"]
-               for row in db[TARGET].find({"metadata.previous_version_id": {"$in": old_ids}},
-                                          {"metadata.previous_version_id": 1})
-               if row["_id"] not in old_ids}
-    free = {slot_key(row): row for row in rows}
-    for row in old:
-        if row["_id"] not in pointed:
-            continue
-        heir = free.pop(slot_key(row), None)
-        if heir is None:
-            return f"다른 행이 가리키는 옛 행({row.get('chunk_id')})을 이을 새 행이 없어 바꾸지 않음"
-        heir["_id"] = row["_id"]
-    return None
-
-
-def write_version(collection, batch: list[dict], old: list[dict]) -> None:
-    """판본 하나를 저장한다. 연혁 표시(`history`)를 마지막에 켜 중간에 끊긴 판본은 공개되지 않는다.
-    옛 `_id` 를 이어받은 행은 지우지 않고 제자리에서 바꿔, 가리키는 행이 사라지는 순간이 없다."""
+def write_version(collection, batch: list[dict]) -> None:
+    """판본 하나의 행을 넣는다. 연혁 표시(`history`)를 마지막에 켜 중간에 끊긴 판본은 공개되지 않고, 실패하면 이번에 넣은
+    행만 되돌린다."""
     staged = [{**row, "metadata": {**row["metadata"], "history": False, "history_pending": True}} for row in batch]
-    old_ids = [row["_id"] for row in old]
-    for row in staged:
-        if row["_id"] in old_ids:
-            collection.replace_one({"_id": row["_id"]}, row)
-    fresh = [row for row in staged if row["_id"] not in old_ids]
-    if fresh:
-        collection.insert_many(fresh, ordered=False)
-    kept = [row["_id"] for row in staged]
-    stale = [i for i in old_ids if i not in kept]
-    if stale:
-        collection.delete_many({"_id": {"$in": stale}})
-    collection.update_many({"_id": {"$in": kept}},
-                           {"$set": {"metadata.history": True}, "$unset": {"metadata.history_pending": ""}})
+    ids = [row["_id"] for row in staged]
+    try:
+        collection.insert_many(staged, ordered=False)
+        collection.update_many({"_id": {"$in": ids}},
+                               {"$set": {"metadata.history": True}, "$unset": {"metadata.history_pending": ""}})
+    except Exception:
+        try:
+            collection.delete_many({"_id": {"$in": ids}})
+        except Exception as exc:  # noqa: BLE001 - 남은 행은 공개되지 않고 다음 계획에 '중단된 저장'으로 보인다
+            logger.warning(f"넣다 만 행을 되돌리지 못함: {type(exc).__name__}")
+        raise
 
 
 def import_rule(db, adrule_id: str, planned: list[dict], extract, *, run_id: str, apply: bool, backup,
-                out=print, switched_off: dict[str, int] | None = None) -> dict:
+                out=print) -> dict:
     """한 행정규칙의 계획 판본을 `extract(version)` → (상태, 행) 으로 읽어, 온전한 것만 옛 판본 행으로 넣는다.
 
-    일일 수집이 끈 판본이면 저장된 꺼진 행을 백업하고 새 행으로 바꾼다. 계획이 비어도 저장된 연혁의 사슬은 다시 맞춘다
-    (앞선 실행이 중간에 끊긴 경우)."""
-    if switched_off is None:
-        switched_off = switched_off_versions(db, adrule_id)
+    계획이 비어도 저장된 연혁의 사슬은 다시 맞춘다(앞선 실행이 중간에 끊긴 경우)."""
     docs, failed = {}, []
     for version in planned:
         try:
             status, rows = extract(version)
             rows = [dict(r) for r in rows if not r["metadata"].get("search_only")]  # 검색 조각은 연혁에 넣지 않는다
             reason = reject_reason(status, rows, version, adrule_id)
-            if not reason and version["doc_id"] in switched_off:
-                reason = inherit_referenced_ids(db, version["doc_id"], rows)
         except Exception as exc:  # noqa: BLE001 - 그 판본만 실패로 세고 다음 판본을 계속한다
             reason = f"{type(exc).__name__}: {exc}"
         if reason:
@@ -286,39 +266,29 @@ def import_rule(db, adrule_id: str, planned: list[dict], extract, *, run_id: str
             out(f"  실패 {version['doc_id']} 시행 {version['effective']}: {reason}")
             continue
         docs[version["doc_id"]] = rows
-        replacing = f", 꺼진 행 {switched_off[version['doc_id']]}개 교체" if version["doc_id"] in switched_off else ""
         out(f"  읽음 {version['doc_id']} 시행 {version['effective']}~{version['effective_to']} "
-            f"{len(rows)}행 {sum(len(r.get('content') or '') for r in rows):,}자{replacing}")
+            f"{len(rows)}행 {sum(len(r.get('content') or '') for r in rows):,}자")
 
-    stored = [row for row in db[TARGET].find({"metadata.adrule_id": str(adrule_id), "metadata.history": True},
-                                             STORED_PROJECTION)
-              if str(row["doc_id"]) not in docs]  # 다시 넣는 판본의 행은 새 행으로만 센다
+    stored = list(db[TARGET].find({"metadata.adrule_id": str(adrule_id), "metadata.history": True}, STORED_PROJECTION))
     inserts, relink = plan_rows(docs, stored, run_id)
-    replaced = [doc_id for doc_id in docs if doc_id in switched_off]
     report = {"docs": len(docs), "rows": len(inserts), "bytes": sum(row_bytes(r) for r in inserts),
-              "replace_docs": len(replaced), "replace_rows": sum(switched_off[d] for d in replaced),
               "relink": len(relink), "failed": failed, "inserted": 0}
     if not apply:
         return report
 
     def record(entry):
-        # 바꾸는 행을 그대로 되살릴 수 있게 ObjectId·날짜 형을 지키는 확장 JSON 으로 남긴다.
+        # 확장 JSON 으로 남겨 ObjectId 형이 지켜진다(그대로 지우기·되돌리기에 쓴다).
         backup.write(json_util.dumps({"collection": TARGET, **entry}, ensure_ascii=False) + "\n")
         backup.flush()
 
-    for doc_id in docs:
+    for doc_id in docs:  # 계획 순서(시행일 순) — 뒤 판본은 앞 판본만 가리킨다
         batch = [r for r in inserts if str(r["doc_id"]) == doc_id]
-        old = list(db[TARGET].find(_replaced_filter(doc_id))) if doc_id in switched_off else []
-        for row in old:
-            record({"replaced": True, "row": row})
-        old_ids = [row["_id"] for row in old]
         for r in batch:
-            if r["_id"] not in old_ids:
-                record({"_id": str(r["_id"]), "doc_id": r["doc_id"], "chunk_id": r["chunk_id"]})
-        write_version(db[TARGET], batch, old)
+            record({"_id": r["_id"], "doc_id": r["doc_id"], "chunk_id": r["chunk_id"]})
+        write_version(db[TARGET], batch)
         report["inserted"] += len(batch)
     for row, before in relink:
-        record({"relink": True, "_id": str(row["_id"]), "before": before})
+        record({"relink": True, "_id": row["_id"], "before": before})
         db[TARGET].update_one({"_id": row["_id"], "metadata.history": True}, relink_update(row))
     return report
 
@@ -355,8 +325,7 @@ def main(argv=None) -> int:
     backup = None
     if args.apply:
         backup = StdoutBackupWriter() if args.backup == STDOUT_BACKUP else open(args.backup, "x", encoding="utf-8")
-    total = {"rules": 0, "planned": 0, "docs": 0, "rows": 0, "bytes": 0, "inserted": 0,
-             "replace_docs": 0, "replace_rows": 0, "relink": 0}
+    total = {"rules": 0, "planned": 0, "switched_off": 0, "docs": 0, "rows": 0, "bytes": 0, "inserted": 0, "relink": 0}
     failed: list[dict] = []
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -366,10 +335,8 @@ def main(argv=None) -> int:
             for adrule_id, name, queries in targets:
                 try:
                     rows = [row for query in queries for row in search_versions(query)]
-                    # 꺼진 판본(연혁 표시 없음)은 계획에 남겨 다시 읽는다.
-                    existing = existing_doc_ids(db, adrule_id)
-                    switched_off = switched_off_versions(db, adrule_id)
-                    planned = plan_history(rows, adrule_id, existing - set(switched_off), args.since_year)
+                    stored = stored_versions(db, adrule_id, [v["doc_id"] for v in _ordered_versions(rows, adrule_id)])
+                    planned = plan_history(rows, adrule_id, set(stored), args.since_year)
                     if not any(str(r.get("행정규칙ID")) == str(adrule_id) for r in rows):
                         raise ValueError("검색 결과에 이 행정규칙ID 가 없음")
                 except Exception as exc:  # noqa: BLE001 - 그 규칙만 실패로 보고한다
@@ -380,18 +347,20 @@ def main(argv=None) -> int:
                 total["planned"] += len(planned)
                 years = ", ".join(f"{v['effective']}({v['doc_id']})" for v in planned)
                 print(f"[{adrule_id}] {name}: 넣을 과거 버전 {len(planned)}건 — {years or '없음'}")
-                replacing = [v["doc_id"] for v in planned if v["doc_id"] in switched_off]
-                if replacing:
-                    print(f"  교체 대상(꺼진 행): {', '.join(f'{d} {switched_off[d]}행' for d in replacing)}")
+                off = switched_off(stored)
+                if off:
+                    total["switched_off"] += len(off)
+                    print(f"  이미 있음(꺼진 판본 {len(off)}건, 건드리지 않음): {', '.join(off)}")
+                if interrupted(stored):
+                    print(f"  중단된 저장(공개 안 됨, 백업의 _id 를 지우면 다시 넣음): {', '.join(interrupted(stored))}")
                 stale = {d: nxt for d, nxt in same_day_replaced(rows, adrule_id).items()
-                         if d in existing and d not in switched_off}
+                         if d in stored and d not in off}
                 if stale:
                     print("  정리 대상(같은 시행일의 뒤 발령본 있음): " + ", ".join(f"{d}(뒤 {n})" for d, n in stale.items()))
                 if not (args.apply or (args.extract and planned)):
                     continue
                 try:
-                    report = import_rule(db, adrule_id, planned, extract, run_id=run_id, apply=args.apply, backup=backup,
-                                         switched_off=switched_off)
+                    report = import_rule(db, adrule_id, planned, extract, run_id=run_id, apply=args.apply, backup=backup)
                 except Exception as exc:  # noqa: BLE001 - DB 오류는 그 규칙의 실패로 남기고 다음 실행이 사슬을 맞춘다
                     failed.append({"doc_id": adrule_id, "effective": "", "reason": f"{name} 저장 실패: {exc}"})
                     print(failed[-1]["reason"])

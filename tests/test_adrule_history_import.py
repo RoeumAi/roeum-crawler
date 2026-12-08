@@ -238,15 +238,11 @@ def hist_row(doc_id, **meta):
 
 
 class RetryAndPublishTest(unittest.TestCase):
-    """추출에 실패한 과거 버전은 꺼 두어 공개되지 않고, 다음 실행에서 다시 넣는다(리뷰 지적 반영)."""
+    """`fix:adrule-attachment-body` 의 `adrule_history` 확정: 일부만 읽은 버전은 꺼 두어 공개되지 않는다."""
 
     def db(self, history):
         return {"adrule": FakeHistoryCollection([hist_row("2100000262710")]),
                 "adrule_history": FakeHistoryCollection(history)}
-
-    def test_only_versions_already_in_adrule_are_skipped(self):
-        db = self.db([hist_row("A"), hist_row("B", is_active=False)])
-        self.assertEqual({"2100000262710"}, hi.existing_doc_ids(db, "2002374"))
 
     def test_incomplete_save_is_deactivated_and_reported(self):
         db = self.db([hist_row("A", save_incomplete=True), hist_row("A")])

@@ -5,6 +5,8 @@ import unittest
 from argparse import Namespace
 from unittest.mock import patch
 
+from bson import ObjectId, json_util
+
 from scripts.adrule import history_import as hi
 from scripts.adrule.logic import scraper
 from scripts.adrule.logic.scraper import SaveTarget
@@ -146,7 +148,7 @@ class ApplyTest(unittest.TestCase):
 
     def test_second_run_skips_stored_versions(self):
         db, _, _ = self.run_rule(True, self.RESULTS)
-        self.assertEqual({"NOW", "A"}, hi.existing_doc_ids(db, "22271"))
+        self.assertEqual({"NOW", "A"}, set(hi.stored_versions(db, "22271", ["A", "B"])))
 
 
 class SameDayTest(unittest.TestCase):
@@ -171,6 +173,9 @@ class FormTableTest(unittest.TestCase):
         ("가는 별지 1과 같고, 나는 별지 2와 같다.", [("", "[별지 1]\n표", False)], ["별지 2"]),
         ("[별지]와 같다.", [], ["별지"]),
         ("신청서는 별지 제1호 서식과 같다.", [], []),
+        ("별지 제1호와 같은 신청서를 제출하여야 한다.", [], []),
+        ("별지 제2호와 같이 지급대장을 갖추어 둔다.", [], []),
+        ("요율은 별지 1과 같으며, 신청서는 따로 정한다.", [], ["별지 1"]),
         ("요율은 별지 제1호와 같다.", [("", "[별지]\n광업 57", False)], []),
         ("요율은 별지 2와 같다.", [("", "[별지]\n광업 57", False)], ["별지 2"]),
         ("요율은 별지 1과 같다.", [("별지 제1호", "광업 57", True)], []),
@@ -280,84 +285,47 @@ class MainTest(unittest.TestCase):
         self.assertIn("저장 실패: down", out)
 
 
-def switched_off(doc_id, effective, **meta):
-    r = saved_rows(doc_id, effective)[0]
-    del r["metadata"]["history"]
-    r["metadata"].update({"is_active": False, **meta})
-    return r
+class InsertOnlyTest(unittest.TestCase):
+    """기존 행은 지우거나 바꾸지 않는다. 이미 있는 판본은 건너뛴다."""
 
-
-class ReplaceSwitchedOffTest(unittest.TestCase):
-    """일일 수집이 끈 판본은 원문에서 다시 읽어, 저장된 꺼진 행을 백업한 뒤 새 연혁 행으로 바꾼다."""
-
-    def db(self, **meta):
+    def db(self):
         db = MemoryDB()
-        current = saved_rows("NOW", "2026-01-01")[0]
-        del current["metadata"]["history"]
-        old = {**switched_off("OFF", "2025-01-01", **meta), "_id": "old-1", "embedding": [0.1]}
-        older = {**switched_off("OFF", "2025-01-01"), "_id": "old-2", "chunk_id": "gone"}
-        db["adrule"].insert_many([current, old, older, stored("A", "2024-01-01", 1, None)])
+        off = saved_rows("OFF", "2025-01-01")[0]
+        del off["metadata"]["history"]
+        off["metadata"]["is_active"] = False
+        no_rule_id = saved_rows("NOID", "2024-01-01", adrule_id=None)[0]
+        del no_rule_id["metadata"]["history"]
+        db["adrule"].insert_many([off, no_rule_id])
         return db
 
-    def read(self, _version):
-        part = {**saved_rows("OFF", "2025-01-01")[0], "_id": "part", "chunk_id": "part"}
-        part["metadata"]["search_only"] = True
-        return "success", [saved_rows("OFF", "2025-01-01")[0], part]
+    def test_stored_versions_are_found_by_rule_id_or_doc_id(self):
+        stored = hi.stored_versions(self.db(), "22271", ["NOID", "OFF", "NEW"])
+        self.assertEqual({"OFF", "NOID"}, set(stored))
+        self.assertEqual(["OFF"], hi.switched_off({"OFF": stored["OFF"]}))
 
-    def run_rule(self, db, extract, apply, backup=None):
-        planned = [version("OFF", "2025-01-01", "2025-12-31", "NOW")]
-        return hi.import_rule(db, "22271", planned, extract, run_id="r", apply=apply, backup=backup, out=lambda *_: None)
-
-    def test_only_fully_switched_off_unquarantined_documents_are_replaceable(self):
-        self.assertEqual({"OFF": 2}, hi.switched_off_versions(self.db(), "22271"))
-        self.assertEqual({}, hi.switched_off_versions(self.db(quarantine={"reason": "x"}), "22271"))
-
-    def test_preview_counts_rows_to_replace_without_writing(self):
+    def test_main_skips_and_reports_switched_off_versions(self):
         db = self.db()
-        report = self.run_rule(db, self.read, apply=False)
-        self.assertEqual((1, 2, 1), (report["replace_docs"], report["replace_rows"], report["rows"]))
-        self.assertEqual(4, len(db["adrule"].find({})))
+        before = json.dumps(db["adrule"].find({}), sort_keys=True)
+        found = [row("OFF", "고시", "20241201", "20250101", "1", adrule_id="22271"),
+                 row("NOW", "고시", "20251201", "20260101", "2", adrule_id="22271")]
+        with patch.object(hi, "search_versions", return_value=found), \
+             patch("scripts.core.database.mongo_client.get_mongo_db", return_value=db), \
+             patch.object(hi, "_scrape", side_effect=AssertionError("다시 읽지 않는다")), \
+             patch("sys.stdout", io.StringIO()) as out:
+            code = hi.main(["--adrule-id", "22271", "--query", "q", "--apply", "--backup", "-"])
+        self.assertEqual(0, code)
+        self.assertIn("이미 있음(꺼진 판본 1건, 건드리지 않음): OFF", out.getvalue())
+        self.assertEqual(before, json.dumps(db["adrule"].find({}), sort_keys=True))
 
-    def test_apply_backs_up_then_replaces_with_a_new_history_row(self):
-        db, backup = self.db(), io.StringIO()
-        self.run_rule(db, self.read, apply=True, backup=backup)
-        rows = db["adrule"].find({"doc_id": "OFF"})
-        self.assertEqual(["OFF-1"], [r["_id"] for r in rows])                  # 검색 조각은 넣지 않는다
-        meta = rows[0]["metadata"]
-        self.assertEqual((True, False, 2, "A-1"),
-                         (meta["history"], meta["is_active"], meta["version"], meta["previous_version_id"]))
-        self.assertNotIn("is_searchable", rows[0])
-        lines = [json.loads(line) for line in backup.getvalue().splitlines()]
-        self.assertEqual({"old-1", "old-2"}, {line["row"]["_id"] for line in lines if line.get("replaced")})
-        self.assertEqual([0.1], next(line["row"]["embedding"] for line in lines if line.get("replaced")))
-        self.assertTrue(lines[0].get("replaced"))                              # 지우기 전에 백업
-
-    def pointing_current_row(self, db, target="old-1"):
-        db["adrule"].find_one({"doc_id": "NOW"})["metadata"]["previous_version_id"] = target
-
-    def test_row_pointed_at_by_the_current_row_keeps_its_id(self):
-        db = self.db()
-        db["adrule"].find_one({"_id": "old-1"})["chunk_id"] = "adrule:OFF:article:1"
-        self.pointing_current_row(db)
-        self.run_rule(db, self.read, apply=True, backup=io.StringIO())
-        self.assertEqual(["old-1"], [r["_id"] for r in db["adrule"].find({"doc_id": "OFF"})])
-        self.assertTrue(db["adrule"].find_one({"_id": "old-1"})["metadata"]["history"])
-
-    def test_version_is_not_replaced_when_a_pointed_row_has_no_heir(self):
-        db = self.db()
-        self.pointing_current_row(db, "old-2")                                 # chunk_id "gone": 새 행에 같은 칸이 없다
-        report = self.run_rule(db, self.read, apply=True, backup=io.StringIO())
-        self.assertIn("이을 새 행이 없어", report["failed"][0]["reason"])
-        self.assertEqual({"OFF": 2}, hi.switched_off_versions(db, "22271"))
-
-    def test_interrupted_save_is_not_published_and_is_redone(self):
-        db = MemoryDB()
+    def run_import(self, db, backup=None):
         rows = saved_rows("A", "2024-01-01", n=2)
-        planned = [version("A", "2024-01-01")]
+        for r in rows:
+            r["_id"] = ObjectId()
+        return hi.import_rule(db, "22271", [version("A", "2024-01-01")], lambda _v: ("success", rows), run_id="r",
+                              apply=True, backup=backup or io.StringIO(), out=lambda *_: None)
 
-        def run():
-            return hi.import_rule(db, "22271", planned, lambda _v: ("success", rows), run_id="r", apply=True,
-                                  backup=io.StringIO(), out=lambda *_: None)
+    def test_failed_insert_removes_only_this_runs_rows(self):
+        db = self.db()
 
         def half(docs, ordered=True):
             db["adrule"].insert_one(docs[0])
@@ -365,21 +333,23 @@ class ReplaceSwitchedOffTest(unittest.TestCase):
 
         db["adrule"].insert_many = half
         with self.assertRaises(RuntimeError):
-            run()
-        self.assertEqual([], db["adrule"].find({"metadata.history": True}))
-        self.assertEqual({"A": 1}, hi.switched_off_versions(db, "22271"))
-        del db["adrule"].insert_many
-        run()
-        published = db["adrule"].find({"metadata.history": True})
-        self.assertEqual(2, len(published))
-        self.assertTrue(all("history_pending" not in r["metadata"] for r in published))
-        self.assertEqual({}, hi.switched_off_versions(db, "22271"))
+            self.run_import(db)
+        self.assertEqual({"OFF", "NOID"}, {r["doc_id"] for r in db["adrule"].find({})})
 
-    def test_unreadable_version_keeps_the_stored_rows_and_is_retried(self):
+    def test_rows_left_by_a_killed_run_are_unpublished_and_reported(self):
         db = self.db()
-        report = self.run_rule(db, lambda _v: ("failed", []), apply=True, backup=io.StringIO())
-        self.assertEqual(1, len(report["failed"]))
-        self.assertEqual({"OFF": 2}, hi.switched_off_versions(db, "22271"))
+        db["adrule"].update_many = db["adrule"].delete_many = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x"))
+        with self.assertRaises(RuntimeError):
+            self.run_import(db)
+        self.assertEqual([], db["adrule"].find({"metadata.history": True}))
+        self.assertEqual(["A"], hi.interrupted(hi.stored_versions(db, "22271", ["A"])))
+
+    def test_backup_keeps_the_id_type(self):
+        db, backup = self.db(), io.StringIO()
+        self.run_import(db, backup)
+        ids = [json_util.loads(line)["_id"] for line in backup.getvalue().splitlines()]
+        self.assertEqual(2, db["adrule"].find({"_id": {"$in": ids}}).__len__())
+        self.assertTrue(all(isinstance(i, ObjectId) for i in ids))
 
 
 class ArgsTest(unittest.TestCase):

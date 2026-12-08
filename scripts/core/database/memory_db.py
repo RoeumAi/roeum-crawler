@@ -70,11 +70,6 @@ class MemoryCollection:
     def delete_many(self, flt: dict) -> None:
         self.docs = [d for d in self.docs if not _matches(d, flt)]
 
-    def replace_one(self, flt: dict, doc: dict) -> None:
-        found = self.find_one(flt)
-        if found is not None:
-            self.docs[self.docs.index(found)] = doc
-
     def distinct(self, field: str, flt=None) -> list:
         return sorted({_get(d, field) for d in self.find(flt)}, key=str)
 

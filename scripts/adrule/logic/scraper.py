@@ -33,8 +33,8 @@ logger = get_logger(__name__, scraper_type='adrule')
 class SaveTarget:
     """저장 대상. 일일 수집은 기본값(운영 adrule)이고, 과거 버전 넣기(history_import)는 메모리 DB 와 표시 값을 넘긴다.
 
-    collection: 저장할 컬렉션. adrule 에 과거 버전을 넣으면 매일 현행 판정(refresh_current_status_flow)이
-        같은 행정규칙ID 의 옛 버전을 끈다.
+    collection: 저장할 컬렉션. 과거 버전 넣기는 메모리 DB 의 adrule 에 받은 뒤, 온전한 판본만 연혁 행(꺼진 행)으로
+        직접 넣는다 — 매일 현행 판정은 켜진 행만 읽는다.
     extra_meta: metadata 에 더할 값(과거 버전의 적용 종료일 등)
     replace_rows: 저장에 성공하면 이번에 쓰지 않은 그 문서의 활성 행을 끈다. 이미 저장된 문서를 본문 출처가 바뀐 채
         다시 넣을 때(fix:adrule-attachment-body) 쓴다 — 조문 나눔이 달라지면 옛 행이 활성으로 남기 때문이다.

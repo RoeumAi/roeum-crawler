@@ -23,6 +23,7 @@ import uuid
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
+from bson import json_util
 from typing import Dict, Iterable, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -153,14 +154,14 @@ def run(args, db, out=print) -> dict:
         for start in range(0, len(new_rows), BATCH):
             batch = new_rows[start:start + BATCH]
             for row in batch:
-                backup.write(json.dumps({"collection": TARGET, "_id": str(row["_id"]), "doc_id": row["doc_id"],
+                backup.write(json_util.dumps({"collection": TARGET, "_id": row["_id"], "doc_id": row["doc_id"],
                                          "chunk_id": row["chunk_id"]}, ensure_ascii=False) + "\n")
             backup.flush()
             target.insert_many(batch, ordered=False)
             inserted += len(batch)
         for row, before in relink:   # 저장된 연혁 행 중 사슬이 달라진 것만 사슬 칸을 고친다(현행 adrule 행은 건드리지 않는다)
-            backup.write(json.dumps({"collection": TARGET, "relink": True, "_id": str(row["_id"]), "before": before},
-                                    ensure_ascii=False, default=str) + "\n")
+            backup.write(json_util.dumps({"collection": TARGET, "relink": True, "_id": row["_id"], "before": before},
+                                    ensure_ascii=False) + "\n")
             backup.flush()
             target.update_one({"_id": row["_id"], "metadata.history": True}, relink_update(row))
     finally:

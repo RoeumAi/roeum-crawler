@@ -276,6 +276,18 @@ class TestAudit:
         assert sorted(row["metadata"]["article_index"] for row in active) == [1, 2, 3, 4, 5]
         assert {row["metadata"]["total_articles"] for row in active} == {5}
 
+    def test_broken_unit_is_a_failure_even_when_nothing_readable_is_missing(self, db, monkeypatch):
+        save_law(monkeypatch, url=UPCOMING_URL, upcoming=True, effective="2099-12-31")
+        record = {"법령": {"기본정보": {"법령ID": "000100"}, "별표": {"별표단위": ["깨짐"]}}}
+        report, failed = self.audit(db, [item(UPCOMING_URL, upcoming=True)], OTHER_LISTED, fetch=lambda t, d: record)
+        assert failed == ["law:annex:doc:100-20991231"]
+        assert (report.annex_counts["failed"], report.annex_counts["unmatched"]) == (1, 0)
+
+    def test_list_row_without_document_number_is_a_failure(self):
+        report = start_run_report("law")
+        assert annex_audit.listed_annexes([{"별표번호": "000100", "별표종류": "별표"}]) == {}
+        assert report.annex_counts["list_row_unreadable"] == 1 and "law:annex-list:row" in report.annex_failures
+
     def test_out_of_time_upcoming_versions_are_not_fetched(self, db, monkeypatch):
         save_law(monkeypatch, url=UPCOMING_URL, upcoming=True, effective="2099-12-31")
         report, failed = self.audit(db, [item(UPCOMING_URL, upcoming=True)], OTHER_LISTED, time_limit_seconds=0)
@@ -322,7 +334,7 @@ class TestAudit:
         items, listed = many(2)
         def fetch(target, doc_id):
             if doc_id == "100":
-                raise RuntimeError("깨짐")
+                return {"법령": {"별표": {"별표단위": ["깨짐"]}}}
             return law_record(1)
 
         report, failed = self.audit(db, items, listed, fetch=fetch)

@@ -198,3 +198,12 @@ def test_restore_output_is_markdown_of_blocks():
     content, blocks = broken_pdf()
     result = box.restore_broken_table(content[:1500], blocks, LAYOUT)
     assert result.content == blocks_markdown(result.blocks)
+
+
+def test_preview_exits_1_when_a_response_cannot_be_read(monkeypatch):
+    totals = dict.fromkeys(("documents", "missing_documents", "missing", "restore", "held", "errors"), 0)
+    monkeypatch.setattr("scripts.core.database.mongo_client.get_mongo_db", lambda: None)
+    monkeypatch.setattr(backfill, "run", lambda *a, **k: totals)
+    assert backfill.main([]) == 0
+    totals["errors"] = 1
+    assert backfill.main([]) == 1

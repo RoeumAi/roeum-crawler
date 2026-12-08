@@ -9,7 +9,8 @@
 (`law_meta.removable_keys`: 약칭·조문 시행일·서식)만 지운다. 미리 보기의 `unset_keys`(지울 수 있는 칸)·`kept_keys`(근거가
 없어 두는 칸)와 '지울 칸' 줄로 먼저 확인한다.
 되돌리려면 대표 행에서 일곱 칸을 지우고 다시 채운다(원본 응답에서 만든 값이라 따로 백업하지 않는다).
-한 문서의 해석·쓰기 실패는 `parse_failed`·`write_failed` 로 세고 다음 문서를 계속한다(종료코드 1).
+한 문서의 해석·쓰기 실패는 `parse_failed`·`write_failed` 로 세고 다음 문서를 계속한다. 응답의 일부를 읽지 못한 문서도
+`parse_failed` 이고 쓰지 않는다. 조회 실패·본체 없음·MST 없음까지 하나라도 있으면 종료코드 1.
 
     python3 manual.py fix:law-meta                       # 미리 보기(운영 DB 읽기만 + 상세 API 호출)
     python3 manual.py fix:law-meta --samples 3           # 표본 diff 를 더 보기
@@ -30,10 +31,12 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from scripts.core.law_meta import META_KEYS, law_document_meta, removable_keys  # noqa: E402
+from scripts.core.law_meta import META_KEYS, law_document_meta, removable_keys, unreadable_meta_parts  # noqa: E402
 from scripts.core.lawgokr_stable_id import fetch_record  # noqa: E402
 
 REQUEST_INTERVAL_SECONDS = 1.2
+# 하나라도 있으면 종료코드 1(그 문서는 채우지 못했다)
+FAILURE_KEYS = ("fetch_failed", "no_law_body", "no_representative", "no_mst", "parse_failed", "write_failed")
 UNSET_LINES = 20  # '지울 칸' 줄은 앞에서 이만큼만(전체 건수는 unset_keys)
 PROJECTION = {"doc_id": 1, "article_number": 1, "metadata.article_index": 1, "metadata.source_url": 1,
               "metadata.effective": 1, "metadata.is_upcoming": 1, **{f"metadata.{k}": 1 for k in META_KEYS}}
@@ -109,6 +112,9 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
             out(f"  조회 실패: {doc_id} (MST {mst})")
             continue
         try:
+            problems = unreadable_meta_parts(record)
+            if problems:  # 일부만 읽은 값으로 저장된 칸을 덮지 않는다
+                raise ValueError("; ".join(problems))
             wanted = law_document_meta(record)
         except Exception as exc:  # 한 문서의 이상한 응답 때문에 전체를 멈추지 않는다
             stat["parse_failed"] += 1
@@ -184,7 +190,7 @@ def main(argv=None) -> int:
     print("\n" + json.dumps(stat, ensure_ascii=False, indent=1))
     if not args.apply:
         print("미리 보기만 했다. 반영하려면 --apply")
-    return 1 if stat["fetch_failed"] or stat["parse_failed"] or stat["write_failed"] else 0
+    return 1 if any(stat[key] for key in FAILURE_KEYS) else 0
 
 
 if __name__ == "__main__":

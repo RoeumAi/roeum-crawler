@@ -2,8 +2,10 @@
 import unittest
 
 from scripts.core.database.source_versioning import sha256_content
-from scripts.core.lawgokr_annex import annexes_from_units, law_annexes
+from scripts.core.lawgokr_annex import annexes_from_units, law_annexes, unreadable_annexes
+from scripts.core.run_report import start_run_report
 from scripts.core.law_meta import (
+    unreadable_meta_parts,
     law_document_meta, parse_article_effective_dates, parse_deleted_articles, parse_addenda, parse_forms, _lines,
 )
 from scripts.law.logic.scraper import _article_doc_builder
@@ -126,7 +128,7 @@ class SaveIntegrationTest(unittest.TestCase):
         self.assertEqual(saved[0]["metadata"]["deleted_articles"], [{"article_number": "3", "deleted_on": "2001-02-03"}])
         self.assertNotIn("deleted_articles", saved[1]["metadata"])
 
-    def test_meta_parse_failure_does_not_block_save(self):
+    def test_meta_parse_failure_saves_rows_but_fails_the_document(self):
         from unittest.mock import Mock, patch
         from scripts.law.logic import scraper as law_scraper
         repo = Mock()
@@ -141,7 +143,31 @@ class SaveIntegrationTest(unittest.TestCase):
              patch.object(law_scraper, "fetch_record", return_value={"법령": {}}), \
              patch.object(law_scraper, "law_document_meta", side_effect=ValueError("boom")), \
              patch.object(law_scraper, "collect_annex_articles", return_value=([], 0)):
-            self.assertEqual(law_scraper.save_to_mongodb(doc), "new_version")
+            report = start_run_report("law")
+            self.assertEqual(law_scraper.save_to_mongodb(doc), "")
+        repo.upsert_with_change_detection.assert_called_once()
+        repo.mark_save_complete.assert_called_once_with("https://example.invalid", complete=False)
+        self.assertIn("boom", report.document_details["law:doc:law-1"]["detail"])
+
+    def test_unreadable_form_unit_fails_the_document(self):
+        from unittest.mock import Mock, patch
+        from scripts.law.logic import scraper as law_scraper
+        repo = Mock()
+        repo.collection.find_one.return_value = None
+        repo.collection.find.return_value = []
+        repo.upsert_with_change_detection.side_effect = lambda doc: (
+            doc["doc_id"], {"action": "insert", "version": 1, "changed_fields": []})
+        doc = {"doc_id": "law-1", "title": "t", "sub_title": "", "content": "[제1조(목적)]\n가",
+               "metadata": {"source_url": "https://example.invalid"}}
+        record = {"법령": {"별표": {"별표단위": [form("0001", "서식"), "깨짐"]}}}
+        with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \
+             patch.object(law_scraper, "UnifiedDocumentRepository", return_value=repo), \
+             patch.object(law_scraper, "fetch_record", return_value=record), \
+             patch.object(law_scraper, "collect_annex_articles", return_value=([], 0)):
+            report = start_run_report("law")
+            self.assertEqual(law_scraper.save_to_mongodb(doc), "")
+        self.assertEqual(len(repo.upsert_with_change_detection.call_args.args[0]["metadata"]["forms"]), 1)
+        self.assertIn("읽을 수 없는 원소 1개", report.document_details["law:doc:law-1"]["detail"])
 
 
 def form(number, title, branch="00", kind="서식", **extra):
@@ -189,16 +215,48 @@ class FormsTest(unittest.TestCase):
                       "삭제 ［２０１７．６．２８．］", "삭제 &lt;'17. 6. 28.&gt;"):
             self.assertTrue(parse_forms(form("0001", title))[0].get("deleted"), title)
 
+    def test_deleted_marker_followed_by_bracketed_notes(self):
+        # 실제 응답의 꼴(2026-12-08 법령·행정규칙·연혁): '삭제', '<삭제>', '삭제 <날짜>', '삭제(날짜)'
+        for title in ("<삭제>", "삭제(99.8.28)", "삭제 &lt;개정 2017.6.28&gt;", "삭제 &lt;2017. 6. 28. 제123호&gt;",
+                      "삭제 〈개정 2017.6.28〉 &lt;2018.1.1&gt;", "삭제 [본조 삭제]"):
+            self.assertTrue(parse_forms(form("0001", title))[0].get("deleted"), title)
+        for title in ("삭제 요청서(근로자용)", "(개정) 삭제 신청서", "&lt;삭제&gt; 신청서"):
+            self.assertNotIn("deleted", parse_forms(form("0001", title))[0], title)
+
+    def test_annex_without_file_and_text_and_unreadable_attachment(self):
+        empty = {"법령": {"별표": {"별표단위": [form("0003", "표", kind="별표")]}}}
+        empty["법령"]["별표"]["별표단위"][0].pop("별표서식PDF파일링크", None)
+        empty["법령"]["별표"]["별표단위"][0].pop("별표서식파일링크", None)
+        self.assertEqual(unreadable_annexes("law", empty), ["별표 0003 에 파일 링크도 본문도 없음"])
+        files = {"첨부파일링크": ["http://x/a", "http://x/b"], "첨부파일명": ["[별표 1] 기준.zip", "고시 본문.zip"]}
+        self.assertEqual(unreadable_annexes("adrule", {"AdmRulService": {"첨부파일": files}}),
+                         ["읽을 수 없는 형식의 별표 첨부: [별표 1] 기준.zip"])
+        files = {"첨부파일링크": "http://x/a", "첨부파일명": ["[별표 1] 기준.hwp", "[별표 1] 기준.zip"]}
+        self.assertEqual(unreadable_annexes("adrule", {"AdmRulService": {"첨부파일": files}}),
+                         ["첨부파일의 링크 수와 이름 수가 다름"])
+
     def test_unreadable_elements_are_skipped_by_both_readers(self):
         units = ["깨짐", None, 3, form("0001", "표", kind="별표", 별표내용="| 표 |"),
                  form("0002", "서식", 별표서식PDF파일링크=[{"content": "/x"}, 5, "/LSW/a"])]
-        with self.assertLogs("scripts.core.lawgokr_annex", "WARNING"):
-            self.assertEqual([a.article_number for a in annexes_from_units(units)], ["별표1"])
+        self.assertEqual([a.article_number for a in annexes_from_units(units)], ["별표1"])
+        record = {"법령": {"별표": {"별표단위": units}}}
+        self.assertEqual(unreadable_annexes("law", record), ["별표단위 중 읽을 수 없는 원소 3개"])
+        self.assertEqual(unreadable_meta_parts(record), [
+            "별표단위 중 읽을 수 없는 원소 3개", "서식 0002 의 별표서식PDF파일링크 값을 읽을 수 없음"])
         self.assertEqual(parse_forms(units), [{"number": "2", "title": "서식", "pdf_url": "https://www.law.go.kr/LSW/a"}])
         for block in ("글", ["글"], None):  # 별표 덩어리 모양이 달라도 두 쪽 모두 없는 것으로 본다
             record = {"법령": {"별표": block}}
             self.assertEqual(law_annexes(record), [])
             self.assertNotIn("forms", law_document_meta(record))
+            self.assertEqual(bool(unreadable_annexes("law", record)), block is not None)
+            self.assertEqual(bool(unreadable_meta_parts(record)), block is not None)
+
+    def test_unreadable_meta_blocks_and_missing_body(self):
+        record = {"법령": {"부칙": {"부칙단위": ["깨짐"]}, "기본정보": {"연락부서": {"부서단위": [1]}}, "조문": "깨짐"}}
+        self.assertEqual(len(unreadable_meta_parts(record)), 3)
+        self.assertEqual(unreadable_meta_parts({"Law": {}}), [])  # 본체 없음은 부르는 쪽이 따로 센다
+        self.assertEqual(unreadable_annexes("adrule", {"Law": {}}), ["상세 응답에 AdmRulService 본체가 없음"])
+        self.assertEqual(unreadable_annexes("law", None), [])
 
     def test_every_non_annex_kind_is_a_form_and_annexes_get_the_rest(self):
         units = [form("0001", "서식", kind="서식 "), form("0000", "관계 서식집", kind="부록"), form("0002", "별지", kind="별지"),
@@ -450,6 +508,16 @@ class BackfillTest(unittest.TestCase):
     def test_doc_id_filter(self):
         self.run_tool(doc_ids={"222"})
         self.assertEqual(self.calls, [("law", "222")])
+
+
+class BackfillExitCodeTest(unittest.TestCase):
+    def test_every_unfilled_document_makes_exit_1(self):
+        from unittest.mock import patch
+        for key in ("", *tool.FAILURE_KEYS):
+            stat = {name: int(name == key) for name in tool.FAILURE_KEYS}
+            with patch.object(tool, "run", return_value=stat), \
+                 patch("scripts.core.database.mongo_client.get_mongo_db"):
+                self.assertEqual(tool.main([]), int(bool(key)), key)
 
 
 if __name__ == "__main__":

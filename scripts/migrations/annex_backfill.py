@@ -27,7 +27,7 @@ from scripts.core.annex_audit import (  # noqa: E402
 )
 from scripts.core.annex_box_table import HELD, RESTORED, TableRestore, restore_broken_table  # noqa: E402
 from scripts.core.annex_restore import apply_restore, restored_rows  # noqa: E402
-from scripts.core.lawgokr_annex import record_reference_text  # noqa: E402
+from scripts.core.lawgokr_annex import record_reference_text, unreadable_annexes  # noqa: E402
 from scripts.core.lawgokr_stable_id import fetch_record  # noqa: E402
 from scripts.core.run_report import start_run_report  # noqa: E402
 
@@ -71,6 +71,7 @@ def plan_document(collection, kind, document, record: Optional[dict], only: str)
     if record is None:
         plan.error = "상세 API 조회 실패"
         return plan
+    plan.error = "; ".join(unreadable_annexes(kind.collection, record))  # 읽을 수 있는 것은 이어서 본다
     annexes = kind.annexes(record)
     stored = document.annex_numbers
     if only in ("all", "missing"):
@@ -205,10 +206,10 @@ def main(argv=None) -> int:
     totals = run(get_mongo_db(), args.collections, only=args.only, doc_ids=set(args.doc_id) or None,
                  apply=args.apply, backup=args.backup)
     print(f"\n문서 {totals['documents']:,}건 확인 · 빠진 별표 {totals['missing']}개(문서 {totals['missing_documents']}건) · "
-          f"표 복원 {totals['restore']}개 · 복원 보류 {totals['held']}개 · 상세 조회 실패 {totals['errors']}건")
+          f"표 복원 {totals['restore']}개 · 복원 보류 {totals['held']}개 · 상세 조회·읽기 실패 {totals['errors']}건")
     if not args.apply:
         print("미리 보기만 했다. 반영하려면 --apply")
-        return 0
+        return 1 if totals["errors"] else 0
     print(f"반영: 별표 채움 {totals['filled']}개 · 표 복원 {totals['restored']}개 · 실패 {totals['failed']}건")
     if totals["filled"] or totals["restored"]:
         # 공개 법률 페이지를 다시 만들라는 신호(일일 실행과 같은 경로). 토큰이 없으면 건너뛴다고 출력한다.

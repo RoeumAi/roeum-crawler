@@ -35,7 +35,7 @@ EMBED_FIELDS_BYTES = 250   # embedding_hash·embed_recipe·embedding_updated_at�
 def resolve_laws(names: List[str], get=None, out=print) -> List[dict]:
     """이름 → 법령ID. 이름이 정확히 같은 현행 법령 하나만 인정한다."""
     laws = []
-    for name in names:
+    for name in names:  # 못 정한 이름은 run 이 실패로 센다
         rows = list(search("eflaw", {"query": name, "nw": "3", "org": lh.DEPT_CODE}, row_keys=("law",), get=get))
         law_id = lh.pick_law_id(rows, name)
         if not law_id:
@@ -116,6 +116,10 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
     run_id = args.run_id
     previous: Dict[str, dict] = {}
     plan = {"law": law, "list_stats": list_stats, "versions": [], "failed": []}
+    if not list_stats["listed"]:
+        plan["failed"].append("연혁 목록에 이 법령 행이 없음")
+    if list_stats["unreadable_rows"]:
+        plan["failed"].append(f"연혁 목록에서 시행일·일련번호를 읽지 못한 행 {list_stats['unreadable_rows']}개")
     # 겹침을 먼저 모두 확인한다. 뒤 시행본이 다른 doc_id 로 이미 있으면 앞 시행본의 superseded_by 는 그 실제 doc_id 를 가리켜야 한다.
     overlaps: Dict[str, Optional[str]] = {}
     for version in versions:
@@ -142,7 +146,9 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
             lh.link_chain(built, previous, have)
             item.update(rows=built, stats=stats, new_rows=[r for r in built if r["chunk_id"] not in have],
                         existing_rows=len(built) - len([r for r in built if r["chunk_id"] not in have]))
-            if stats.get("doc_meta_failed"):
+            if stats.get("unreadable"):
+                plan["failed"].append(f"{version.doc_id}: {'; '.join(stats['unreadable'])}")
+            if stats.get("doc_meta_failed") and item["new_rows"]:
                 out(f"  ⚠ {law['name']} {version.doc_id} 문서 단위 칸 해석 실패 — 이 시행본은 부칙·서식 등 없이 만든다")
             if not built:
                 plan["failed"].append(f"{version.doc_id}: 조문 행이 없음")
@@ -155,7 +161,7 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
 
 def summarize(plans: List[dict], out=print) -> dict:
     total = {"versions": 0, "overlap": 0, "rows": 0, "new_rows": 0, "existing_rows": 0, "annex_rows": 0, "bytes": 0,
-             "failed": 0, "same_day_superseded": 0, "doc_meta_failed": 0}
+             "failed": 0, "same_day_superseded": 0, "doc_meta_failed": 0, "annex_without_text": 0}
     out(f"{'법령':<32}{'시행본':>6}{'겹침':>5}{'제외':>5}{'행':>7}{'별표':>5}{'크기(MB)':>9}{'벡터 포함(MB)':>14}")
     for plan in plans:
         items = plan["versions"]
@@ -175,7 +181,9 @@ def summarize(plans: List[dict], out=print) -> dict:
         total["new_rows"] += sum(len(i["new_rows"]) for i in built)
         total["existing_rows"] += sum(i.get("existing_rows", 0) for i in built)
         total["annex_rows"] += annex
-        total["doc_meta_failed"] += sum(i["stats"].get("doc_meta_failed", 0) for i in built)
+        # 넣을 행이 있는 시행본만 센다. 행이 모두 있는 시행본은 이번 저장이 바꿀 것이 없다
+        total["doc_meta_failed"] += sum(i["stats"].get("doc_meta_failed", 0) for i in built if i["new_rows"])
+        total["annex_without_text"] += sum(i["stats"].get("annex_without_text", 0) for i in built)
         total["bytes"] += size
         total["failed"] += len(plan["failed"])
     with_vec = total["bytes"] + total["rows"] * (EMBEDDING_FLOAT_BYTES + EMBED_FIELDS_BYTES)
@@ -183,7 +191,7 @@ def summarize(plans: List[dict], out=print) -> dict:
         f"{total['annex_rows']:>5}{total['bytes'] / 1e6:>9.1f}{with_vec / 1e6:>14.1f}")
     out(f"새로 넣을 행 {total['new_rows']:,} · 이미 있는 행 {total['existing_rows']:,} · 겹쳐 건너뛸 시행본 {total['overlap']} · "
         f"같은 시행일 먼저 공포본 제외 {total['same_day_superseded']} · 실패 {total['failed']} · "
-        f"문서 단위 칸 해석 실패 {total['doc_meta_failed']}")
+        f"문서 단위 칸 해석 실패 {total['doc_meta_failed']} · 글이 없어 넣지 않는 별표(파일만) {total['annex_without_text']}")
     out(f"벡터 포함 크기: 행마다 임베딩 1024칸({EMBEDDING_FLOAT_BYTES:,}바이트)+부가 칸 {EMBED_FIELDS_BYTES}바이트를 더한 값. "
         "인덱스·Atlas 벡터 검색 인덱스는 제외")
     total["with_vector_bytes"] = with_vec
@@ -244,6 +252,10 @@ def run(args, collection, out=print, get=None) -> dict:
     out(f"대상 법령 {len(laws)}/{len(names)}건, {args.since_year}년 이후 시행본(연혁)")
     plans = [plan_law(law, args, collection, get=get, out=out) for law in laws]
     total = summarize(plans, out)
+    unresolved = len(names) - len(laws)
+    if unresolved:
+        total["failed"] += unresolved
+        out(f"  실패 법령ID를 정하지 못한 이름 {unresolved}개")
     print_chain_samples(plans, args.samples, out)
     for plan in plans:
         for message in plan["failed"]:
@@ -299,7 +311,8 @@ def main(argv=None) -> int:
         from scripts.core.database.mongo_client import get_mongo_db
         collection = get_mongo_db()["law"]
     result = run(args, collection)
-    failed = result["total"]["failed"] or result.get("aborted") or result.get("done", {}).get("failed_versions")
+    failed = (result["total"]["failed"] or result["total"]["doc_meta_failed"] or result.get("aborted")
+              or result.get("done", {}).get("failed_versions"))
     return 1 if failed else 0
 
 

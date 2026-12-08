@@ -16,7 +16,7 @@ from scripts.utils.logger_config import get_logger
 from scripts.core.lawgokr_markup import SUBTITLE_SELECTOR, TITLE_SELECTOR
 from scripts.core.database.unified_repository import UnifiedDocumentRepository
 from scripts.core.identifiers import article_chunk_id
-from scripts.core.law_meta import law_document_meta
+from scripts.core.law_meta import law_document_meta, unreadable_meta_parts
 from scripts.law.logic.version_doc_id import resolve_version_doc_id
 from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_articles_by_number 는 기존 import 경로 유지
     run_in_executor_with_context, save_articles, save_to_file as save_json_lines, split_articles_by_number,
@@ -24,6 +24,7 @@ from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_art
 from scripts.core.lawgokr_page import dump_error_artifacts, load_rendered_page
 from scripts.core.lawgokr_annex import annex_metadata, collect_annex_articles, stored_unrestored_annexes
 from scripts.core.lawgokr_stable_id import fetch_record, stable_law_id as read_stable_law_id
+from scripts.core.run_report import LAWGOKR_API_ERROR, note_failed_document, note_reason
 
 logger = get_logger(__name__, scraper_type='law')
 
@@ -298,10 +299,12 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             logger.warning(f"법령ID API 조회 실패, title 기반 law_id로 대체: doc_id={base_doc_id}")
 
         # 1. 조별로 분리
+        # 이미 받은 응답을 쓴다(추가 호출 없음). 못 읽은 부분이 있어도 저장은 계속하되, 문서는 실패로 남겨 다음 실행이 다시 받는다.
         try:
-            document_meta = law_document_meta(record)  # 이미 받은 응답을 쓴다(추가 호출 없음). 못 읽어도 저장은 계속한다.
+            meta_problems = unreadable_meta_parts(record)
+            document_meta = law_document_meta(record)
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"문서 단위 정보 파싱 실패(건너뜀): doc_id={base_doc_id}: {e}")
+            meta_problems = [f"{type(e).__name__}: {e}"]
             document_meta = {}
 
         articles = split_articles_by_number(unified_doc["content"])
@@ -320,6 +323,13 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             "law", record, logger, doc_id=base_doc_id, title=unified_doc.get("title", ""),
             keep_pdf_tables=stored_unrestored_annexes(repo.collection, base_doc_id))
         articles = articles + annex_rows
+        if meta_problems:
+            detail = f"문서 단위 정보 읽기 실패: {'; '.join(meta_problems)}"
+            logger.error(f"{detail} (doc_id={base_doc_id})")
+            if not annex_failed:  # 별표 실패가 있으면 그쪽 원인을 남긴 채 둔다
+                note_reason(LAWGOKR_API_ERROR)
+                note_failed_document(f"doc:{base_doc_id}", unified_doc.get("title", ""), LAWGOKR_API_ERROR, detail)
+                annex_failed = 1
 
         # 2. 각 조마다 독립 문서 생성 및 저장
         return save_articles(

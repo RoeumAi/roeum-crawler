@@ -26,7 +26,9 @@ from scripts.core.annex_audit import KINDS, document_seq  # noqa: E402
 from scripts.core.annex_reextract import (  # noqa: E402
     EST_USD_PER_PAGE, apply_reextract, estimated_pages, judge, needs_review, pick_annex, reasons,
 )
-from scripts.core.lawgokr_annex import TABLE_RESTORED_QUALITY, annex_articles, record_reference_text  # noqa: E402
+from scripts.core.lawgokr_annex import (  # noqa: E402
+    TABLE_RESTORED_QUALITY, annex_articles, record_reference_text, unreadable_annexes,
+)
 from scripts.core.lawgokr_stable_id import fetch_record  # noqa: E402
 from scripts.migrations.annex_backfill import write_backup  # noqa: E402
 
@@ -106,6 +108,11 @@ def run(db, args, *, fetch: Optional[Callable] = None, extract: Optional[Callabl
                 if interval:
                     time.sleep(interval)
             record = records[doc_id]
+            unreadable = unreadable_annexes(kind.collection, record)
+            if unreadable:  # 번호가 겹치는 별표는 하나가 빠지면 순번이 밀려 다른 원본을 고를 수 있다
+                stat["errors"] += 1
+                out(f"    ! 상세 응답을 다 읽지 못함: {'; '.join(unreadable)}")
+                continue
             annex = pick_annex(kind.annexes(record), number) if record else None
             if annex is None:
                 stat["errors"] += 1

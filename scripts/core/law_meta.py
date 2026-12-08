@@ -16,7 +16,7 @@
   deleted_on 은 꺾쇠 안 날짜(읽지 못하면 null), effective 는 그 조가 문서 시행일보다 늦게 시행될 때만(공포본 응답이라 시행 전
   삭제가 섞인다)
 - `forms`: [{number?, title, pdf_url?, hwp_url?, deleted?}](`title` 은 늘 있고 빈 문자열일 수 있다) 별지 서식 목록(응답 `별표단위` 중 `별표구분` 이 별표가 아닌 것: '서식', 서식집인 '부록' 등). 응답의 서식
-  단위를 빼지 않는다(제목·번호·링크가 모두 빈 단위만 제외). 제목에서 날짜·기호를 걷어 낸 나머지가 '삭제' 뿐인 자리는 `deleted: true`. 파일 본문은 받지 않는다(임베딩 없음).
+  단위를 빼지 않는다(제목·번호·링크가 모두 빈 단위만 제외). 제목이 '삭제' 와 그 뒤의 날짜·괄호 주석뿐인 자리는 `deleted: true`. 파일 본문은 받지 않는다(임베딩 없음).
   number 는 별표 행과 같은 모양('1', '3의2'), 파일 링크는 판본마다 바뀐다
 """
 import html
@@ -24,7 +24,9 @@ import re
 import unicodedata
 from typing import Any, Dict, List, Optional, Set
 
-from scripts.core.annex_units import annex_number, dict_units, file_url, is_annex_unit, raw_units
+from scripts.core.annex_units import (
+    LINK_KEYS, annex_number, dict_units, file_url, is_annex_unit, raw_units, unreadable_annex_parts, unreadable_items,
+)
 
 META_KEYS = ("addenda", "revision_reason", "abbreviation", "contact_departments",
              "article_effective_dates", "deleted_articles", "forms")
@@ -32,9 +34,9 @@ META_KEYS = ("addenda", "revision_reason", "abbreviation", "contact_departments"
 _DELETED = re.compile(r"^제(\d+)조(?:의(\d+))?\s*삭제\s*(?:<([^>]*)>)?\s*$")
 _DATE = re.compile(r"(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})")
 _EFFECTIVE_SPLIT = re.compile(r"(\d{8}):")
-# 제목 전체가 삭제 표시인 서식 자리: '삭제', '삭  제 <2017. 6. 28.>', '삭제(2017.6.28)', '삭제 〈2017. 6. 28.〉',
-# '삭제 2017. 6. 28.'. '삭제신청서' 는 실제 서식이다
+# 삭제 자리 제목의 날짜(괄호 없이 붙기도 한다)와 괄호로 감싼 주석
 _FORM_DATE = re.compile(r"(?<!\d)(?:\d{4}|\d{2})\s*\.\s*\d{1,2}\s*\.\s*\d{1,2}(?!\d)")
+_NOTE = re.compile(r"<[^<>]*>|\([^()]*\)|\[[^\[\]]*\]|〈[^〈〉]*〉|《[^《》]*》|【[^【】]*】|〔[^〔〕]*〕")
 
 
 def _as_list(value: Any) -> list:
@@ -133,10 +135,17 @@ def parse_departments(value: Any) -> List[dict]:
     return result
 
 
+def _letters(text: str) -> str:
+    """기호·공백을 뺀 글자."""
+    return "".join(c for c in text if unicodedata.category(c)[0] not in "PSZC")
+
+
 def is_deleted_title(title: str) -> bool:
-    """삭제 자리의 제목인가 — 날짜와 괄호·마침표 같은 기호·공백을 걷어 내고 남는 글이 '삭제' 뿐인가."""
-    rest = _FORM_DATE.sub("", unicodedata.normalize("NFKC", title))
-    return "".join(c for c in rest if unicodedata.category(c)[0] not in "PSZC") == "삭제"
+    """삭제 자리의 제목인가 — '삭제' 뒤에 날짜나 괄호로 감싼 주석만 남는 경우('삭제', '<삭제>', '삭제 <개정 2017.6.28>').
+    '삭제신청서'·'삭제 요청서(근로자용)' 처럼 괄호 밖에 글이 더 있으면 실제 서식이다."""
+    text = _FORM_DATE.sub("", unicodedata.normalize("NFKC", title))
+    letters = _letters(text)
+    return letters == "삭제" or (letters.startswith("삭제") and _letters(_NOTE.sub("", text)) == "삭제")
 
 
 def parse_forms(units: Any) -> List[dict]:
@@ -146,12 +155,31 @@ def parse_forms(units: Any) -> List[dict]:
             continue
         title = " ".join(html.unescape(str(unit.get("별표제목") or "")).split())
         item = {"number": annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", "")), "title": title,
-                "pdf_url": file_url(unit.get("별표서식PDF파일링크")), "hwp_url": file_url(unit.get("별표서식파일링크")),
+                "pdf_url": file_url(unit.get(LINK_KEYS[0])), "hwp_url": file_url(unit.get(LINK_KEYS[1])),
                 "deleted": is_deleted_title(title)}
         if not (title or item["number"] or item["pdf_url"] or item["hwp_url"]):
             continue  # 가리킬 것이 하나도 없는 빈 단위
         result.append({k: v for k, v in item.items() if v or k == "title"})
     return result
+
+
+def unreadable_meta_parts(record: Optional[dict]) -> List[str]:
+    """law_document_meta 가 읽지 못해 건너뛰는 것의 설명. 비어 있지 않으면 칸이 일부 빠진 것이라 부르는 쪽이 실패로 남긴다.
+
+    법령 본체가 없는 응답은 부르는 쪽이 따로 다룬다(칸을 만들지 않는다).
+    """
+    law = (record or {}).get("법령")
+    if not isinstance(law, dict):
+        return []
+    basic = law.get("기본정보") if isinstance(law.get("기본정보"), dict) else {}
+    problems = unreadable_annex_parts(law, forms=True)
+    for label, outer in (("부칙단위", law.get("부칙")), ("부서단위", basic.get("연락부서")), ("조문단위", law.get("조문"))):
+        if outer in (None, "", {}):
+            continue
+        count = unreadable_items(outer.get(label)) if isinstance(outer, dict) else 1
+        if count:
+            problems.append(f"{label} 중 읽을 수 없는 원소 {count}개")
+    return problems
 
 
 def law_document_meta(record: Optional[dict]) -> Dict[str, Any]:

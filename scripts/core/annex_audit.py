@@ -44,7 +44,7 @@ from scripts.core.annex_search_chunks import search_documents
 from scripts.core.identifiers import article_chunk_id
 from scripts.core.annex_units import annex_number, is_annex_kind
 from scripts.core.lawgokr_annex import (
-    adrule_annexes, annex_articles, annex_metadata, law_annexes, record_reference_text,
+    adrule_annexes, annex_articles, annex_metadata, law_annexes, record_reference_text, unreadable_annexes,
 )
 from scripts.core.lawgokr_openapi import ORG_CODES, PAGE_SIZE, search
 from scripts.core.lawgokr_stable_id import fetch_record
@@ -111,10 +111,13 @@ def listed_annexes(rows) -> dict[str, Counter]:
     for row in rows:
         if not is_annex_kind(row.get("별표종류")):
             continue
-        for seq_field in LIST_SEQ_FIELDS:
-            seq = str(row.get(seq_field) or "")
-            if seq:
-                result.setdefault(seq, Counter())[f"별표{list_row_number(row)}"] += 1
+        seqs = [seq for seq_field in LIST_SEQ_FIELDS if (seq := str(row.get(seq_field) or ""))]
+        if not seqs:  # 어느 문서의 별표인지 알 수 없는 행은 대조에서 빠지므로 실패로 남긴다
+            note_annex("list_row_unreadable")
+            note_annex_failure("annex-list:row", str(row.get("별표명") or ""), LAWGOKR_API_ERROR,
+                               "별표 목록 행에 문서 번호가 없음")
+        for seq in seqs:
+            result.setdefault(seq, Counter())[f"별표{list_row_number(row)}"] += 1
     return result
 
 
@@ -293,9 +296,10 @@ def repair_document(repo, kind: Kind, document: StoredDocument, record: Optional
     if record is None:
         result.failures.append((LAWGOKR_API_ERROR, "별표 목록 조회 실패(상세 API)"))
         return result
+    result.failures.extend((LAWGOKR_API_ERROR, detail) for detail in unreadable_annexes(kind.collection, record))
     absent = absent_annexes(kind.annexes(record), document.annex_numbers)
     if not absent:
-        result.unmatched = True
+        result.unmatched = not result.failures  # 읽지 못한 것이 있으면 '빠진 것 없음'이 아니라 실패다
         return result
     reference = record_reference_text(record)
     last_index = last_article_index(document.rows)
@@ -428,7 +432,8 @@ def find_gaps(kind: Kind, documents: list, upcoming_ids: set, listed: Optional[d
                 note_annex("unlisted")
                 continue
         checked += 1
-        if count:
+        # 이미 받은 상세에 읽지 못한 부분이 있으면 빠진 것이 안 보여도 채우기 단계로 넘겨 실패로 남긴다
+        if count or (record is not None and unreadable_annexes(kind.collection, record)):
             numbering_only = record is None and len(document.annex_numbers) >= sum(listed[seq].values())
             gaps.append(Gap(document, count, record, numbering_only))
     return gaps, checked, unreadable

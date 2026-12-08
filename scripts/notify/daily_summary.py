@@ -92,7 +92,7 @@ def annex_lines(scrapers: dict) -> list[str]:
         parts += [f"{label} {_n(counts, count_key):,}" for count_key, label in (
             ("filled", "채움"), ("check_failed", "대조 실패"), ("check_skipped", "시간 부족으로 대조 건너뜀"),
             ("upcoming_unreadable", "시행 예정본 상세 실패 문서"),
-            ("list_page_failed", "목록 쪽 실패"), ("list_unknown", "목록 일부 실패로 판단 못 함 문서"),
+            ("list_page_failed", "목록 쪽 실패"), ("list_row_unreadable", "문서 번호를 못 읽은 목록 행"), ("list_unknown", "목록 일부 실패로 판단 못 함 문서"),
             ("failed", "채우기 실패 문서"), ("deferred_documents", "다음 실행 문서"),
             ("deferred_annexes", "시간 부족으로 미룬 별표"), ("unmatched", "목록·상세 번호 불일치 문서"),
             ("unmatched_capped", "번호 불일치 상한으로 확인 안 한 문서"),

@@ -20,8 +20,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from scripts.core import provenance as prov
 from scripts.core.database.source_versioning import enrich_source_document
 from scripts.core.identifiers import article_chunk_id
-from scripts.core.law_meta import iso_day, law_document_meta
-from scripts.core.lawgokr_annex import law_annexes
+from scripts.core.law_meta import iso_day, law_document_meta, unreadable_meta_parts
+from scripts.core.lawgokr_annex import law_annexes, unreadable_annexes
 from scripts.law.logic.version_doc_id import version_doc_id
 
 logger = logging.getLogger(__name__)
@@ -91,7 +91,7 @@ def plan_versions(rows: Iterable[dict], law_id: str, since_year: int = DEFAULT_S
       시행된 적이 없다(AI 시점 조회 키 `(law_id, 조번호, 시행일)` 이 겹치지 않게 하는 규칙이기도 하다).
     - 같은 MST 가 시행일을 나눠 가지면 시행일마다 한 시행본이다(조항별 분할 시행).
     """
-    stats = {"listed": 0, "before_since": 0, "same_day_superseded": 0, "not_history": 0}
+    stats = {"listed": 0, "before_since": 0, "same_day_superseded": 0, "not_history": 0, "unreadable_rows": 0}
     best: Dict[str, dict] = {}
     for row in rows:
         if str(row.get("법령ID") or "") != str(law_id):
@@ -100,6 +100,7 @@ def plan_versions(rows: Iterable[dict], law_id: str, since_year: int = DEFAULT_S
         ef = str(row.get("시행일자") or "")
         mst = str(row.get("법령일련번호") or "")
         if not re.fullmatch(r"\d{8}", ef) or not mst:
+            stats["unreadable_rows"] += 1
             continue
         if row.get("현행연혁코드") not in (None, "", "연혁"):
             stats["not_history"] += 1   # 현행·시행예정은 일일 수집이 맡는다
@@ -156,6 +157,32 @@ def _walk(node: dict, level: int = 0) -> List[str]:
             lines.extend(_walk(item, current + 1))
         return lines
     return []
+
+
+def _unreadable_nodes(node: dict, level: int = 0) -> int:
+    """_walk 가 dict 가 아니라 건너뛰는 항·호·목 원소 수."""
+    for current in range(level, len(_CONTENT_KEYS)):
+        items = _as_list(node.get(_CONTENT_KEYS[current][0]))
+        if not items:
+            continue
+        readable = [i for i in items if isinstance(i, dict)]
+        deeper = sum(_unreadable_nodes(i, current + 1) for i in readable)
+        if readable:
+            return len(items) - len(readable) + deeper
+        return len(items) + _unreadable_nodes(node, current + 1)
+    return 0
+
+
+def unreadable_version_parts(record: Optional[dict]) -> List[str]:
+    """이 시행본에서 읽지 못해 조문·별표 행이 빠지거나 줄어드는 것의 설명."""
+    law = (record or {}).get("법령")
+    block = law.get("조문") if isinstance(law, dict) else None
+    if block not in (None, "", {}) and not isinstance(block, dict):
+        return ["조문 칸을 읽을 수 없음"]
+    units = _as_list((block or {}).get("조문단위"))
+    count = sum(1 if not isinstance(u, dict) else _unreadable_nodes(u) for u in units)
+    problems = [f"조문·항·호·목 중 읽을 수 없는 원소 {count}개"] if count else []
+    return problems + unreadable_annexes("law", record)
 
 
 def article_units(record: Optional[dict]) -> List[dict]:
@@ -241,6 +268,9 @@ def build_rows(record: dict, version: Version, *, now: Optional[datetime] = None
     articles, stats = parse_articles(record)
     annexes, annex_stats = parse_annexes(record)
     stats.update(annex_stats)
+    unreadable = unreadable_version_parts(record)
+    if unreadable:
+        stats["unreadable"] = unreadable
     entries = articles + annexes
     if not entries:
         return [], stats
@@ -257,9 +287,13 @@ def build_rows(record: dict, version: Version, *, now: Optional[datetime] = None
     meta_extra: Dict[str, Any] = {}
     if doc_meta:
         try:
+            problems = unreadable_meta_parts(record)
             meta_extra = law_document_meta(record)
-        except Exception:  # noqa: BLE001 - 부가 칸 해석 실패로 판본을 버리지 않는다
-            logger.warning("문서 단위 칸 해석 실패: doc_id=%s", version.doc_id, exc_info=True)
+            if problems:
+                logger.error("문서 단위 칸 일부를 읽지 못함: doc_id=%s: %s", version.doc_id, "; ".join(problems))
+                stats["doc_meta_failed"] = 1
+        except Exception:  # noqa: BLE001 - 부가 칸 해석 실패로 판본을 버리지 않는다(실행 보고에 실패로 센다)
+            logger.error("문서 단위 칸 해석 실패: doc_id=%s", version.doc_id, exc_info=True)
             stats["doc_meta_failed"] = 1
 
     rows = []

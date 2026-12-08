@@ -1,11 +1,12 @@
-"""법령 대표 행 metadata 에 부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문을 채운다(manage fix:law-meta, 기본 미리 보기).
+"""법령 대표 행 metadata 에 부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문·서식 목록을 채운다(manage fix:law-meta, 기본 미리 보기).
 
 대상은 `law` 의 켜진 문서 전부(현행·시행 예정, 일일 목록에 없는 문서 포함). 문서마다 상세 API(`target=law&MST=`)를 한 번 부른다.
 칸의 뜻과 대표 행 고르는 법은 `scripts/core/law_meta.py`. 일일 수집은 새로 저장하는 문서에만 같은 칸을 넣으므로,
 이미 저장된 문서는 이 도구로 한 번 채운다.
 
 본문(`content`)·`content_hash`·`embedding_hash`·임베딩은 건드리지 않는다. 값이 바뀐 대표 행만 `metadata.updated_at` 을 갱신한다.
-되돌리려면 대표 행에서 `law_meta.META_KEYS` 여섯 칸을 지우면 된다(옛 값이 없던 칸이라 따로 백업하지 않는다).
+되돌리려면 대표 행에서 `law_meta.META_KEYS` 일곱 칸을 지우면 된다(옛 값이 없던 칸이라 따로 백업하지 않는다).
+서식 목록을 다 읽지 못한 문서는 `forms` 만 쓰지 않고 `forms_unreadable` 로 세며 종료코드 1이다.
 
     python3 manual.py fix:law-meta                       # 미리 보기(운영 DB 읽기만 + 상세 API 호출)
     python3 manual.py fix:law-meta --samples 3           # 표본 diff 를 더 보기
@@ -25,7 +26,7 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from scripts.core.law_meta import META_KEYS, law_document_meta  # noqa: E402
+from scripts.core.law_meta import META_KEYS, law_document_meta, unreadable_form_parts  # noqa: E402
 from scripts.core.lawgokr_stable_id import fetch_record  # noqa: E402
 
 REQUEST_INTERVAL_SECONDS = 1.2
@@ -76,7 +77,7 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
     stat = {"documents": len(documents), "fetch_failed": 0, "no_law_body": 0, "unchanged": 0, "to_write": 0,
             "written": 0, "no_representative": 0, "no_mst": 0, "keys": {k: 0 for k in META_KEYS},
             "deleted_total": 0, "docs_with_deleted": 0, "docs_with_later_deleted": 0, "max_meta_bytes": 0,
-            "total_meta_bytes": 0}
+            "total_meta_bytes": 0, "forms_total": 0, "forms_unreadable": 0}
     shown = 0
     for number, (doc_id, rows) in enumerate(sorted(documents.items()), start=1):
         if limit and number > limit:
@@ -100,6 +101,11 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
             stat["no_law_body"] += 1
             out(f"  법령 본체 없음: {doc_id} (MST {mst})")
             continue
+        form_problems = unreadable_form_parts(record)
+        if form_problems:  # 일부만 읽은 목록으로 저장된 서식을 덮지 않는다. 다른 칸은 그대로 채운다
+            wanted.pop("forms", None)
+            stat["forms_unreadable"] += 1
+            out(f"  서식 읽기 실패: {doc_id} (MST {mst}): {'; '.join(form_problems)}")
         size = len(json.dumps(wanted, ensure_ascii=False).encode())
         stat["max_meta_bytes"] = max(stat["max_meta_bytes"], size)
         stat["total_meta_bytes"] += size
@@ -107,6 +113,7 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
         stat["deleted_total"] += len(deleted)
         stat["docs_with_deleted"] += bool(deleted)
         stat["docs_with_later_deleted"] += any(d.get("effective") for d in deleted)
+        stat["forms_total"] += len(wanted.get("forms") or [])
         for key in wanted:
             stat["keys"][key] += 1
         changed = plan_row(rep, wanted)
@@ -118,7 +125,7 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
             shown += 1
             out(f"  [표본] doc_id={doc_id} MST={mst} 대표 행 {rep.get('article_number')} 새 칸: "
                 + ", ".join(f"{k}({len(json.dumps(v, ensure_ascii=False))}자)" for k, v in changed.items()))
-            for key in ("abbreviation", "deleted_articles", "article_effective_dates"):
+            for key in ("abbreviation", "deleted_articles", "article_effective_dates", "forms"):
                 if key in changed:
                     out(f"      {key}: {json.dumps(changed[key], ensure_ascii=False)[:400]}")
         if apply:
@@ -146,7 +153,7 @@ def main(argv=None) -> int:
     print("\n" + json.dumps(stat, ensure_ascii=False, indent=1))
     if not args.apply:
         print("미리 보기만 했다. 반영하려면 --apply")
-    return 1 if stat["fetch_failed"] else 0
+    return 1 if stat["fetch_failed"] or stat["forms_unreadable"] else 0
 
 
 if __name__ == "__main__":

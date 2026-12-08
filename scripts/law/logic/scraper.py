@@ -16,7 +16,7 @@ from scripts.utils.logger_config import get_logger
 from scripts.core.lawgokr_markup import SUBTITLE_SELECTOR, TITLE_SELECTOR
 from scripts.core.database.unified_repository import UnifiedDocumentRepository
 from scripts.core.identifiers import article_chunk_id
-from scripts.core.law_meta import law_document_meta
+from scripts.core.law_meta import law_document_meta, unreadable_form_parts
 from scripts.law.logic.version_doc_id import resolve_version_doc_id
 from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_articles_by_number 는 기존 import 경로 유지
     run_in_executor_with_context, save_articles, save_to_file as save_json_lines, split_articles_by_number,
@@ -24,6 +24,7 @@ from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_art
 from scripts.core.lawgokr_page import dump_error_artifacts, load_rendered_page
 from scripts.core.lawgokr_annex import annex_metadata, collect_annex_articles, stored_unrestored_annexes
 from scripts.core.lawgokr_stable_id import fetch_record, stable_law_id as read_stable_law_id
+from scripts.core.run_report import LAWGOKR_API_ERROR, note_failed_document, note_reason
 
 logger = get_logger(__name__, scraper_type='law')
 
@@ -230,7 +231,7 @@ def _article_doc_builder(unified_doc: Dict, base_doc_id: str, law_id: str, dept_
         article_doc["metadata"]["is_upcoming"] = unified_doc.get("is_upcoming", False)
         article_doc["metadata"].update(annex_metadata(article))
         if idx == 1 and document_meta:  # save_articles 가 1부터 센다
-            # 문서 단위 정보(부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문)는 대표 행(첫 조문 행) 하나에만 둔다.
+            # 문서 단위 정보(부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문·서식 목록)는 대표 행(첫 조문 행) 하나에만 둔다.
             article_doc["metadata"].update(document_meta)
         return article_doc
     return build_doc
@@ -320,6 +321,14 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             "law", record, logger, doc_id=base_doc_id, title=unified_doc.get("title", ""),
             keep_pdf_tables=stored_unrestored_annexes(repo.collection, base_doc_id))
         articles = articles + annex_rows
+        form_problems = unreadable_form_parts(record)
+        if form_problems:  # 읽은 서식은 저장하되, 문서는 실패로 남겨 다음 실행이 다시 받는다
+            detail = f"서식 목록 읽기 실패: {'; '.join(form_problems)}"
+            logger.error(f"{detail} (doc_id={base_doc_id})")
+            if not annex_failed:  # 별표 실패가 있으면 그쪽 원인을 남긴 채 둔다
+                note_reason(LAWGOKR_API_ERROR)
+                note_failed_document(f"doc:{base_doc_id}", unified_doc.get("title", ""), LAWGOKR_API_ERROR, detail)
+                annex_failed = 1
 
         # 2. 각 조마다 독립 문서 생성 및 저장
         return save_articles(

@@ -143,6 +143,16 @@ class BuildRowsTest(unittest.TestCase):
         rows, _ = lh.build_rows(record([]), self.version, now=NOW)
         self.assertEqual(rows, [])
 
+    def test_forms_on_first_row_and_unreadable_form_fails_the_version(self):
+        form = {"별표번호": "0001", "별표구분": "서식", "별표제목": "신청서"}
+        rows, _ = lh.build_rows(record(annexes=[form]), self.version, now=NOW)
+        self.assertEqual(rows[0]["metadata"]["forms"], [{"number": "1", "title": "신청서"}])
+        broken = record(annexes=[{**form, "별표서식PDF파일링크": 5}])
+        with self.assertRaisesRegex(ValueError, "서식 목록 읽기 실패"):
+            lh.build_rows(broken, self.version, now=NOW)
+        rows, _ = lh.build_rows(broken, self.version, now=NOW, doc_meta=False)
+        self.assertNotIn("forms", rows[0]["metadata"])
+
 
 class LinkChainTest(unittest.TestCase):
     def test_versions_chain_by_article_and_reuse_saved_ids(self):

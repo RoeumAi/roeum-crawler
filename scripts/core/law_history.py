@@ -19,7 +19,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from scripts.core import provenance as prov
 from scripts.core.database.source_versioning import enrich_source_document
 from scripts.core.identifiers import article_chunk_id
-from scripts.core.law_meta import iso_day, law_document_meta
+from scripts.core.law_meta import iso_day, law_document_meta, unreadable_form_parts
 from scripts.core.lawgokr_annex import annexes_from_units
 from scripts.core.relations.keys import normalize_name
 from scripts.law.logic.version_doc_id import version_doc_id
@@ -244,6 +244,9 @@ def build_rows(record: dict, version: Version, *, now: Optional[datetime] = None
     source = prov.provenance(source_id=SOURCE_ID, source_name=SOURCE_NAME, source_url=version.source_url,
                              method=prov.OPENAPI, query=f"eflaw:MST={version.mst}&efYd={version.ef_ymd}", now=now)
     source["license_note"] = LICENSE_NOTE
+    form_problems = unreadable_form_parts(record) if doc_meta else []
+    if form_problems:  # 연혁 행은 fix:law-meta 대상이 아니라 나중에 못 채운다. 시행본을 실패로 센다
+        raise ValueError(f"서식 목록 읽기 실패: {'; '.join(form_problems)} (--skip-doc-meta 로 문서 단위 칸 없이 넣을 수 있음)")
     meta_extra = law_document_meta(record) if doc_meta else {}
 
     rows = []

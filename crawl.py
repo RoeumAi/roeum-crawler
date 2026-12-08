@@ -35,7 +35,7 @@ from scripts.core.config import (
     ENV, SCRAPERS, UPDATE_BY_DOC_ID, UPDATE_BY_EFFECTIVE_DATE, get_scraper_config, get_scraper_list,
 )
 from scripts.core.run_report import (
-    OTHER, classify_failure, note_annex, note_annex_failure, note_former_unknown, note_reason, start_run_report, strip_oc,
+    OTHER, classify_failure, note_annex, note_annex_failure, note_reason, start_run_report, strip_oc,
 )
 from scripts.report.batch_result import is_listing_failure
 
@@ -387,17 +387,6 @@ async def check_skipped_annexes(config, items: list, scraper_started_at: float) 
         note_annex_failure("annex-audit", "", classify_failure(f"{type(e).__name__}: {e}"), f"{type(e).__name__}: {e}")
 
 
-def recheck_former_titles(config) -> None:
-    """옛 이름 '미확인' 판본의 연혁 재확인. 실패해도 수집은 계속한다."""
-    try:
-        from scripts.core.database.mongo_client import get_mongo_db
-        from scripts.core.law_former_titles import recheck_unchecked
-        for reason, count in recheck_unchecked(get_mongo_db()[config.collection_name]).items():
-            note_former_unknown(reason, count)
-    except Exception as e:  # noqa: BLE001
-        print(f"⚠️  옛 법령 이름 재확인 실패: {type(e).__name__}")
-
-
 def annex_result(run_report) -> dict:
     """결과에 싣는 별표 건수와 별표 실패 대상. 대조도 별표 수집도 없었으면 칸을 만들지 않는다."""
     result = {"annex": dict(run_report.annex_counts)} if run_report.annex_counts else {}
@@ -473,8 +462,6 @@ async def run_single_scraper(
                 "failed_targets": [f"{scraper_type}:listing"],
             }
         print(f"✅ Step 1 완료: {len(urls)}개의 URL 발견\n")
-        if scraper_type == "law":  # 새로 받기 전에: 지난 실행이 옛 이름을 확인하지 못한 판본만 연혁을 다시 본다
-            await asyncio.to_thread(recheck_former_titles, config)
 
         if not urls:
             return {

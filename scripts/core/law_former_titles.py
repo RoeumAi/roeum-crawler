@@ -6,14 +6,13 @@ AI 쪽 법령 이름 색인(chat_generation)이 옛 이름으로 물어도 지�
 - 값은 문자열 배열(오래된 이름부터)이고 **행의 제목(판본 이름)마다 다르다**: 그 이름보다 앞서 쓰인 이름만 넣는다.
   개정 예정 이름의 행에는 지금 이름이 들어가고, 지금 이름의 행에는 개정 예정 이름이 들어가지 않는다. 띄어쓰기·
   가운뎃점만 다른 표기는 가장 나중 표기 하나로 합친다. 옛 이름이 없으면 칸을 만들지 않는다.
-- **추정하지 않는다.** 연혁이 없거나 제목이 연혁의 어느 이름과도 맞지 않으면(빈 제목 포함) "확인 못 함"이다. 저장된 값은
-  두고 `metadata.former_titles_unchecked`(사유)를 남겨 다음 일일 실행이 연혁만 다시 확인한다.
+- **추정하지 않는다.** 연혁이 없거나 제목이 연혁의 어느 이름과도 맞지 않으면(빈 제목 포함) "확인 못 함"이다. 일일 수집은
+  같은 법령 저장 행의 값을 새 행에 이어받고 사유별 건수만 남긴다. 고치는 것은 수동 `fix:former-titles` 다.
 - 대표 행 하나가 아니라 **그 법의 행에** 넣는다: 읽는 쪽이 (법령ID, 제목)마다 시행일이 가장 늦은 행 중 아무 하나의
   metadata 를 쓴다(계약 `legal-sources-fetch.md` D7 "on the law's rows").
 """
 import logging
 import time
-from collections import Counter
 from typing import Callable, Dict, List, Optional, Tuple
 
 from scripts.core.lawgokr_openapi import search
@@ -23,9 +22,7 @@ from scripts.core.relations.name_resolver import strip_abbreviation
 logger = logging.getLogger(__name__)
 
 META_KEY = "former_titles"
-UNCHECKED_KEY = "former_titles_unchecked"  # 확인하지 못한 판본에만 있는 칸(값 = 사유)
 NO_HISTORY, TITLE_MISMATCH, FETCH_FAILED, NO_LAW_ID = "no_history", "title_mismatch", "fetch_failed", "no_law_id"
-RECHECK_MAX_DOCUMENTS = 50
 REQUEST_INTERVAL_SECONDS = 1.0  # 일일 저장의 상세 호출 바로 뒤, 그리고 연혁 목록 쪽 사이
 
 
@@ -70,30 +67,12 @@ def fetch_former_titles(law_id: str, title: str, get: Optional[Callable] = None,
     return (names, None) if names is not None else (None, TITLE_MISMATCH)
 
 
-def clear_stale(collection, doc_id: str, names: List[str]) -> None:
-    """확인이 끝난 판본의 '미확인' 표시를 지운다. 옛 이름이 없으면 남아 있던 값도 지운다."""
-    for key in [UNCHECKED_KEY] + ([] if names else [META_KEY]):
-        collection.update_many({"doc_id": doc_id, f"metadata.{key}": {"$exists": True}},
-                               {"$unset": {f"metadata.{key}": ""}})
+def stored_former_titles(collection, law_id: Optional[str], title: str) -> List[str]:
+    """같은 법령 저장 행의 옛 이름(그 칸이 있는 행 중 시행일이 가장 늦은 것). 확인하지 못한 판을 저장할 때 이어받는다.
 
-
-def recheck_unchecked(collection, fetch: Optional[Callable] = None, limit: int = RECHECK_MAX_DOCUMENTS) -> Counter:
-    """'미확인' 표시가 있는 판본만 연혁을 다시 확인한다(본문은 다시 받지 않는다). → 여전히 확인 못 한 사유별 문서 수."""
-    fetch = fetch or fetch_former_titles
-    pending: Dict[str, tuple] = {}
-    for row in collection.find({f"metadata.{UNCHECKED_KEY}": {"$exists": True}},
-                               {"doc_id": 1, "title": 1, "metadata.law_id": 1}):
-        pending.setdefault(str(row["doc_id"]), (str(row["metadata"].get("law_id") or ""), str(row.get("title") or "")))
-    still: Counter = Counter()
-    for doc_id, (law_id, title) in sorted(pending.items())[:limit]:
-        if not law_id.isdigit():
-            still[NO_LAW_ID] += 1
-            continue
-        names, reason = fetch(law_id, title)
-        if names is None:
-            still[reason] += 1
-            continue
-        if names:
-            collection.update_many({"doc_id": doc_id}, {"$set": {f"metadata.{META_KEY}": names}})
-        clear_stale(collection, doc_id, names)
-    return still
+    법령ID 를 모르면 같은 제목의 행에서 찾는다. 읽기 오류는 올린다(옛 이름 없이 새 행을 쓰지 않는다)."""
+    query = {"metadata.law_id": law_id} if law_id else {"title": title}
+    row = collection.find_one({**query, f"metadata.{META_KEY}": {"$exists": True}}, {f"metadata.{META_KEY}": 1},
+                              sort=[("metadata.effective", -1)])
+    own = normalize_name(strip_abbreviation(title))
+    return [name for name in ((row or {}).get("metadata") or {}).get(META_KEY) or [] if normalize_name(name) != own]

@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from scripts.core.law_former_titles import fetch_former_titles, former_titles, recheck_unchecked
+from scripts.core.law_former_titles import fetch_former_titles, former_titles, stored_former_titles
 from scripts.core.lawgokr_openapi import OpenApiError
 from scripts.law.logic import scraper as law_scraper
 from scripts.migrations import law_former_titles_backfill as backfill
@@ -104,7 +104,7 @@ class Repo:
         self.marks.append(complete)
 
 
-def save(fetch, stable="000130", record=None, annex=([], 0)):
+def save(fetch, stable="000130", record={}, annex=([], 0)):
     repo = Repo()
     doc = {"doc_id": "1", "title": "새 법", "sub_title": "부제",
            "content": "[제1조(목적)]\n목적.\n[제2조(정의)]\n뜻.",
@@ -112,7 +112,7 @@ def save(fetch, stable="000130", record=None, annex=([], 0)):
     with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \
          patch.object(law_scraper, "UnifiedDocumentRepository", return_value=repo), \
          patch.object(law_scraper, "read_stable_law_id", return_value=stable), \
-         patch.object(law_scraper, "fetch_record", return_value={} if record is None else record), \
+         patch.object(law_scraper, "fetch_record", return_value=record), \
          patch.object(law_scraper, "collect_annex_articles", return_value=annex), \
          patch.object(law_scraper, "fetch_former_titles", side_effect=fetch):
         result = law_scraper.save_to_mongodb(doc)
@@ -127,27 +127,30 @@ def test_daily_save_puts_former_titles_on_every_row():
     result, repo = save(found(["옛 법"]))
     assert result == "new_version"
     assert [r["metadata"]["former_titles"] for r in repo.saved] == [["옛 법"], ["옛 법"]]
-    assert all("former_titles_unchecked" not in r["metadata"] for r in repo.saved)
+    repo.collection.update_many.assert_not_called()
 
 
-def test_daily_save_without_former_names_clears_stored_value_and_mark():
+def test_daily_save_without_former_names_clears_stored_value():
     _, repo = save(found([]))
     assert all("former_titles" not in r["metadata"] for r in repo.saved)
     assert [call.args[1] for call in repo.collection.update_many.call_args_list] == [
-        {"$unset": {"metadata.former_titles_unchecked": ""}}, {"$unset": {"metadata.former_titles": ""}}]
+        {"$unset": {"metadata.former_titles": ""}}]
 
 
-@pytest.mark.parametrize("stable, answer, reason, marked", [
-    ("000130", (None, "fetch_failed"), "fetch_failed", True),
-    ("000130", (None, "title_mismatch"), "title_mismatch", True),
-    (None, ([], None), "no_law_id", False),
+@pytest.mark.parametrize("stable, record, answer, reason", [
+    ("000130", {"법령": {}}, (None, "fetch_failed"), "fetch_failed"),
+    ("000130", {"법령": {}}, (None, "title_mismatch"), "title_mismatch"),
+    (None, {"법령": {}}, ([], None), "no_law_id"),
+    (None, None, ([], None), "fetch_failed"),
 ])
-def test_daily_save_that_cannot_check_is_counted_not_failed(stable, answer, reason, marked):
-    with patch.object(law_scraper, "note_former_unknown") as noted:
-        result, repo = save(lambda *a: answer, stable=stable, record={"법령": {}})
+def test_daily_save_that_cannot_check_inherits_stored_names(stable, record, answer, reason):
+    with patch.object(law_scraper, "note_former_unknown") as noted, \
+         patch.object(law_scraper, "stored_former_titles", return_value=["이어받은 법"]) as inherited:
+        result, repo = save(lambda *a: answer, stable=stable, record=record)
     assert result == "new_version" and repo.marks == [True]
     noted.assert_called_once_with(reason)
-    assert all(("former_titles_unchecked" in r["metadata"]) is marked for r in repo.saved)
+    assert inherited.call_args.args[1] == stable
+    assert all(r["metadata"]["former_titles"] == ["이어받은 법"] for r in repo.saved)
     repo.collection.update_many.assert_not_called()
 
 
@@ -159,26 +162,17 @@ def test_daily_save_that_fails_leaves_stored_values():
     assert result == "" and repo.collection.update_many.call_args_list == []
 
 
-class Unchecked:
-    def __init__(self):
-        self.updates = []
+@pytest.mark.parametrize("law_id, expected_query", [("000130", "metadata.law_id"), (None, "title")])
+def test_stored_names_come_from_the_latest_row_of_the_same_law_without_the_own_title(law_id, expected_query):
+    asked = {}
 
-    def find(self, query, projection):
-        return [{"doc_id": "1", "title": "지금 법", "metadata": {"law_id": "000130"}},
-                {"doc_id": "1", "title": "지금 법", "metadata": {"law_id": "000130"}},
-                {"doc_id": "2", "title": "다른 표기", "metadata": {"law_id": "000130"}}]
+    class Rows:
+        def find_one(self, query, projection, sort):
+            asked.update(query=query, sort=sort)
+            return {"metadata": {"former_titles": ["처음 법", "지금 법"]}}
 
-    def update_many(self, query, update):
-        self.updates.append((query["doc_id"], update))
-
-
-def test_recheck_resolves_marked_versions_and_counts_the_rest():
-    collection = Unchecked()
-    still = recheck_unchecked(collection, fetch=lambda law_id, title:
-                              (["처음 법"], None) if title == "지금 법" else (None, "title_mismatch"))
-    assert still == {"title_mismatch": 1}
-    assert collection.updates == [("1", {"$set": {"metadata.former_titles": ["처음 법"]}}),
-                                  ("1", {"$unset": {"metadata.former_titles_unchecked": ""}})]
+    assert stored_former_titles(Rows(), law_id, "지금 법") == ["처음 법"]
+    assert expected_query in asked["query"] and asked["sort"] == [("metadata.effective", -1)]
 
 
 class Laws:

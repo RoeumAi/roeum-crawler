@@ -5,9 +5,21 @@ from scripts.core.relations.doc import COLLECTION, INDEX_KEYS, INDEX_NAME
 from scripts.core.relations.sync_plan import Decision, decide_write
 
 
+STATE_COLLECTION = "law_relation_state"  # 일일 단계가 어디까지 계산했는지(관계 문서와 섞지 않는다)
+CURSOR_ID = "daily"
+
+
 class RelationStore:
     def __init__(self, db):
         self.collection = db[COLLECTION]
+        self.state = db[STATE_COLLECTION]
+
+    def cursor(self) -> Optional[str]:
+        """마지막으로 계산을 마친 주인의 법령ID."""
+        return (self.state.find_one({"_id": CURSOR_ID}) or {}).get("last_owner")
+
+    def save_cursor(self, law_id: str) -> None:
+        self.state.replace_one({"_id": CURSOR_ID}, {"_id": CURSOR_ID, "last_owner": law_id}, upsert=True)
 
     def get(self, doc_id: str) -> Optional[dict]:
         return self.collection.find_one({"_id": doc_id})

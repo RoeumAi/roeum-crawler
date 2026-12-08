@@ -27,7 +27,7 @@ def test_daily_rechecks_every_owner_and_keeps_the_shrink_guard(monkeypatch):
     monkeypatch.setattr("scripts.core.database.mongo_client.get_mongo_db", lambda: "db")
     monkeypatch.setattr("scripts.core.relations.sync.run_sync", lambda db, **kw: seen.update(kw) or Done())
     assert daily.run() == {"updated": {}}
-    assert seen["apply"] is True and seen["recheck"] is True and not seen.get("force")
+    assert seen["apply"] is True and seen["recheck"] is True and seen["resume"] is True and not seen.get("force")
 
 
 def test_daily_never_raises_and_writes_result(tmp_path, monkeypatch):

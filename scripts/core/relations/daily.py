@@ -10,7 +10,6 @@ import argparse
 import json
 import logging
 import time
-from datetime import date
 
 from scripts.core.config import RELATION_SYNC
 
@@ -26,7 +25,7 @@ def run(out_path: str = "") -> dict:
         from scripts.core.relations.sync import run_sync
         summary = run_sync(get_mongo_db(), apply=True, scope=RELATION_SYNC.scope, recheck=True,
                            pause_seconds=RELATION_SYNC.pause_seconds, maintenance=probe_maintenance,
-                           start_offset=date.today().toordinal(),
+                           resume=True,
                            deadline=time.monotonic() + RELATION_SYNC.time_budget_seconds)
         result = summary.as_dict()
     except Exception as exc:  # noqa: BLE001 - 단계 전체 실패도 일일 실행을 막지 않는다

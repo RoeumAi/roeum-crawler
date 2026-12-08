@@ -356,7 +356,7 @@ def test_recheck_writes_additions_while_a_removal_is_pending(patched, monkeypatc
     run(db, **only)
     store = RelationStore(db)
     stored = store.get("delegation:law:001872")
-    gone = {**stored["edges"][0], "line": "법제처가 더는 주지 않는 간선"}
+    gone = {**stored["edges"][0], "from": {"article": "999", "paragraph": None, "item": None}}
     missing = stored["edges"][-1]
     stored["edges"] = stored["edges"][:-1] + [gone]                 # 저장본: 하나는 새 결과에 없고, 하나는 새로 생길 것
     stored["edges_hash"] = "old"
@@ -367,10 +367,54 @@ def test_recheck_writes_additions_while_a_removal_is_pending(patched, monkeypatc
     assert summary.counts["delegation"]["updated"] == 1 and len(summary.pending_targets) == 1
 
 
-def test_start_offset_rotates_owner_order(patched):
-    first = [p["owner"] for p in run(make_db(), apply=False).previews]
-    shifted = [p["owner"] for p in run(make_db(), apply=False, start_offset=1).previews]
-    assert sorted(first) == sorted(shifted) and first != shifted
+def owners_of(summary):
+    return [(p["owner"], p["kind"]) for p in summary.previews]
+
+
+def test_resume_starts_after_the_owner_the_last_run_finished(patched):
+    db = make_db()
+    first = owners_of(run(db, apply=True, recheck=True, resume=True))
+    store = RelationStore(db)
+    names = list(dict.fromkeys(name for name, _ in first))
+    store.save_cursor({o.name: o.law_id for o in sync.load_owners(db, "core")}[names[0]])
+    resumed = owners_of(run(db, apply=True, recheck=True, resume=True))
+    assert sorted(resumed) == sorted(first) and resumed[0][0] == names[1] and resumed[-1][0] == names[0]
+
+
+def test_stopped_run_keeps_the_last_finished_owner(patched):
+    db = make_db()
+    # 첫 주인(근로기준법)의 마지막 호출(체계도 연혁)이 끝나면 시간이 다 된다
+    summary = run(db, apply=True, resume=True, deadline=5, clock=lambda: 10 if patched["history"] else 0)
+    assert summary.stopped_early and RelationStore(db).cursor() == "001872"
+
+
+def test_preview_and_manual_runs_do_not_move_the_cursor(patched):
+    db = make_db()
+    run(db, apply=False, resume=True)
+    run(db, apply=True)
+    assert RelationStore(db).cursor() is None
+
+
+def test_delegation_edges_do_not_depend_on_the_order_of_owners(patched):
+    def edges(order):
+        db = make_db()
+        everyone = sync.load_owners(db, "all")
+        run(db, apply=True, owners=everyone[::order])
+        return {d["_id"]: (d["edges_hash"], d["source"]["depends_on"]) for d in db["law_relation"].docs
+                if d["kind"] == "delegation"}
+    assert edges(1) == edges(-1)
+
+
+def test_a_changed_field_keeps_only_the_new_copy_while_another_removal_is_pending():
+    def document(edges, day):
+        return doc.build_doc("delegation", {"key": "law:1", "doc_id": "1"}, {"mst": "1"}, edges, now=day)
+    other = {**DETAILED, "from": {"article": "117", "paragraph": "1"}}
+    third = {**DETAILED, "from": {"article": "118", "paragraph": "1"}}
+    changed = {**DETAILED, "line": "고친 원문"}
+    decision = sync_plan.decide_write(document([DETAILED, other, third], "2026-12-01"),
+                                      document([changed, third], "2026-12-02"))
+    assert decision.verdict == "pending"
+    assert sorted(decision.merged["edges"], key=str) == sorted([changed, other, third], key=str)
 
 
 def test_run_reads_each_stored_document_once(patched, monkeypatch):

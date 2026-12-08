@@ -135,10 +135,13 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
              deadline: Optional[float] = None, maintenance: Optional[Callable[[], Optional[str]]] = None,
              get: Optional[Callable] = None, sleep: Callable[[float], None] = time.sleep,
              clock: Callable[[], float] = time.monotonic, owners: Optional[List[Owner]] = None,
-             recheck: bool = False, start_offset: int = 0) -> Summary:
+             recheck: bool = False, resume: bool = False) -> Summary:
     """`recheck` 는 판본이 그대로여도 다시 계산한다. 쓸지는 `sync_plan.decide_write` 가 정한다(`force` 와 다름).
 
-    `start_offset` 은 주인을 몇 번째부터 돌지. 시간 상한에 걸려도 늘 같은 뒤쪽 주인만 빠지지 않게 일일 단계가 날짜를 준다."""
+    `resume` 은 지난 실행이 마친 주인 다음부터 돈다. 시간 상한에 걸려도 늘 같은 뒤쪽 주인만 빠지지 않게 일일 단계가 쓴다.
+
+    이름 해석기는 처음 쓰기 전에 범위의 체계도 이름까지 모두 넣고 그 뒤로는 바꾸지 않는다. 계산 순서·대상에 따라 간선이
+    달라지지 않게 하기 위해서다. 하위 법령 판본(`depends_on`)은 DB 의 법령 이름만으로 정한다."""
     summary = Summary()
     # 이름 해석·하위 법령 판본은 범위와 상관없이 현행 법령 전체로 한다. 범위는 계산할 주인만 좁힌다.
     everyone = load_owners(database, "all") if owners is None else owners
@@ -146,44 +149,80 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
     if maintenance and maintenance():
         summary.maintenance = True  # 점검 중에는 단계를 건너뛴다(8절)
         return summary
-    if owners:
-        start = start_offset % len(owners)
-        owners = owners[start:] + owners[:start]
-    resolver = build_resolver(everyone)
+    resolver, db_names = build_resolver(everyone), build_resolver(everyone)
     by_id = {o.law_id: o for o in everyone}
     store = RelationStore(database)
     wanted_kinds = set(kinds or KIND_LABELS)
-    registries: Dict[str, dict] = {}  # 법률 MST → lsStmd 등록부(행정규칙 일련번호→ID)
+    charts: Dict[str, object] = {}  # 법률 MST → parse_hierarchy 결과 또는 받다가 난 예외
 
     def call(fn, *args):
         sleep(pause_seconds)
         return fn(*args, get)
 
-    def hierarchy_registry(law: Owner):
-        if law.mst not in registries:
-            _, _, reg = hierarchy.parse_hierarchy(call(fetch.fetch_hierarchy, law.mst))
-            registries[law.mst] = reg
-            for name, law_id in reg["laws"]:
-                resolver.add(name, law_id)
-        return registries[law.mst]
+    def expired() -> bool:
+        return deadline is not None and clock() > deadline
 
+    def chart(law: Owner):
+        if law.mst not in charts:
+            try:
+                charts[law.mst] = hierarchy.parse_hierarchy(call(fetch.fetch_hierarchy, law.mst))
+            except Exception as exc:  # noqa: BLE001 - 그 법률을 쓰는 주인만 실패로 센다
+                charts[law.mst] = exc
+        if isinstance(charts[law.mst], Exception):
+            raise charts[law.mst]
+        return charts[law.mst]
+
+    def parent_law(owner: Owner) -> Optional[Owner]:
+        if owner.level != "시행령":
+            return owner
+        base = strip_abbreviation(owner.name)[: -len("시행령")].strip()
+        return by_id.get(db_names.resolve(base) or "")
+
+    names_loaded = False
+
+    def load_names() -> bool:
+        """위임 간선을 처음 만들기 전에 범위의 체계도 이름을 모두 넣는다(`owner_ids` 와 상관없이). 시간이 다 되면 False."""
+        nonlocal names_loaded
+        if names_loaded:
+            return True
+        laws = {law.mst: law for law in map(parent_law, (o for o in everyone_in_scope if o.kinds())) if law}
+        for _, law in sorted(laws.items()):
+            if expired():
+                return False
+            try:
+                _, _, registry = chart(law)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("체계도를 받지 못함 %s: %s", law.name, type(exc).__name__)
+                continue
+            for name, law_id in registry["laws"]:
+                resolver.add(name, law_id)
+        names_loaded = True
+        return True
+
+    everyone_in_scope = owners
+    if resume:
+        owners = _after(owners, store.cursor())
+    done = None
     for owner in owners:
         if owner_ids and owner.law_id not in owner_ids:
             continue
         for kind in owner.kinds():
             if kind not in wanted_kinds:
                 continue
-            if deadline is not None and clock() > deadline:
+            if expired():
                 summary.stopped_early = True
-                return summary
+                break
             target = f"relation:{kind}:{owner.key}"
-            depends_on = _dependents(owner, resolver, by_id)
+            depends_on = _dependents(owner, db_names, by_id)
             existing = store.get(doc.doc_id(kind, owner.key))
             if not (force or recheck) and not needs_rebuild(existing, owner.mst, depends_on, owner.doc_id):
                 summary.counts[kind]["unchanged"] += 1
                 continue
+            if kind == "delegation" and not load_names():
+                summary.stopped_early = True
+                break
             try:
-                new_doc = _build(database, kind, owner, depends_on, resolver, by_id, call, hierarchy_registry, summary)
+                new_doc = _build(database, kind, owner, depends_on, resolver, parent_law(owner), call, chart, summary)
                 decision = store.write(new_doc, existing, apply=apply, force=force)
             except Exception as exc:  # noqa: BLE001 - 그 주인만 건너뛰고 옛 문서를 유지한다
                 logger.warning("관계 계산 실패 %s: %s: %s", target, type(exc).__name__, exc)
@@ -206,6 +245,7 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 else:
                     logger.info("간선 삭제 확인 중(%d회): %s", decision.held["count"], change)
                 if written["edges_hash"] == existing.get("edges_hash"):
+                    summary.counts[kind]["unchanged"] += 1
                     continue
             if verdict == "unchanged":
                 summary.counts[kind]["unchanged"] += 1
@@ -217,7 +257,24 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
             elif same_version(existing, written):
                 logger.info("판본은 같은데 간선이 달라 다시 씀: %s", change)
                 summary.changed_same_version.append(change)
+        if summary.stopped_early:
+            break
+        done = owner.law_id
+    if resume and apply and done:
+        try:
+            store.save_cursor(done)
+        except Exception as exc:  # noqa: BLE001 - 커서를 못 남겨도 계산 결과는 보고한다
+            logger.warning("관계 동기화 위치를 저장하지 못함: %s", type(exc).__name__)
     return summary
+
+
+def _after(owners: List[Owner], last: Optional[str]) -> List[Owner]:
+    """`last` 다음 주인부터. 없으면 처음부터."""
+    ids = [o.law_id for o in owners]
+    if last not in ids:
+        return owners
+    start = ids.index(last) + 1
+    return owners[start:] + owners[:start]
 
 
 def _size_json(document: dict) -> bytes:
@@ -225,24 +282,18 @@ def _size_json(document: dict) -> bytes:
     return json.dumps(document, ensure_ascii=False).encode("utf-8")
 
 
-def _build(database, kind, owner, depends_on, resolver, by_id, call, hierarchy_registry, summary: Summary) -> dict:
+def _build(database, kind, owner, depends_on, resolver, parent, call, chart, summary: Summary) -> dict:
     skipped: Counter = Counter()
     if kind == "hierarchy":
-        root, edges, reg = hierarchy.parse_hierarchy(call(fetch.fetch_hierarchy, owner.mst))
+        root, edges, reg = chart(owner)
         if root["law_id"] != owner.law_id:
             raise ShapeError(f"체계도 최상위 법령ID 불일치: {root['law_id']} != {owner.law_id}")
-        for name, law_id in reg["laws"]:
-            resolver.add(name, law_id)
         skipped.update(reg["skipped"])
         dates = hierarchy.full_revision_dates(call(fetch.fetch_history, owner.law_id))
         source = {"type": "openapi", "targets": ["lsStmd", "eflaw"], "mst": owner.mst, "depends_on": depends_on}
         new_doc = doc.build_doc(kind, owner.doc_owner({"full_revision_dates": dates}), source, edges)
     else:
-        parent = owner
-        if owner.level == "시행령":
-            base = strip_abbreviation(owner.name)[: -len("시행령")].strip()
-            parent = by_id.get(resolver.resolve(base) or "")
-        adrule_ids = hierarchy_registry(parent)["adrule_ids"] if parent else {}
+        adrule_ids = chart(parent)[2]["adrule_ids"] if parent else {}
         data = call(fetch.fetch_delegated, owner.law_id)
         edges, unresolved, cut = delegation.parse_delegated(data, resolver, adrule_ids)
         skipped.update(cut)

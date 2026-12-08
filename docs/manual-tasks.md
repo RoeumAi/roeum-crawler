@@ -34,7 +34,7 @@ python3 manual.py <작업> [인자...]    # 실행
 
 ### 법령 관계 정보 (`relation:*`, 기본=미리보기, crawler#86)
 
-`original_db.law_relation`에 법령의 위임(3단 비교)·체계도 관계를 **키만** 저장한다(원문은 저장하지 않음). 설계: `meeting/wiki/설계/2026-12-03 법령 관계 정보 저장.md`. 쓰는 주체는 크롤러 하나이고, 서버·AI는 읽기만 한다. 일일 단계(`run_daily.sh`, 설정 `config.RELATION_SYNC`)는 켜져 있고 핵심 18건을 다룬다.
+`original_db.law_relation`에 법령의 위임(3단 비교)·체계도 관계를 **키만** 저장한다(원문은 저장하지 않음). 설계: `meeting/wiki/설계/2026-12-03 법령 관계 정보 저장.md`. 쓰는 주체는 크롤러 하나이고, 서버·AI는 읽기만 한다. 일일 단계(`run_daily.sh`, 설정 `config.RELATION_SYNC`)는 켜져 있고 핵심 18건을 다룬다. 어디까지 계산했는지는 `original_db.law_relation_state`(문서 하나, `last_owner`)에 남기며 지우면 처음부터 돈다.
 
 | 작업 | 하는 일 |
 |---|---|

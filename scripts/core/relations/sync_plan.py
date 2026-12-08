@@ -3,7 +3,7 @@ import json
 from datetime import date, timedelta
 from typing import Dict, NamedTuple, Optional
 
-from scripts.core.relations.doc import PARSER_VERSION, edges_hash, with_extra_edges
+from scripts.core.relations.doc import PARSER_VERSION, edge_ident, edges_hash, with_extra_edges
 
 HOLD_RATIO = 0.5  # 새 간선 수가 옛 간선 수의 이 비율 미만이면 바꾸지 않는다
 REMOVAL_STREAK = 3  # 같은 판본에서 같은 간선이 이만큼 날마다 잇달아 빠져 있으면 실제 삭제로 보고 반영한다
@@ -54,12 +54,18 @@ def _holds(new, old) -> bool:
     return old in (None, "") or new == old
 
 
+def _exact(edge: dict) -> str:
+    return json.dumps(edge, ensure_ascii=False, sort_keys=True)
+
+
 def lost_edges(existing: dict, new_doc: dict) -> list:
-    """저장된 간선 중 새 결과의 어느 간선에도 담기지 않은 것. 3단 비교의 조 단위 간선이 항·원문까지 채워지면 남은 것으로 본다."""
+    """저장된 간선 중 새 결과에 없는 것. 같은 대상을 잇는 간선의 칸만 바뀐 것은 새 것으로 바꾸면 되므로 빠진 게 아니다.
+    3단 비교의 조 단위 간선이 항·원문까지 채워진 것도 남은 것으로 본다."""
     new_edges = new_doc.get("edges") or []
-    exact = {json.dumps(edge, ensure_ascii=False, sort_keys=True) for edge in new_edges}
+    exact = {_exact(edge) for edge in new_edges}
+    idents = {edge_ident(edge) for edge in new_edges} - {None}
     return [old for old in existing.get("edges") or []
-            if json.dumps(old, ensure_ascii=False, sort_keys=True) not in exact
+            if _exact(old) not in exact and edge_ident(old) not in idents
             and not any(_holds(new, old) for new in new_edges)]
 
 
@@ -95,7 +101,8 @@ def decide_write(existing: Optional[dict], new_doc: dict, *, force: bool = False
     if count >= REMOVAL_STREAK:
         return Decision("removed")
     # 빠진 간선을 덜 채워 다시 준 것(3단 비교의 조 단위 간선 등)은 추가가 아니다. 옛 간선만 남겨 겹치지 않게 한다.
-    thinner = [edge for edge in new_doc["edges"] if edge not in existing["edges"] and any(_holds(old, edge) for old in lost)]
-    base = {**new_doc, "edges": [edge for edge in new_doc["edges"] if edge not in thinner]}
+    stored = {_exact(edge) for edge in existing["edges"]}
+    base = {**new_doc, "edges": [edge for edge in new_doc["edges"]
+                                 if _exact(edge) in stored or not any(_holds(old, edge) for old in lost)]}
     return Decision("pending", {"hash": lost_hash, "count": count, "since": since, "last": today},
                     with_extra_edges(base, lost))

@@ -16,6 +16,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from scripts.core.relations import keys
 from scripts.core.relations.keys import as_list
+from scripts.core.relations.doc import edge_ident
 from scripts.core.relations.name_resolver import NameResolver
 
 LINE_LIMIT = 120
@@ -158,10 +159,7 @@ def apply_adrule_ids(edges: List[dict], ids_by_serial: Dict[str, str]) -> int:
 def _dedupe(edges: Iterable[dict]) -> List[dict]:
     seen: Dict[tuple, dict] = {}
     for edge in edges:
-        to = edge["to"]
-        ident = (edge["type"], edge["from"]["article"], edge["from"]["paragraph"], edge["from"]["item"],
-                 to.get("key") or to.get("serial") or to.get("name"), to.get("serial"))
-        seen.setdefault(ident, edge)
+        seen.setdefault(edge_ident(edge), edge)
     return list(seen.values())
 
 

@@ -30,6 +30,17 @@ def collect_to_keys(edges: Iterable[dict]) -> List[str]:
     return sorted(keys)
 
 
+def edge_ident(edge: Dict) -> Optional[tuple]:
+    """간선이 무엇을 잇는지. 같으면 원문·`via` 같은 칸만 달라진 같은 간선이다. 알 수 없는 모양이면 None."""
+    if edge.get("node"):
+        return ("node", edge["node"], edge.get("parent"))
+    source, to = edge.get("from"), edge.get("to")
+    if not isinstance(source, dict) or not isinstance(to, dict):
+        return None
+    return (edge.get("type"), source.get("article"), source.get("paragraph"), source.get("item"),
+            to.get("key") or to.get("serial") or to.get("name"), to.get("serial"))
+
+
 def edges_hash(edges: Iterable[dict]) -> str:
     """정렬한 간선의 해시. 간선 순서와 무관하다."""
     lines = sorted(json.dumps(edge, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for edge in edges)

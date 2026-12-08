@@ -195,6 +195,21 @@ class FormTableTest(unittest.TestCase):
         self.assertIn("별지", hi.reject_reason("success", rows, version("A", "2024-01-01"), "22271"))
 
 
+class HeldAndBracketTest(unittest.TestCase):
+    def test_every_bracket_pair_is_a_reference_and_a_heading(self):
+        for opening, closing in zip("[<【〔「", "]>】〕」"):
+            with self.subTest(opening):
+                self.assertTrue(hi.FORM_REFERENCE.search(f"요율은 {opening}별지 1{closing}과 같다."))
+                self.assertTrue(hi.FORM_HEADING.search(f"{opening}별지 1{closing}\n업종 요율"))
+
+    def test_missing_form_table_is_held_not_failed(self):
+        rows = saved_rows("A", "2024-01-01")
+        rows[0]["content"] = "요율은 별지 1과 같다."
+        report = hi.import_rule(MemoryDB(), "22271", [version("A", "2024-01-01")], lambda _v: ("success", rows),
+                                run_id="r", apply=True, backup=io.StringIO(), out=lambda *_: None)
+        self.assertEqual((0, ["A"]), (len(report["failed"]), [h["doc_id"] for h in report["held"]]))
+
+
 class VersionPlanTableTest(unittest.TestCase):
     """(연혁 검색 결과, 이미 있는 doc_id) → 읽을 판본 / 시행일이 같아 밀려난 판본."""
 
@@ -313,19 +328,70 @@ class InsertOnlyTest(unittest.TestCase):
         self.assertEqual({"OFF", "NOID"}, set(stored))
         self.assertEqual(["OFF"], hi.switched_off({"OFF": stored["OFF"]}))
 
-    def test_main_skips_and_reports_switched_off_versions(self):
-        db = self.db()
-        before = json.dumps(db["adrule"].find({}), sort_keys=True)
-        found = [row("OFF", "고시", "20241201", "20250101", "1", adrule_id="22271"),
-                 row("NOW", "고시", "20251201", "20260101", "2", adrule_id="22271")]
-        with patch.object(hi, "search_versions", return_value=found), \
+    FOUND = [row("OFF", "고시", "20241201", "20250101", "1", adrule_id="22271"),
+             row("NOW", "고시", "20251201", "20260101", "2", adrule_id="22271")]
+
+    def main(self, db, found=None, argv=("--adrule-id", "22271", "--query", "q")):
+        with patch.object(hi, "search_versions", return_value=found or self.FOUND), \
              patch("scripts.core.database.mongo_client.get_mongo_db", return_value=db), \
              patch.object(hi, "_scrape", side_effect=AssertionError("다시 읽지 않는다")), \
              patch("sys.stdout", io.StringIO()) as out:
-            code = hi.main(["--adrule-id", "22271", "--query", "q", "--apply", "--backup", "-"])
+            code = hi.main([*argv, "--apply", "--backup", "-"])
+        return code, out.getvalue()
+
+    def test_switched_off_version_gets_only_history_fields(self):
+        db = self.db()
+        before = db["adrule"].find({"doc_id": "OFF"})[0]
+        code, printed = self.main(db)
+        after = db["adrule"].find({"doc_id": "OFF"})[0]
         self.assertEqual(0, code)
-        self.assertIn("이미 있음(꺼진 판본 1건, 건드리지 않음): OFF", out.getvalue())
+        self.assertIn("연혁 칸만 켤 꺼진 판본: OFF(2025-01-01)", printed)
+        self.assertIn('"publish": true', printed)
+        self.assertEqual(2, len(db["adrule"].find({})))
+        self.assertEqual({k: v for k, v in before.items() if k != "metadata"},
+                         {k: v for k, v in after.items() if k != "metadata"})
+        meta = after["metadata"]
+        self.assertEqual((False, True, "2025-12-31", "NOW"),
+                         (meta["is_active"], meta["history"], meta["effective_to"], meta["superseded_by"]))
+
+    def test_switched_off_rows_of_mixed_generations_are_held(self):
+        db = self.db()
+        old = db["adrule"].find({"doc_id": "OFF"})[0]
+        db["adrule"].insert_many([{**old, "_id": "OFF-old", "chunk_id": "adrule:OFF:article:9",
+                                   "metadata": {**old["metadata"], "updated_at": "2020-01-01"}}])
+        before = json.dumps(db["adrule"].find({}), sort_keys=True)
+        code, printed = self.main(db)
+        self.assertEqual(0, code)
+        self.assertIn("보류 OFF 2025-01-01: 한 번에 함께 꺼진 한 벌이 아님", printed)
         self.assertEqual(before, json.dumps(db["adrule"].find({}), sort_keys=True))
+
+    def test_later_notice_of_a_published_effective_date_is_held(self):
+        db = MemoryDB()
+        public = saved_rows("EARLY", "2025-01-01")[0]
+        public["metadata"]["is_active"] = False
+        db["adrule"].insert_many([public])
+        found = [row("EARLY", "고시", "20241201", "20250101", "1", adrule_id="22271"),
+                 row("LATE", "고시", "20241220", "20250101", "2", adrule_id="22271"),
+                 row("NOW", "고시", "20251201", "20260101", "3", adrule_id="22271")]
+        code, printed = self.main(db, found)
+        self.assertEqual(0, code)
+        self.assertIn("보류 LATE 2025-01-01: 같은 시행일의 EARLY", printed)
+        self.assertEqual(["EARLY"], [r["doc_id"] for r in db["adrule"].find({})])
+
+    def test_annual_rule_with_a_year_gap_is_failed_as_a_whole(self):
+        db = MemoryDB()
+        found = [row("A", "고시", "20201201", "20210101", "1", adrule_id="22271"),
+                 row("B", "고시", "20221201", "20230101", "2", adrule_id="22271")]
+        with patch.object(hi, "ANNUAL_NOTICES", (("22271", "보상", ("q",)),)):
+            code, printed = self.main(db, found, argv=("--annual",))
+        self.assertEqual(1, code)
+        self.assertIn("2021-01-01→2023-01-01", printed)
+        self.assertEqual([], db["adrule"].find({}))
+
+    def test_a_late_notice_within_a_month_is_not_a_gap(self):
+        found = [row("A", "고시", "20221201", "20230101", "1", adrule_id="22271"),
+                 row("B", "고시", "20231229", "20240105", "2", adrule_id="22271")]
+        self.assertEqual([], hi.year_gaps(found, "22271", 2015))
 
     def run_import(self, db, backup=None):
         rows = saved_rows("A", "2024-01-01", n=2)

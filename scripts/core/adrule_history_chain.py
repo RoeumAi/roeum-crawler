@@ -18,10 +18,15 @@ def slot_key(row: dict) -> str:
     return chunk_id.replace(doc_id, "", 1) if doc_id and doc_id in chunk_id else (chunk_id or str(row.get("article_number") or ""))
 
 
+def version_sort_key(effective, promulgation_date, doc_id) -> tuple:
+    """판본 순서(시행일 → 발령일 → doc_id). 발령일자가 빠지면 같은 시행일 안에서 뒤로 보낸다."""
+    return (str(effective or ""), str(promulgation_date or "") or "9999", str(doc_id))
+
+
 def _order(row: dict) -> tuple:
     meta = row.get("metadata") or {}
-    return (str(meta.get("adrule_id") or ""), str(meta.get("effective") or ""),
-            str(meta.get("promulgation_date") or ""), str(row.get("doc_id")))
+    return (str(meta.get("adrule_id") or ""),
+            *version_sort_key(meta.get("effective"), meta.get("promulgation_date"), row.get("doc_id")))
 
 
 def link(rows: list[dict]) -> list[dict]:

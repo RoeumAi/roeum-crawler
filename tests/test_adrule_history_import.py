@@ -243,15 +243,14 @@ class RetryAndPublishTest(unittest.TestCase):
         return {"adrule": FakeHistoryCollection([hist_row("2100000262710")]),
                 "adrule_history": FakeHistoryCollection(history)}
 
-    def test_only_complete_history_versions_are_skipped(self):
+    def test_only_versions_already_in_adrule_are_skipped(self):
         db = self.db([hist_row("A"), hist_row("B", is_active=False)])
-        self.assertEqual({"2100000262710", "A"}, hi.existing_doc_ids(db, "2002374"))
+        self.assertEqual({"2100000262710"}, hi.existing_doc_ids(db, "2002374"))
 
     def test_incomplete_save_is_deactivated_and_reported(self):
         db = self.db([hist_row("A", save_incomplete=True), hist_row("A")])
         self.assertEqual("incomplete", hi.settle_version(db, "A", "success"))
         self.assertEqual(0, db["adrule_history"].count_documents({"doc_id": "A", **hi.ACTIVE}))
-        self.assertNotIn("A", hi.existing_doc_ids(db, "2002374"))
 
     def test_partial_pdf_and_failed_saves_are_deactivated(self):
         db = self.db([hist_row("A", pdf_extraction_status="partial"), hist_row("B")])

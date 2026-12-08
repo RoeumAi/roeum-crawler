@@ -63,7 +63,7 @@ python3 manual.py <작업> [인자...]    # 실행
 | `pdf-ingest` | 기본=쓰기 | PDF 디렉터리(`--pdf-dir` 또는 환경변수 `PDF_DB_DIR`, 하위 `판례`·`행정해석`·`결정례`)의 PDF를 chat_generation으로 파싱해 넣는다. `--type 판례 --dry-run`으로 먼저 확인 |
 | `pdf-reparse` | 기본=미리보기 | 이미 넣은 PDF 문서를 지금 파서로 다시 파싱(아래 "PDF 다시 파싱") |
 | `move:adrule-history` | 기본=미리보기 | 고시 연혁 `adrule_history` 를 `adrule` 옛 판본 행으로 옮긴다(아래 "고시 연혁 옮기기") |
-| `import:adrule-history` | 기본=미리보기 | 행정규칙 과거 버전을 `adrule_history`에 넣는다(아래 "행정규칙 과거 버전") |
+| `import:adrule-history` | 기본=미리보기 | 행정규칙 과거 버전을 `adrule` 옛 판본 행으로 넣는다(아래 "행정규칙 과거 버전") |
 | `import:law-history` | 기본=미리보기 | 핵심 법령 18건의 과거 시행본(행위시법)을 `law` 옛 판본 행으로 넣는다(아래 "법령 과거 시행본", 설계 `docs/law-history-backfill.md`) |
 | `fix:adrule-attachment-body` | 기본=미리보기 | 화면 글만 저장된 행정규칙을 첨부 원문으로 다시 넣는다(아래 "본문이 첨부에 있는 행정규칙") |
 
@@ -71,21 +71,22 @@ python3 manual.py <작업> [인자...]    # 실행
 
 #### 행정규칙 과거 버전 (`import:adrule-history`)
 
-해마다 새로 고시되는 행정규칙(최저임금 고시 등)의 지난 버전을 근거로 인용할 수 있게 넣는다. 일일 크롤링은 현행·시행예정만 `adrule`에 두기 때문이다.
+해마다 새로 고시되는 행정규칙(산재보험료율·보상기준 금액·최저임금 고시 등)의 지난 버전을 근거로 인용할 수 있게 넣는다. 일일 크롤링은 현행·시행예정만 켜 두기 때문이다.
 
-- 저장 위치는 `adrule_history`다. `adrule`에 넣으면 매일 현행 판정이 같은 행정규칙ID의 옛 버전을 끈다. 이 컬렉션은 임베딩·RAG 대상이 아니다(임베딩 필드를 쓰지 않는다).
-- law.go.kr 연혁 검색(`nw=2`)에서 같은 행정규칙ID의 확정 고시만 고른다. "…안 고시"(결정 전 공고)와 이미 `adrule`·`adrule_history`에 있는 버전은 넣지 않는다.
-- 각 행에 `effective_to`(다음 버전 시행일 전날)·`superseded_by`(다음 버전 doc_id)·`history: true`를 남긴다. 고시일·고시번호·소관부처는 상세 API 기본정보로 채운다.
+- 저장 위치는 `adrule` 의 **옛 판본 행**(`metadata.is_active=false`·`history=true`, 임베딩 칸 없음)이다. 현행 판정·시행예정 비교는 켜진 행만 읽는다. 서버가 이 행을 고시 연혁으로 읽어 **공개**하므로, 본문은 메모리에 먼저 받아 온전히 읽은 판본만 넣는다.
+- 넣지 않고 실패로 세는 판본: 저장 실패·일부 추출(`save_incomplete`·`pdf_extraction_status=partial`)·행정규칙ID 확인 실패·본문과 연혁의 시행일 불일치. 다음 실행에서 다시 시도한다.
+- law.go.kr 연혁 검색(`nw=2`)에서 같은 행정규칙ID의 확정 고시만 고른다. "…안 고시"(결정 전 공고), 자기 시행일에 뒤 발령본으로 바뀐 버전, 이미 `adrule` 에 있는 버전은 넣지 않는다.
+- 각 행에 `effective_to`(다음 버전 시행일 전날)·`superseded_by`(다음 버전 doc_id)·`history: true`를 남긴다. 같은 행정규칙ID의 연혁 행은 시행일 순으로 `version`·`previous_version_id` 를 잇고, 이미 있던 연혁 행은 이 두 값(과 `current_version`)만 바뀔 수 있다. 현행 행은 바꾸지 않는다.
+- `--annual` 은 산재·임금 연도 고시 15종(`history_import.ANNUAL_NOTICES`)을 2015년 이후 적용분까지 다룬다. 한 규칙만 넣을 때는 `--adrule-id`·`--query`.
+- 기본은 계획만, `--extract` 는 본문까지 읽어 행 수·크기를 보고(쓰기 없음), `--apply --backup <새 파일 | ->` 로 저장한다. 되돌리기(별도 승인): 백업에서 `relink` 표시가 없는 줄의 `_id` 는 이번에 넣은 행이고, `relink: true` 줄은 `before` 값으로 되돌린다.
 - 본문은 일일 크롤링과 같은 경로(상세 페이지 + 첨부 원본 추출)라 추출 서버가 필요하다. 운영에서는 크롤러 ECS 태스크로 돌린다.
 
 ```bash
-python3 manual.py import:adrule-history --adrule-id 2002374 --query "최저임금 고시"            # 계획만
+python3 manual.py import:adrule-history --annual                    # 계획만
 aws ecs run-task --cluster my-roum-cluster --task-definition roeum-crawler --launch-type FARGATE \
   --network-configuration '<예약과 같은 서브넷·보안그룹>' \
-  --overrides '{"containerOverrides":[{"name":"crawler","command":["python3","manual.py","import:adrule-history","--adrule-id","2002374","--query","최저임금 고시","--apply"]}]}'
+  --overrides '{"containerOverrides":[{"name":"crawler","command":["python3","manual.py","import:adrule-history","--annual","--apply","--backup","-"]}]}'
 ```
-
-추출에 실패했거나 본문 일부를 못 읽은 버전(옛 HWP 첨부 등)은 그 행을 꺼 두고(`is_active: false`) 실패로 센다. 내보내기는 활성 행만 읽으므로 공개되지 않고, 다음 실행에서 다시 시도한다(이미 온전히 넣은 버전만 건너뛴다).
 
 #### 법령 과거 시행본 (`import:law-history`)
 

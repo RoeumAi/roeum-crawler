@@ -87,7 +87,7 @@ def to_adrule_row(row: dict, run_id: str) -> dict:
     return moved
 
 
-def plan_chain(docs: Dict[str, List[dict]], run_id: str) -> List[dict]:
+def plan_chain(docs: Dict[str, List[dict]], run_id: str, convert=to_adrule_row) -> List[dict]:
     """옮길 문서들 → 사슬이 이어진 `adrule` 행 목록(행정규칙ID별 시행일 순)."""
     groups: Dict[str, List[List[dict]]] = defaultdict(list)
     for doc_rows in docs.values():
@@ -97,7 +97,7 @@ def plan_chain(docs: Dict[str, List[dict]], run_id: str) -> List[dict]:
         previous: Dict[str, dict] = {}
         for doc_rows in sorted(groups[adrule_id], key=version_order):
             for row in doc_rows:
-                new = to_adrule_row(row, run_id)
+                new = convert(row, run_id)
                 key = slot_key(row)
                 before = previous.get(key)
                 meta = new["metadata"]

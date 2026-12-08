@@ -31,7 +31,7 @@ logger = get_logger(__name__, scraper_type='adrule')
 
 @dataclass(frozen=True)
 class SaveTarget:
-    """저장 대상. 일일 수집은 기본값(adrule)이고, 과거 버전 넣기(history_import)는 adrule_history 와 표시 값을 넘긴다.
+    """저장 대상. 일일 수집은 기본값(운영 adrule)이고, 과거 버전 넣기(history_import)는 메모리 DB 와 표시 값을 넘긴다.
 
     collection: 저장할 컬렉션. adrule 에 과거 버전을 넣으면 매일 현행 판정(refresh_current_status_flow)이
         같은 행정규칙ID 의 옛 버전을 끈다.
@@ -39,10 +39,12 @@ class SaveTarget:
     replace_rows: 저장에 성공하면 이번에 쓰지 않은 그 문서의 활성 행을 끈다. 이미 저장된 문서를 본문 출처가 바뀐 채
         다시 넣을 때(fix:adrule-attachment-body) 쓴다 — 조문 나눔이 달라지면 옛 행이 활성으로 남기 때문이다.
         일일 수집은 시행일이 같으면 다시 저장하지 않으므로 기본값(끄지 않음)을 쓴다.
+    database: 저장할 DB. 없으면 운영 DB 에 연결한다.
     """
     collection: str = "adrule"
     extra_meta: Optional[Mapping] = None
     replace_rows: bool = False
+    database: object = None
 
 
 CURRENT_ADRULE = SaveTarget()
@@ -279,7 +281,7 @@ def save_to_mongodb(chunks: list, doc_title: str, doc_id: str, url: str, dept_co
             effective_date = ""
         
         from scripts.core.database.mongo_client import get_mongo_db
-        db = get_mongo_db()
+        db = target.database if target.database is not None else get_mongo_db()
         repo = UnifiedDocumentRepository(db, collection_name=target.collection)
         
         # 모든 청크를 하나의 content로 통합
@@ -435,7 +437,7 @@ async def scrape_and_save(url: str | dict, output_dir: str, output_name: str, de
                           target: SaveTarget = CURRENT_ADRULE):
     """Playwright를 실행하여 웹페이지 컨텐츠를 가져오고 파일로 저장합니다.
 
-    target 은 과거 버전 넣기(scripts/adrule/history_import.py)가 adrule_history 에 저장할 때 쓴다."""
+    target 은 과거 버전 넣기(scripts/adrule/history_import.py)가 메모리 DB 에 받을 때 쓴다."""
     dept_name = None
     is_upcoming = False
     if isinstance(url, dict):

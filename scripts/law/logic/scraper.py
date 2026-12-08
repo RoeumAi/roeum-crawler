@@ -5,7 +5,7 @@ import os
 from urllib.parse import urlparse, parse_qs
 import sys
 from datetime import datetime
-from typing import Optional, Dict
+from typing import Optional, Dict, List
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 sys.path.append(project_root)
@@ -16,6 +16,7 @@ from scripts.utils.logger_config import get_logger
 from scripts.core.lawgokr_markup import SUBTITLE_SELECTOR, TITLE_SELECTOR
 from scripts.core.database.unified_repository import UnifiedDocumentRepository
 from scripts.core.identifiers import article_chunk_id
+from scripts.core.law_former_titles import META_KEY as FORMER_TITLES, fetch_former_titles
 from scripts.core.law_meta import law_document_meta, unreadable_form_parts
 from scripts.law.logic.version_doc_id import resolve_version_doc_id
 from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_articles_by_number 는 기존 import 경로 유지
@@ -197,7 +198,7 @@ def save_to_file(data, filename):
 
 
 def _article_doc_builder(unified_doc: Dict, base_doc_id: str, law_id: str, dept_code: Optional[str],
-                         document_meta: Optional[Dict] = None):
+                         document_meta: Optional[Dict] = None, former_titles: Optional[List[str]] = None):
     def build_doc(idx: int, article: Dict, total: int) -> Dict:
         # doc_id는 법령 기본 ID (lsiSeq) 유지, article_number 필드로 조문 구분
         article_doc = {
@@ -226,6 +227,9 @@ def _article_doc_builder(unified_doc: Dict, base_doc_id: str, law_id: str, dept_
         # 법령ID (같은 법령의 다른 버전 추적용, 안정 ID 우선)
         if law_id:
             article_doc["metadata"]["law_id"] = law_id
+
+        if former_titles:  # 제명이 바뀌기 전 이름. 읽는 쪽이 아무 행이나 보므로 모든 행에 둔다
+            article_doc["metadata"][FORMER_TITLES] = former_titles
 
         # 시행예정 여부
         article_doc["metadata"]["is_upcoming"] = unified_doc.get("is_upcoming", False)
@@ -330,10 +334,22 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
                 note_failed_document(f"doc:{base_doc_id}", unified_doc.get("title", ""), LAWGOKR_API_ERROR, detail)
                 annex_failed = 1
 
+        former_titles = []
+        if stable_law_id:
+            try:
+                former_titles = fetch_former_titles(stable_law_id)
+            except Exception as e:  # noqa: BLE001 - 본문은 저장하고 문서는 실패로 남겨 다음 실행이 다시 받는다
+                detail = f"법령 연혁(옛 이름) 조회 실패: {e}"
+                logger.error(f"{detail} (doc_id={base_doc_id})")
+                if not annex_failed:
+                    note_reason(LAWGOKR_API_ERROR)
+                    note_failed_document(f"doc:{base_doc_id}", unified_doc.get("title", ""), LAWGOKR_API_ERROR, detail)
+                    annex_failed = 1
+
         # 2. 각 조마다 독립 문서 생성 및 저장
         return save_articles(
             repo, articles,
-            build_doc=_article_doc_builder(unified_doc, base_doc_id, law_id, dept_code, document_meta),
+            build_doc=_article_doc_builder(unified_doc, base_doc_id, law_id, dept_code, document_meta, former_titles),
             log_action=_log_action,
             source_url=unified_doc.get("metadata", {}).get("source_url"),
             annex_failed=annex_failed,

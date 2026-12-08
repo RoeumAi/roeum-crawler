@@ -73,6 +73,7 @@ LIST_PAUSE_SECONDS = 1.0
 SHARED_METADATA = (
     "source_url", "source_type", "effective", "effective_to", "dept_code", "dept_name", "law_id", "adrule_id",
     "is_upcoming", "promulgation_date", "promulgation_number", "revision_kind", "rule_kind", "source_file_keys",
+    "former_titles",
 )
 
 

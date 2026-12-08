@@ -98,6 +98,8 @@ TASKS = [
          "깨진 기호·못 읽은 쪽이 남은 별표를 원본 PDF 에서 다시 추출(기본 목록만, --extract 미리 보기, --apply --backup 으로 저장)"),
     Task("fix:law-meta", "scripts.migrations.law_meta_backfill", "데이터 정비", DRY_RUN_DEFAULT,
          "법령 대표 행 metadata 에 부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문 목록 채우기(--apply 로 저장)"),
+    Task("fix:former-titles", "scripts.migrations.law_former_titles_backfill", "데이터 정비", DRY_RUN_DEFAULT,
+         "법령 행 metadata 에 제명이 바뀌기 전 옛 이름(former_titles) 채우기(--apply --backup 으로 저장)"),
     Task("fix:text-cleanup", "scripts.migrations.text_cleanup", "데이터 정비", DRY_RUN_DEFAULT,
          "깨진 가운뎃점(？)·HTML 흔적(<br>, &nbsp;)·법령 조문 제목 뒤 공백 정리(--apply 로 저장)"),
 ]

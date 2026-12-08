@@ -15,7 +15,7 @@ from scripts.core.relations import delegation, doc, fetch, hierarchy, keys
 from scripts.core.relations.delegation import ShapeError
 from scripts.core.relations.name_resolver import NameResolver, strip_abbreviation
 from scripts.core.relations.store import RelationStore
-from scripts.core.relations.sync_plan import needs_rebuild, same_version
+from scripts.core.relations.sync_plan import edge_count, needs_rebuild, same_version
 
 logger = logging.getLogger(__name__)
 
@@ -181,12 +181,13 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 continue
             summary.previews.append({"kind": kind, "owner": owner.name, "verdict": verdict,
                                      "edges": new_doc["counts"]["edges"], "bytes": len(_size_json(new_doc))})
+            change = f"{target} {edge_count(existing)}→{edge_count(new_doc)}"
             if verdict == "held":
+                logger.warning("간선이 줄어 저장 보류: %s", change)
                 summary.held_targets.append(target)
             elif verdict == "write":
                 summary.counts[kind]["updated"] += 1
                 if same_version(existing, new_doc):
-                    change = f"{target} {existing['counts']['edges']}→{new_doc['counts']['edges']}"
                     logger.warning("판본은 같은데 간선이 달라 다시 씀: %s", change)
                     summary.changed_same_version.append(change)
             else:

@@ -43,6 +43,13 @@ def test_summary_line():
     assert daily_summary.relation_line({"updated": {}, "held": 0, "failed": 0})[1] is False
 
 
+def test_summary_line_shows_same_version_changes():
+    line, warn = daily_summary.relation_line({"updated": {"delegation": 2}, "held": 0, "failed": 0,
+                                              "changed_same_version": ["relation:delegation:law:1 3→4",
+                                                                       "relation:delegation:law:2 5→5"]})
+    assert line.endswith("갱신, 보류 0, 실패 0 · 같은 판본 변경 2건") and warn is False
+
+
 def test_message_has_relation_line_and_warn_status():
     base = dict(duration_min=1, attempts=1, date_str="d")
     plain = daily_summary.build_message({}, **base)

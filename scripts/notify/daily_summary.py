@@ -175,6 +175,9 @@ def relation_line(relation: dict | None) -> tuple[str | None, bool]:
     line = f"🔗 관계 {'·'.join(parts)} 갱신, 보류 {held}, 실패 {failed}"
     if relation.get("maintenance"):
         line += " (법제처 점검으로 건너뜀)"
+    changed = len(relation.get("changed_same_version") or [])
+    if changed:
+        line += f" · 같은 판본 변경 {changed}건"
     skipped = sum((relation.get("skipped") or {}).values())
     if skipped:
         line += f" · 키 없는 대상 {skipped:,}건 제외"

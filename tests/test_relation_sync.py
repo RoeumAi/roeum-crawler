@@ -4,7 +4,7 @@ from collections import Counter
 
 import pytest
 
-from scripts.core.relations import cli, doc, fetch, sync
+from scripts.core.relations import cli, doc, fetch, sync, sync_plan
 from scripts.core.relations.store import RelationStore
 from tests.fakes import FakeDB
 
@@ -214,6 +214,58 @@ def test_version_change_is_not_reported_as_same_version(patched):
             row["doc_id"] = "300000"
     summary = run(db, apply=True, owner_ids=["001872"], kinds=["delegation"], recheck=True)
     assert summary.counts["delegation"]["updated"] == 1 and summary.as_dict()["changed_same_version"] == []
+
+
+def stored(edges, hash_="h", depends_on=None, mst="1", counts=True):
+    out = {"parser_version": doc.PARSER_VERSION, "owner": {"doc_id": "1"}, "edges_hash": hash_,
+           "source": {"mst": mst, "depends_on": depends_on}}
+    if counts:
+        out["counts"] = {"edges": edges}
+    return out
+
+
+@pytest.mark.parametrize("old, new, expected", [
+    (stored(100, "a", {}), stored(97, "b", {}), "held"),              # 같은 판본에서 줄면 보류
+    (stored(100, "a", {}), stored(103, "b", {}), "write"),            # 늘면 저장
+    (stored(100, "a", {}), stored(100, "b", {}), "write"),            # 같은 수·다른 해시는 저장
+    (stored(100, "a", {}), stored(97, "b", {}, mst="2"), "write"),    # 판본이 바뀌면 줄어도 저장(50% 이상)
+    (stored(100, "a", {}), stored(49, "b", {}, mst="2"), "held"),     # 급감 막이
+    (stored(100, "a", None), stored(100, "a", {}), "unchanged"),      # depends_on 없음 == {}
+    (stored(100, "a", {}, counts=False), stored(5, "b", {}), "write"),  # counts 없는 옛 문서
+])
+def test_decide_write(old, new, expected):
+    assert sync_plan.decide_write(old, new) == expected
+
+
+def test_decide_write_force_allows_same_version_decrease():
+    assert sync_plan.decide_write(stored(100, "a", {}), stored(97, "b", {}), force=True) == "write"
+
+
+def test_recheck_holds_a_same_version_decrease(patched, monkeypatch):
+    db = make_db()
+    run(db, apply=True, owner_ids=["001872"], kinds=["delegation"])
+    kept = json.dumps(db["law_relation"].docs, sort_keys=True)
+    full = load("lsDelegated")
+    partial = json.loads(json.dumps(full))
+    items = partial
+    while "위임조문정보" not in items:
+        items = next(v for v in items.values() if isinstance(v, dict))
+    items["위임조문정보"] = items["위임조문정보"][:-5]
+    monkeypatch.setattr(fetch, "fetch_delegated", lambda law_id, get=None: partial)
+    summary = run(db, apply=True, owner_ids=["001872"], kinds=["delegation"], recheck=True)
+    assert summary.held_targets == ["relation:delegation:law:001872"] and summary.counts["delegation"]["updated"] == 0
+    assert json.dumps(db["law_relation"].docs, sort_keys=True) == kept
+
+
+def test_same_version_rewrite_of_document_without_counts_does_not_stop_the_run(patched):
+    db = make_db()
+    run(db, apply=True, owner_ids=["001872"])
+    for row in db["law_relation"].docs:
+        row.pop("counts")
+        row["edges_hash"] = "old"
+    summary = run(db, apply=True, owner_ids=["001872"], recheck=True)
+    assert summary.failed_targets == [] and len(summary.changed_same_version) == 2
+    assert summary.changed_same_version[0].split()[1].startswith("0→")
 
 
 def test_maintenance_skips_stage(patched):

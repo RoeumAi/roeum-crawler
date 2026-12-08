@@ -29,16 +29,24 @@ def same_version(existing: Optional[dict], new_doc: dict) -> bool:
     return (existing.get("parser_version") == new_doc["parser_version"]
             and (existing.get("owner") or {}).get("doc_id") == (new_doc.get("owner") or {}).get("doc_id")
             and source.get("mst") == new_doc["source"].get("mst")
-            and source.get("depends_on") == new_doc["source"].get("depends_on"))
+            and (source.get("depends_on") or {}) == (new_doc["source"].get("depends_on") or {}))
+
+
+def edge_count(document: Optional[dict]) -> int:
+    return int(((document or {}).get("counts") or {}).get("edges") or 0)
 
 
 def decide_write(existing: Optional[dict], new_doc: dict, *, force: bool = False) -> str:
-    """"write" | "unchanged" | "held"(간선 급감). 해시가 같으면 쓰지 않아 updated_at 이 바뀌지 않는다."""
+    """"write" | "unchanged" | "held". 해시가 같으면 쓰지 않아 updated_at 이 바뀌지 않는다.
+
+    "held": 간선 급감(`HOLD_RATIO` 미만), 또는 판본이 그대로인데 간선이 줄어듦(법제처 연결 자료가 덜 채워진 때로 본다).
+    늘거나 수가 같고 내용만 다르면 쓴다. 정말 줄어든 것이면 `relation:sync --force` 로 반영한다."""
     if not existing:
         return "write"
-    if existing.get("edges_hash") == new_doc["edges_hash"] and same_version(existing, new_doc):
+    same = same_version(existing, new_doc)
+    if same and existing.get("edges_hash") == new_doc["edges_hash"]:
         return "unchanged"
-    old_edges = int((existing.get("counts") or {}).get("edges") or 0)
-    if not force and old_edges and new_doc["counts"]["edges"] < old_edges * HOLD_RATIO:
+    minimum = edge_count(existing) if same else edge_count(existing) * HOLD_RATIO
+    if not force and edge_count(new_doc) < minimum:
         return "held"
     return "write"

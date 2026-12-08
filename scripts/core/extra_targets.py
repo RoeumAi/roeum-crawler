@@ -3,11 +3,11 @@
 범위 기준(`SCOPE_ORG_CODES`, 판례·헌재·법제처해석례 범위)에는 넣지 않는다 — 넣으면 판례 수집이 크게 늘어난다
 (11-15 개인정보 보호법 사례). 여기 이름은 법령·행정규칙 본문 수집에만 쓴다.
 
-이름은 법제처 목록의 법령명·행정규칙명과 띄어쓰기 차이만 무시하고 **정확히 같은 것만** 받는다
+이름은 법제처 목록의 법령명·행정규칙명을 `keys.normalize_name` 규칙으로 맞춰 **정확히 같은 것만** 받는다
 (`민법` 이 `민법 시행령` 따위를 끌어오지 않게). 목록에서 못 찾으면 실패로 보고한다(`list-extra:<이름>`).
 저장은 고용노동부 소관 법령과 같은 경로·같은 문서 모양이다. AI 검색 대상에 넣는 일은 이 저장소 밖(AI 영역)이다.
 """
-import re
+from scripts.core.relations.keys import normalize_name
 
 # 법령(eflaw 현행·시행예정). 3단(법률·시행령·시행규칙)이 있는 것은 이름마다 따로 적는다.
 EXTRA_LAW_NAMES = (
@@ -25,13 +25,16 @@ EXTRA_ADRULE_NAMES = (
 )
 
 
-def normalize_name(name: str) -> str:
-    return re.sub(r"\s+", "", name or "")
+# 목록 행마다 부르므로 기본 목록의 비교 값은 한 번만 만든다
+_EXTRA_LAW_KEYS = frozenset(map(normalize_name, EXTRA_LAW_NAMES))
+_EXTRA_ADRULE_KEYS = frozenset(map(normalize_name, EXTRA_ADRULE_NAMES))
 
 
 def is_extra_law(name: str, names=EXTRA_LAW_NAMES) -> bool:
-    return normalize_name(name) in {normalize_name(n) for n in names}
+    keys = _EXTRA_LAW_KEYS if names is EXTRA_LAW_NAMES else frozenset(map(normalize_name, names))
+    return normalize_name(name) in keys
 
 
 def is_extra_adrule(name: str, names=EXTRA_ADRULE_NAMES) -> bool:
-    return normalize_name(name) in {normalize_name(n) for n in names}
+    keys = _EXTRA_ADRULE_KEYS if names is EXTRA_ADRULE_NAMES else frozenset(map(normalize_name, names))
+    return normalize_name(name) in keys

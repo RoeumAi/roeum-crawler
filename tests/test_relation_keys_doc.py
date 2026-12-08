@@ -26,6 +26,69 @@ def test_key_builders():
     assert keys.adrule_key("22131") == "adrule:22131"
 
 
+def test_normalize_name_treats_middle_dot_variants_and_spaces_as_same():
+    # 인용 글('일.가정')과 저장 제목('일ㆍ가정')의 가운뎃점 모양: . · ㆍ ‧ ・ 와 공백
+    for mark in (".", "\u00b7", "\u318d", "\u2027", "\u30fb", " ", ""):
+        assert keys.normalize_name(f"일{mark}가정") == "일가정", repr(mark)
+    assert keys.normalize_name("초\u318d중등 교육법") == keys.normalize_name("초.중등교육법") == "초중등교육법"
+    assert keys.normalize_name("가-나(다)법, 라") == "가-나(다)법,라"  # 다른 기호는 그대로
+    for mark in ("\uff0e", "\uff65", "\u2219", "\u119e", "\u2022", "\u22c5"):
+        assert keys.normalize_name(f"일{mark}가정") == "일가정", repr(mark)
+
+
+def test_normalize_name_keeps_dot_between_digits():
+    for written in ("5.18민주화운동 등에 관한 특별법", "5ㆍ18민주화운동 등에 관한 특별법", "5．18 민주화운동 등에 관한 특별법"):
+        assert keys.normalize_name(written) == "5.18민주화운동등에관한특별법", written
+    assert keys.normalize_name("518민주화운동") != keys.normalize_name("5.18민주화운동")
+    assert keys.lawname_key("초.중등교육법", "20") == "lawname:초중등교육법:20"
+
+
+def test_normalize_name_folds_width_and_dot_runs():
+    for mark in ("\u2e31", "\u0387", "\u2024", "..", "\u318d.", ". ."):
+        assert keys.normalize_name(f"일{mark}가정") == "일가정", repr(mark)
+    for written in ("５．１８민주화운동", "5..18민주화운동", "5ㆍ.18민주화운동", "5\u2e3118 민주화운동"):
+        assert keys.normalize_name(written) == "5.18민주화운동", written
+
+
+def test_dot_characters_are_an_explicit_set():
+    assert keys._DOTS == frozenset(".\uff0e\u2024\ufe52\u00b7\u0387\u318d\u119e\u2027\u30fb\uff65\u2022\u2219\u22c5\u2e31")
+    written = (".", "\u00b7", "\u318d", "\u2027", "\u30fb", "\uff65", "\u2022", "\u2219", "\u22c5", "\u119e", "\u2e31", "\u0387")
+    assert all(keys.normalize_name(f"일{mark}가정") == "일가정" for mark in written)
+    # 가운뎃점이 아닌 둥근 기호·옛한글 모음은 그대로 둔다
+    for mark in ("\u2299", "\u22a1", "\u25e6", "\u2023", "\u2043", "\u11a2", "\u119d"):
+        assert keys.normalize_name(f"일{mark}가정") != "일가정", repr(mark)
+
+
+def test_normalize_name_drops_format_characters():
+    for mark in ("\u200b", "\u2060", "\ufeff", "\u200d", "\u00ad"):
+        assert keys.normalize_name(f"일{mark}가정") == "일가정", repr(mark)
+    assert keys.normalize_name("5\u200b.\u200b18") == "5.18"
+
+
+def test_normalize_name_drops_dot_unless_digits_on_both_sides():
+    for written in ("남북.6자", "남북ㆍ6자", "남북 6자"):
+        assert keys.normalize_name(written) == "남북6자", written
+    assert keys.normalize_name("6.남북") == keys.normalize_name("6남북")
+    for written in ("5.18.", "5ㆍ18.", ".5.18"):
+        assert keys.normalize_name(written) == "5.18", written
+
+
+def test_normalize_name_converts_only_width_of_letters_and_digits():
+    assert keys.normalize_name("ＡＢｃ１２\u3000법") == "ABc12법"
+    assert keys.normalize_name("\u1100\u1161법") == "가법"  # 풀어 쓴 한글(NFD)
+    for kept in ("\u3131\u314f", "\u2161", "\u2460", "\u321c", "\uff1a", "\uff08가\uff09"):
+        assert keys.normalize_name(kept) == kept, repr(kept)
+    # 전각 콜론이 lawname 키 구분자가 되지 않는다
+    assert keys.lawname_key("가\uff1a나법", "3").split(":") == ["lawname", "가\uff1a나법", "3"]
+
+
+def test_name_resolver_matches_dot_variants():
+    r = NameResolver()
+    r.add_law("1", "남녀고용평등과 일\u318d가정 양립 지원에 관한 법률")
+    for mark in (".", "\u2027", "\u30fb"):
+        assert r.resolve(f"남녀고용평등과 일{mark}가정 양립 지원에 관한 법률") == "1"
+
+
 def test_name_resolver_names_abbreviation_and_ambiguity():
     r = NameResolver()
     r.add_law("1", "남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률", ["남녀고용평등법"])
@@ -98,3 +161,12 @@ def test_same_mst_new_effective_version_rebuilds_and_rewrites():
     assert needs_rebuild(old, "9", {}, "9-20261001")                 # MST 는 같고 시행일만 달라진 분할 시행
     moved = doc.build_doc("delegation", {**owner, "doc_id": "9-20261001"}, {"mst": "9", "depends_on": {}}, edges)
     assert decide_write(old, moved) == "write"                       # 간선이 같아도 주인 판본 표시는 갱신
+
+
+def test_normalize_name_treats_only_ascii_digits_as_digits():
+    assert keys.normalize_name("٥.١법") == "٥١법"  # 아랍 숫자 사이 점은 지운다
+
+
+def test_lawname_key_keeps_field_count_when_name_has_colon():
+    assert keys.lawname_key("가:나법", "3") == "lawname:가：나법:3"
+    assert keys.lawname_key("가:나법") == "lawname:가：나법"

@@ -13,8 +13,9 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..
 sys.path.append(project_root)
 
 from scripts.utils.logger_config import get_logger
-from scripts.core.extra_targets import EXTRA_ADRULE_NAMES, is_extra_adrule, normalize_name
+from scripts.core.extra_targets import EXTRA_ADRULE_NAMES, is_extra_adrule
 from scripts.core.lawgokr_openapi import search
+from scripts.core.relations.keys import normalize_name
 from scripts.core.run_report import record_failure
 
 logger = get_logger(__name__, scraper_type='adrule')

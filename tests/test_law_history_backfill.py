@@ -57,6 +57,10 @@ class PlanVersionsTest(unittest.TestCase):
     def test_core_list_is_18(self):
         self.assertEqual(len(lh.CORE_LAW_NAMES), 18)
 
+    def test_pick_law_id_matches_period_written_as_middle_dot(self):
+        rows = [{"법령ID": "000900", "법령명한글": "초ㆍ중등교육법"}]
+        self.assertEqual(lh.pick_law_id(rows, "초.중등교육법"), "000900")
+
 
 class ParseTest(unittest.TestCase):
     def test_articles_flatten_paragraph_item_subitem_and_skip_untitled_and_chapter(self):

@@ -20,7 +20,7 @@ from typing import Callable, Collection, Optional
 import requests
 
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
-from scripts.core.annex_units import DOWNLOAD_BASE, annex_number, is_annex_unit
+from scripts.core.annex_units import annex_number, file_url, is_annex_unit
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
 )
@@ -63,7 +63,7 @@ def annexes_from_units(units) -> list[Annex]:
             continue  # 별지 서식은 빈 양식이라 넣지 않는다
         number = annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", ""))
         title = (unit.get("별표제목") or "").strip()
-        pdf, hwp = unit.get("별표서식PDF파일링크"), unit.get("별표서식파일링크")
+        pdf, hwp = file_url(unit.get("별표서식PDF파일링크")), file_url(unit.get("별표서식파일링크"))
         link = pdf or hwp or ""
         layout = _flatten(unit.get("별표내용"))
         text = layout if not link else ""
@@ -72,7 +72,7 @@ def annexes_from_units(units) -> list[Annex]:
         annexes.append(Annex(
             article_number=f"별표{number}",
             title=f"[별표 {number}] {title}".replace("[별표 ]", "[별표]").strip(),
-            url=(DOWNLOAD_BASE + link if link.startswith("/") else link),
+            url=link,
             file_name=(unit.get("별표PDF파일명") if pdf else unit.get("별표HWP파일명")) or f"별표{number}.{'pdf' if pdf else 'hwp'}",
             text=text,
             layout=layout,

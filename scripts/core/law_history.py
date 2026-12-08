@@ -260,6 +260,7 @@ def build_rows(record: dict, version: Version, *, now: Optional[datetime] = None
             meta_extra = law_document_meta(record)
         except Exception:  # noqa: BLE001 - 부가 칸 해석 실패로 판본을 버리지 않는다
             logger.warning("문서 단위 칸 해석 실패: doc_id=%s", version.doc_id, exc_info=True)
+            stats["doc_meta_failed"] = 1
 
     rows = []
     for idx, entry in enumerate(entries, 1):

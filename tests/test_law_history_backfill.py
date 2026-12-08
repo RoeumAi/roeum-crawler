@@ -144,8 +144,9 @@ class BuildRowsTest(unittest.TestCase):
         expected, _ = lh.build_rows(record(), self.version, now=NOW, doc_meta=False)
         with patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), \
              self.assertLogs(lh.logger, "WARNING"):
-            rows, _ = lh.build_rows(record(), self.version, now=NOW)
+            rows, stats = lh.build_rows(record(), self.version, now=NOW)
         self.assertEqual(rows, expected)
+        self.assertEqual(stats["doc_meta_failed"], 1)
 
 
 class LinkChainTest(unittest.TestCase):
@@ -323,6 +324,17 @@ class RunTest(unittest.TestCase):
             calls = api.detail_calls
             self.run_it(FakeLaw(), api, cache_dir=tmp)
         self.assertEqual(api.detail_calls, calls)
+
+    def test_doc_meta_failure_is_counted_in_report(self):
+        from unittest.mock import patch
+        lines = []
+        with patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), \
+             self.assertLogs(lh.logger, "WARNING"):
+            result = backfill.run(args(), FakeLaw(), out=lines.append, get=FakeApi())
+        total = result["total"]
+        self.assertGreater(total["doc_meta_failed"], 0)
+        self.assertEqual(total["failed"], 0)  # 저장은 막지 않는다
+        self.assertTrue(any(f"문서 단위 칸 해석 실패 {total['doc_meta_failed']}" in line for line in lines))
 
     def test_failed_version_blocks_apply(self):
         class BrokenApi(FakeApi):

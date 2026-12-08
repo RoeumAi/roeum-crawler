@@ -1,7 +1,8 @@
-"""법령 상세 응답 `별표단위` 를 읽는 작은 공용 규칙 — 별표 수집(lawgokr_annex)과 서식 목록(law_meta)이 함께 쓴다.
+"""법령·행정규칙 상세 응답 `별표단위` 를 읽는 작은 공용 규칙 — 별표 수집(lawgokr_annex)과 서식 목록(law_meta)이 함께 쓴다.
 
-순수 함수만 둔다(다른 모듈을 import 하지 않는다).
+순수 함수만 둔다(프로젝트의 다른 모듈을 import 하지 않는다).
 """
+from typing import Optional
 
 DOWNLOAD_BASE = "https://www.law.go.kr"
 
@@ -23,3 +24,18 @@ def annex_number(number: str, branch: str = "") -> str:
     if not main:
         return ""
     return f"{main}의{sub}" if sub else str(main)
+
+
+def file_url(value) -> Optional[str]:
+    """파일 링크 칸(문자열 또는 목록) → 비어 있지 않은 첫 값의 https 전체 주소. 값이 없으면 None."""
+    items = value if isinstance(value, list) else [value]
+    link = next((text for item in items if (text := str(item or "").strip())), None)
+    if not link:
+        return None
+    if link.startswith("//"):
+        return "https:" + link
+    if link.startswith("www."):
+        return "https://" + link
+    if link.startswith("/"):
+        return DOWNLOAD_BASE + link
+    return "https://" + link[len("http://"):] if link.startswith("http://") else link

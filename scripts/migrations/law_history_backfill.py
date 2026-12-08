@@ -142,6 +142,8 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
             lh.link_chain(built, previous, have)
             item.update(rows=built, stats=stats, new_rows=[r for r in built if r["chunk_id"] not in have],
                         existing_rows=len(built) - len([r for r in built if r["chunk_id"] not in have]))
+            if stats.get("doc_meta_failed"):
+                out(f"  ⚠ {law['name']} {version.doc_id} 문서 단위 칸 해석 실패 — 이 시행본은 부칙·서식 등 없이 만든다")
             if not built:
                 plan["failed"].append(f"{version.doc_id}: 조문 행이 없음")
         except Exception as exc:  # noqa: BLE001 - 한 시행본 실패는 기록하고 나머지를 본다
@@ -153,7 +155,7 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
 
 def summarize(plans: List[dict], out=print) -> dict:
     total = {"versions": 0, "overlap": 0, "rows": 0, "new_rows": 0, "existing_rows": 0, "annex_rows": 0, "bytes": 0,
-             "failed": 0, "same_day_superseded": 0}
+             "failed": 0, "same_day_superseded": 0, "doc_meta_failed": 0}
     out(f"{'법령':<32}{'시행본':>6}{'겹침':>5}{'제외':>5}{'행':>7}{'별표':>5}{'크기(MB)':>9}{'벡터 포함(MB)':>14}")
     for plan in plans:
         items = plan["versions"]
@@ -173,13 +175,15 @@ def summarize(plans: List[dict], out=print) -> dict:
         total["new_rows"] += sum(len(i["new_rows"]) for i in built)
         total["existing_rows"] += sum(i.get("existing_rows", 0) for i in built)
         total["annex_rows"] += annex
+        total["doc_meta_failed"] += sum(i["stats"].get("doc_meta_failed", 0) for i in built)
         total["bytes"] += size
         total["failed"] += len(plan["failed"])
     with_vec = total["bytes"] + total["rows"] * (EMBEDDING_FLOAT_BYTES + EMBED_FIELDS_BYTES)
     out(f"{'합계':<32}{total['versions']:>6}{total['overlap']:>5}{total['same_day_superseded']:>5}{total['rows']:>7}"
         f"{total['annex_rows']:>5}{total['bytes'] / 1e6:>9.1f}{with_vec / 1e6:>14.1f}")
     out(f"새로 넣을 행 {total['new_rows']:,} · 이미 있는 행 {total['existing_rows']:,} · 겹쳐 건너뛸 시행본 {total['overlap']} · "
-        f"같은 시행일 먼저 공포본 제외 {total['same_day_superseded']} · 실패 {total['failed']}")
+        f"같은 시행일 먼저 공포본 제외 {total['same_day_superseded']} · 실패 {total['failed']} · "
+        f"문서 단위 칸 해석 실패 {total['doc_meta_failed']}")
     out(f"벡터 포함 크기: 행마다 임베딩 1024칸({EMBEDDING_FLOAT_BYTES:,}바이트)+부가 칸 {EMBED_FIELDS_BYTES}바이트를 더한 값. "
         "인덱스·Atlas 벡터 검색 인덱스는 제외")
     total["with_vector_bytes"] = with_vec

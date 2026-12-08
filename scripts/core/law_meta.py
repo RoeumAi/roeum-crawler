@@ -15,15 +15,15 @@
 - `deleted_articles`: [{article_number, deleted_on, effective?}] 삭제된 조. article_number 는 저장 행과 같은 모양('35', '102.2'),
   deleted_on 은 꺾쇠 안 날짜(읽지 못하면 null), effective 는 그 조가 문서 시행일보다 늦게 시행될 때만(공포본 응답이라 시행 전
   삭제가 섞인다)
-- `forms`: [{number?, title, pdf_url?, hwp_url?, deleted?}] 별지 서식 목록(응답 `별표단위` 중 `별표구분` 이 별표가 아닌 것: '서식', 서식집인 '부록' 등). 응답의 서식
-  단위를 하나도 빼지 않는다. 제목 전체가 '삭제 <날짜>' 표시인 자리는 `deleted: true`. 파일 본문은 받지 않는다(임베딩 없음).
+- `forms`: [{number?, title, pdf_url?, hwp_url?, deleted?}](`title` 은 늘 있고 빈 문자열일 수 있다) 별지 서식 목록(응답 `별표단위` 중 `별표구분` 이 별표가 아닌 것: '서식', 서식집인 '부록' 등). 응답의 서식
+  단위를 빼지 않는다(제목·번호·링크가 모두 빈 단위만 제외). 제목 전체가 '삭제 <날짜>' 표시인 자리는 `deleted: true`. 파일 본문은 받지 않는다(임베딩 없음).
   number 는 별표 행과 같은 모양('1', '3의2'), 파일 링크는 판본마다 바뀐다
 """
 import html
 import re
 from typing import Any, Dict, List, Optional, Set
 
-from scripts.core.annex_units import DOWNLOAD_BASE, annex_number, is_annex_unit
+from scripts.core.annex_units import annex_number, file_url, is_annex_unit
 
 META_KEYS = ("addenda", "revision_reason", "abbreviation", "contact_departments",
              "article_effective_dates", "deleted_articles", "forms")
@@ -31,8 +31,10 @@ META_KEYS = ("addenda", "revision_reason", "abbreviation", "contact_departments"
 _DELETED = re.compile(r"^제(\d+)조(?:의(\d+))?\s*삭제\s*(?:<([^>]*)>)?\s*$")
 _DATE = re.compile(r"(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})")
 _EFFECTIVE_SPLIT = re.compile(r"(\d{8}):")
-# 제목 전체가 삭제 표시인 서식 자리: '삭제', '삭  제 <2017. 6. 28.>', '삭제(2017.6.28)'. '삭제신청서' 는 실제 서식이다
-_DELETED_FORM = re.compile(r"삭\s*제\s*(?:<[^>]*>|\([\d.\s]*\))?")
+# 제목 전체가 삭제 표시인 서식 자리: '삭제', '삭  제 <2017. 6. 28.>', '삭제(2017.6.28)', '삭제 〈2017. 6. 28.〉',
+# '삭제 2017. 6. 28.'. '삭제신청서' 는 실제 서식이다
+_DELETED_FORM = re.compile(
+    r"삭\s*제\s*(?:[<〈＜][^>〉＞]*[>〉＞]|[(（][\d.\s]*[)）]|\d{4}\s*\.\s*\d{1,2}\s*\.\s*\d{1,2}\s*\.?)?")
 
 
 def _as_list(value: Any) -> list:
@@ -131,19 +133,6 @@ def parse_departments(value: Any) -> List[dict]:
     return result
 
 
-def _file_url(value: Any) -> Optional[str]:
-    link = next((text for item in _as_list(value) if (text := str(item or "").strip())), None)
-    if not link:
-        return None
-    if link.startswith("//"):
-        return "https:" + link
-    if link.startswith("www."):
-        return "https://" + link
-    if link.startswith("/"):
-        return DOWNLOAD_BASE + link
-    return "https://" + link[len("http://"):] if link.startswith("http://") else link
-
-
 def parse_forms(units: Any) -> List[dict]:
     result = []
     for unit in _as_list(units):
@@ -151,9 +140,11 @@ def parse_forms(units: Any) -> List[dict]:
             continue
         title = " ".join(html.unescape(str(unit.get("별표제목") or "")).split())
         item = {"number": annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", "")), "title": title,
-                "pdf_url": _file_url(unit.get("별표서식PDF파일링크")), "hwp_url": _file_url(unit.get("별표서식파일링크")),
+                "pdf_url": file_url(unit.get("별표서식PDF파일링크")), "hwp_url": file_url(unit.get("별표서식파일링크")),
                 "deleted": bool(_DELETED_FORM.fullmatch(title))}
-        result.append({k: v for k, v in item.items() if v})
+        if not (title or item["number"] or item["pdf_url"] or item["hwp_url"]):
+            continue  # 가리킬 것이 하나도 없는 빈 단위
+        result.append({k: v for k, v in item.items() if v or k == "title"})
     return result
 
 
@@ -209,6 +200,6 @@ def removable_keys(record: Optional[dict]) -> Set[str]:
     # 서식: 별표 덩어리가 와 있고 단위가 모두 별표일 때만(덩어리째 없으면 누락과 구별할 수 없다)
     annexes = law.get("별표")
     units = _as_list(annexes.get("별표단위")) if isinstance(annexes, dict) else []
-    if units and all(isinstance(u, dict) and str(u.get("별표구분") or "").strip() == "별표" for u in units):
+    if units and all(isinstance(u, dict) and is_annex_unit(u) for u in units):
         keys.add("forms")
     return keys

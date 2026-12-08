@@ -177,7 +177,11 @@ class FormsTest(unittest.TestCase):
     def test_deleted_only_when_whole_title_is_the_marker(self):
         for title in ("삭제 &lt;2017. 6. 28.&gt;", "삭  제 &lt;2017.6.28&gt;", "삭제&lt; 2017. 6. 28.&gt;", "삭제(2017.6.28)", "삭제"):
             self.assertTrue(parse_forms(form("0001", title))[0].get("deleted"), title)
-        for title in ("삭제신청서", "삭제 요청서", "삭제(개인정보) 신청서", "개인정보 삭제"):
+        # 고용노동부 145개 법령 응답의 실제 삭제 자리 제목(2026-12-08). 전각 괄호·괄호 없는 날짜는 응답에서 보지 못한 대비
+        for title in ("삭제 &lt;2010.12.22&gt;", "삭제&lt;2007.3.29&gt;", "삭제 &lt;2014.9.25.&gt;", "삭제 &lt; 2023. 6. 30.&gt;",
+                      "삭제 〈2017. 6. 28.〉", "삭제 ＜2017. 6. 28.＞", "삭제（2017.6.28）", "삭제 2017. 6. 28.", "삭제 2017.6.28"):
+            self.assertTrue(parse_forms(form("0001", title))[0].get("deleted"), title)
+        for title in ("삭제 2017년 정비 신청서", "삭제 2017. 6. 28. 이전 신청서", "삭제신청서", "삭제 요청서", "삭제(개인정보) 신청서", "개인정보 삭제"):
             self.assertNotIn("deleted", parse_forms(form("0001", title))[0], title)
 
     def test_every_non_annex_kind_is_a_form_and_annexes_get_the_rest(self):
@@ -198,6 +202,20 @@ class FormsTest(unittest.TestCase):
 
     def test_unicode_digit_number_is_ignored_not_raised(self):
         self.assertEqual(parse_forms(form("²", "가", branch="²")), [{"title": "가"}])
+
+    def test_empty_unit_is_skipped_and_title_is_always_there(self):
+        self.assertEqual(parse_forms([form("0000", " "), {"별표구분": "서식"}]), [])
+        self.assertNotIn("forms", law_document_meta({"법령": {"별표": {"별표단위": [form("0000", "")]}}}))
+        self.assertEqual(parse_forms([form("0002", ""), form("0000", "", 별표서식파일링크="/LSW/a")]),
+                         [{"number": "2", "title": ""}, {"title": "", "hwp_url": "https://www.law.go.kr/LSW/a"}])
+
+    def test_annex_rows_use_the_same_link_rule(self):
+        for link, expected in (("//www.law.go.kr/LSW/a", "https://www.law.go.kr/LSW/a"),
+                               ("www.law.go.kr/LSW/a", "https://www.law.go.kr/LSW/a"),
+                               ("http://www.law.go.kr/LSW/a", "https://www.law.go.kr/LSW/a"),
+                               (["", "/LSW/a"], "https://www.law.go.kr/LSW/a")):
+            unit_ = form("0001", "표", kind="별표", 별표서식PDF파일링크=link)
+            self.assertEqual(annexes_from_units(unit_)[0].url, expected, link)
 
     def test_parser_module_does_not_load_network_stack(self):
         import subprocess
@@ -346,6 +364,13 @@ class BackfillTest(unittest.TestCase):
             stat = self.run_tool(apply=True, unset_vanished=True, doc_ids={"285279-20261008"})
             self.assertEqual({k: rep["metadata"].get(k) for k in stored}, stored, law)
             self.assertEqual((stat["written"], sum(stat["unset_keys"].values())), (0, 0))
+
+    def test_blank_kind_counts_as_annex_for_unset(self):
+        rep = self.stale_rep()
+        record = self.fetch("law", "285279")
+        record["법령"]["별표"] = {"별표단위": [form("0001", "표", kind="")]}
+        self.run_tool(apply=True, unset_vanished=True)
+        self.assertNotIn("forms", rep["metadata"])
 
     def test_missing_annex_block_keeps_forms(self):
         rep = self.db["law"].docs[2]

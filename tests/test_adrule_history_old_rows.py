@@ -478,7 +478,7 @@ class ArgsTest(unittest.TestCase):
     def test_annual_targets_are_unique(self):
         ids = [adrule_id for adrule_id, _, _ in hi.ANNUAL_NOTICES]
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(15, len(ids))
+        self.assertEqual(6, len(ids))
         self.assertEqual(Namespace, type(hi.parse_args(["--annual"])))
 
 

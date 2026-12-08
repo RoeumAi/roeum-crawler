@@ -21,14 +21,22 @@ def needs_rebuild(existing: Optional[dict], mst: str, depends_on: Dict[str, str]
             or existing.get("parser_version") != PARSER_VERSION)
 
 
+def same_version(existing: Optional[dict], new_doc: dict) -> bool:
+    """저장 문서와 새 문서의 계산 기준(주인 판본·MST·하위 법령 판본·파서 판)이 같은가."""
+    if not existing:
+        return False
+    source = existing.get("source") or {}
+    return (existing.get("parser_version") == new_doc["parser_version"]
+            and (existing.get("owner") or {}).get("doc_id") == (new_doc.get("owner") or {}).get("doc_id")
+            and source.get("mst") == new_doc["source"].get("mst")
+            and source.get("depends_on") == new_doc["source"].get("depends_on"))
+
+
 def decide_write(existing: Optional[dict], new_doc: dict, *, force: bool = False) -> str:
     """"write" | "unchanged" | "held"(간선 급감). 해시가 같으면 쓰지 않아 updated_at 이 바뀌지 않는다."""
     if not existing:
         return "write"
-    if existing.get("edges_hash") == new_doc["edges_hash"] and existing.get("parser_version") == new_doc["parser_version"] \
-            and (existing.get("owner") or {}).get("doc_id") == (new_doc.get("owner") or {}).get("doc_id") \
-            and (existing.get("source") or {}).get("mst") == new_doc["source"].get("mst") \
-            and (existing.get("source") or {}).get("depends_on") == new_doc["source"].get("depends_on"):
+    if existing.get("edges_hash") == new_doc["edges_hash"] and same_version(existing, new_doc):
         return "unchanged"
     old_edges = int((existing.get("counts") or {}).get("edges") or 0)
     if not force and old_edges and new_doc["counts"]["edges"] < old_edges * HOLD_RATIO:

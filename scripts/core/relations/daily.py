@@ -2,6 +2,9 @@
 
 설정(`config.RELATION_SYNC.enabled`)이 꺼져 있으면 아무것도 하지 않는다. 어떤 실패도 일일 실행의 종료코드를 바꾸지 않는다
 (수집 실패로 세지 않고 일일 요약 줄만 WARN 으로 만든다, 설계 8절). 결과는 `--out` JSON 으로 남겨 일일 요약이 읽는다.
+
+판본(MST)이 같아도 법제처 연결 자료는 달라질 수 있어(2026-12-08 핵심 18건 위임 간선이 같은 날 3,331 → 3,437) 매번 다시
+계산하고, 간선 해시가 다를 때만 쓴다(`recheck`).
 """
 import argparse
 import json
@@ -20,7 +23,7 @@ def run(out_path: str = "") -> dict:
         from scripts.core.database.mongo_client import get_mongo_db
         from scripts.core.lawgokr_maintenance import probe_maintenance
         from scripts.core.relations.sync import run_sync
-        summary = run_sync(get_mongo_db(), apply=True, scope=RELATION_SYNC.scope,
+        summary = run_sync(get_mongo_db(), apply=True, scope=RELATION_SYNC.scope, recheck=True,
                            pause_seconds=RELATION_SYNC.pause_seconds, maintenance=probe_maintenance,
                            deadline=time.monotonic() + RELATION_SYNC.time_budget_seconds)
         result = summary.as_dict()

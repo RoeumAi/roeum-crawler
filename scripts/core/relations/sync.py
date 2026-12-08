@@ -15,7 +15,7 @@ from scripts.core.relations import delegation, doc, fetch, hierarchy, keys
 from scripts.core.relations.delegation import ShapeError
 from scripts.core.relations.name_resolver import NameResolver, strip_abbreviation
 from scripts.core.relations.store import RelationStore
-from scripts.core.relations.sync_plan import needs_rebuild
+from scripts.core.relations.sync_plan import needs_rebuild, same_version
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,7 @@ class Summary:
     held_targets: List[str] = field(default_factory=list)
     skipped: Counter = field(default_factory=Counter)
     unresolved: List[str] = field(default_factory=list)
+    changed_same_version: List[str] = field(default_factory=list)  # 판본은 그대로인데 간선이 달라져 다시 쓴 대상
     previews: List[dict] = field(default_factory=list)
     maintenance: bool = False
     stopped_early: bool = False
@@ -75,6 +76,7 @@ class Summary:
                 "held": len(self.held_targets), "failed": len(self.failed_targets),
                 "updated_total": updated, "failed_targets": self.failed_targets, "held_targets": self.held_targets,
                 "skipped": dict(self.skipped), "unresolved": len(self.unresolved),
+                "changed_same_version": self.changed_same_version,
                 "maintenance": self.maintenance, "stopped_early": self.stopped_early}
 
 
@@ -127,7 +129,9 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
              owner_ids: Optional[List[str]] = None, force: bool = False, pause_seconds: float = 1.0,
              deadline: Optional[float] = None, maintenance: Optional[Callable[[], Optional[str]]] = None,
              get: Optional[Callable] = None, sleep: Callable[[float], None] = time.sleep,
-             clock: Callable[[], float] = time.monotonic, owners: Optional[List[Owner]] = None) -> Summary:
+             clock: Callable[[], float] = time.monotonic, owners: Optional[List[Owner]] = None,
+             recheck: bool = False) -> Summary:
+    """`recheck` 는 판본이 그대로여도 다시 계산해 간선 해시가 다르면 쓴다(간선 급감 막이는 유지, `force` 와 다름)."""
     summary = Summary()
     # 이름 해석·하위 법령 판본은 범위와 상관없이 현행 법령 전체로 한다. 범위는 계산할 주인만 좁힌다.
     everyone = load_owners(database, "all") if owners is None else owners
@@ -164,7 +168,8 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 return summary
             target = f"relation:{kind}:{owner.key}"
             depends_on = _dependents(owner, resolver, by_id)
-            if not force and not needs_rebuild(store.get(doc.doc_id(kind, owner.key)), owner.mst, depends_on, owner.doc_id):
+            existing = store.get(doc.doc_id(kind, owner.key))
+            if not (force or recheck) and not needs_rebuild(existing, owner.mst, depends_on, owner.doc_id):
                 summary.counts[kind]["unchanged"] += 1
                 continue
             try:
@@ -180,6 +185,10 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 summary.held_targets.append(target)
             elif verdict == "write":
                 summary.counts[kind]["updated"] += 1
+                if same_version(existing, new_doc):
+                    change = f"{target} {existing['counts']['edges']}→{new_doc['counts']['edges']}"
+                    logger.warning("판본은 같은데 간선이 달라 다시 씀: %s", change)
+                    summary.changed_same_version.append(change)
             else:
                 summary.counts[kind]["unchanged"] += 1
     return summary

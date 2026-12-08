@@ -163,6 +163,59 @@ def test_shrunk_result_is_held_and_force_overrides(patched, monkeypatch):
     assert forced.held_targets == [] and RelationStore(db).get("delegation:law:001872")["source"]["mst"] == "300000"
 
 
+def test_recheck_rewrites_when_same_version_gives_different_edges(patched, monkeypatch):
+    db = make_db()
+    full = load("lsDelegated")
+    partial = json.loads(json.dumps(full))
+    items = partial
+    while "위임조문정보" not in items:
+        items = next(v for v in items.values() if isinstance(v, dict))
+    items["위임조문정보"] = items["위임조문정보"][:-5]                      # 법제처 연결 자료가 덜 채워진 날
+    monkeypatch.setattr(fetch, "fetch_delegated", lambda law_id, get=None: partial)
+    run(db, apply=True, owner_ids=["001872"], kinds=["delegation"])
+    before = RelationStore(db).get("delegation:law:001872")["counts"]["edges"]
+    monkeypatch.setattr(fetch, "fetch_delegated", lambda law_id, get=None: full)
+    skipped = run(db, apply=True, owner_ids=["001872"], kinds=["delegation"])
+    assert skipped.as_dict()["updated_total"] == 0                            # 판정만으로는 다시 계산하지 않는다
+    summary = run(db, apply=True, owner_ids=["001872"], kinds=["delegation"], recheck=True)
+    after = RelationStore(db).get("delegation:law:001872")["counts"]["edges"]
+    assert after > before and summary.counts["delegation"]["updated"] == 1
+    assert summary.as_dict()["changed_same_version"] == [f"relation:delegation:law:001872 {before}→{after}"]
+
+
+def test_recheck_with_same_edges_calls_api_but_does_not_write(patched):
+    db = make_db()
+    run(db, apply=True, owner_ids=["001872"])
+    stored = json.dumps(db["law_relation"].docs, sort_keys=True)
+    patched.clear()
+    summary = run(db, apply=True, owner_ids=["001872"], recheck=True)
+    assert patched["delegated"] == 1 and patched["hierarchy"] >= 1
+    assert summary.as_dict()["unchanged"] == 2 and summary.as_dict()["changed_same_version"] == []
+    assert json.dumps(db["law_relation"].docs, sort_keys=True) == stored      # updated_at 도 그대로
+
+
+def test_recheck_keeps_shrink_guard(patched, monkeypatch):
+    db = make_db()
+    run(db, apply=True, owner_ids=["001872"], kinds=["delegation"])
+    stored = json.dumps(db["law_relation"].docs, sort_keys=True)
+    monkeypatch.setattr(fetch, "fetch_delegated", lambda law_id, get=None: {"lsDelegated": {"법령": {"위임조문정보": []}}})
+    monkeypatch.setattr(fetch, "fetch_thdcmp", lambda mst, get=None: {"X": {"위임조문삼단비교": {"법률조문": []}}})
+    summary = run(db, apply=True, owner_ids=["001872"], kinds=["delegation"], recheck=True)
+    assert summary.held_targets == ["relation:delegation:law:001872"]
+    assert summary.as_dict()["changed_same_version"] == []
+    assert json.dumps(db["law_relation"].docs, sort_keys=True) == stored
+
+
+def test_version_change_is_not_reported_as_same_version(patched):
+    db = make_db()
+    run(db, apply=True, owner_ids=["001872"], kinds=["delegation"])
+    for row in db["law"].docs:
+        if row["doc_id"] == "285279":
+            row["doc_id"] = "300000"
+    summary = run(db, apply=True, owner_ids=["001872"], kinds=["delegation"], recheck=True)
+    assert summary.counts["delegation"]["updated"] == 1 and summary.as_dict()["changed_same_version"] == []
+
+
 def test_maintenance_skips_stage(patched):
     db = make_db()
     summary = run(db, apply=True, maintenance=lambda: "점검 시간 미표시")

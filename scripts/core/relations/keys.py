@@ -8,21 +8,31 @@
 | 행정규칙 | adrule:{행정규칙ID} | adrule:22131 |
 """
 import re
+import unicodedata
 from typing import Optional, Tuple
 
 # 가운뎃점으로 쓰이는 글자들: . · ㆍ ‧ ・ ． ･ ∙ ᆞ • ⋅
-_DOTS = re.compile(r"[.\u00b7\u318d\u2027\u30fb\uff0e\uff65\u2219\u119e\u2022\u22c5]")
+# 가운뎃점으로 쓰이는 글자의 유니코드 이름 끝말. ㆍ는 NFKC 뒤 'HANGUL JUNGSEONG ARAEA' 가 된다
+_DOT_NAME_ENDINGS = ("MIDDLE DOT", "RAISED DOT", "SINOLOGICAL DOT", "DOT OPERATOR", "BULLET", "BULLET OPERATOR",
+                     "HYPHENATION POINT", "ARAEA")
 _NAME_NOISE = re.compile(r"(?<!\d)\.(?!\d)")
 _CLAUSE = re.compile(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?")
+
+
+def _is_dot(char: str) -> bool:
+    name = unicodedata.name(char, "")
+    return char == "." or (" WITH " not in name and name.endswith(_DOT_NAME_ENDINGS))
 
 
 def normalize_name(name: str) -> str:
     """법령 이름 비교·키용(띄어쓰기·가운뎃점 모양 차이 무시, 마침표를 가운뎃점으로 쓴 인용 포함). 이름 비교는 이 함수만 쓴다.
 
-    숫자에 붙은 점은 '.' 하나로 남긴다('5.18'·'5ㆍ18' → '5.18'. 지우면 '518' 이 되어 다른 수와 섞인다).
+    전각·호환 글자는 먼저 NFKC 로 맞춘다. 숫자에 붙은 점은 '.' 하나로 남긴다('5.18'·'5ㆍ18'·'5..18' → '5.18'.
+    지우면 '518' 이 되어 다른 수와 섞인다). 이 규칙을 바꾸면 `doc.PARSER_VERSION` 을 올린다.
     """
-    spaced_out = re.sub(r"\s", "", _DOTS.sub(".", name or ""))
-    return _NAME_NOISE.sub("", spaced_out)
+    text = unicodedata.normalize("NFKC", name or "")
+    dotted = "".join("." if _is_dot(c) else c for c in text if not c.isspace())
+    return _NAME_NOISE.sub("", re.sub(r"\.{2,}", ".", dotted))
 
 
 def article_number(number, branch=None) -> Optional[str]:

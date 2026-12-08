@@ -43,6 +43,13 @@ def test_normalize_name_keeps_dot_between_digits():
     assert keys.lawname_key("초.중등교육법", "20") == "lawname:초중등교육법:20"
 
 
+def test_normalize_name_folds_width_and_dot_runs():
+    for mark in ("\u2e31", "\u0387", "\u2024", "\u2e33", "\ua78f", "..", "\u318d.", ". ."):
+        assert keys.normalize_name(f"일{mark}가정") == "일가정", repr(mark)
+    for written in ("５．１８민주화운동", "5..18민주화운동", "5ㆍ.18민주화운동", "5\u2e3118 민주화운동"):
+        assert keys.normalize_name(written) == "5.18민주화운동", written
+
+
 def test_name_resolver_matches_dot_variants():
     r = NameResolver()
     r.add_law("1", "남녀고용평등과 일\u318d가정 양립 지원에 관한 법률")

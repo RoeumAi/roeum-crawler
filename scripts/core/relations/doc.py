@@ -9,7 +9,7 @@ INDEX_NAME = "idx_kind_to_keys_decided"
 INDEX_KEYS = [("kind", 1), ("to_keys", 1), ("owner.decided_at", -1)]
 
 KINDS = ("delegation", "hierarchy", "penalty", "case_citation")
-PARSER_VERSION = 1
+PARSER_VERSION = 2  # 2: 법령 이름 비교 규칙(lawname 키·이름 해석) 변경
 
 
 def doc_id(kind: str, owner_key: str) -> str:

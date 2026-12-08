@@ -9,6 +9,7 @@ AI 쪽 법령 이름 색인(chat_generation)이 옛 이름으로 물어도 지�
 - 대표 행 하나가 아니라 **그 법의 행에** 넣는다: 읽는 쪽이 (법령ID, 제목)마다 시행일이 가장 늦은 행 중 아무 하나의
   metadata 를 쓴다(계약 `legal-sources-fetch.md` D7 "on the law's rows").
 """
+import time
 from typing import Callable, Dict, List, Optional
 
 from scripts.core.lawgokr_openapi import OpenApiError, search
@@ -16,6 +17,7 @@ from scripts.core.relations.keys import normalize_name
 from scripts.core.relations.name_resolver import strip_abbreviation
 
 META_KEY = "former_titles"
+REQUEST_INTERVAL_SECONDS = 1.0  # 일일 저장의 상세 호출 바로 뒤, 그리고 연혁 목록 쪽 사이
 
 
 def former_titles(history: List[dict], law_id: str, title: str) -> List[str]:
@@ -39,11 +41,15 @@ def former_titles(history: List[dict], law_id: str, title: str) -> List[str]:
 
 def fetch_history(law_id: str, get: Optional[Callable] = None) -> List[dict]:
     """법령 하나의 연혁 목록. 이 법령ID 의 행을 하나도 못 받으면 OpenApiError(빈 목록으로 넘기지 않는다)."""
-    history = list(search("eflaw", {"LID": law_id, "nw": "1,2,3"}, row_keys=("law",), get=get))
+    history = list(search("eflaw", {"LID": law_id, "nw": "1,2,3"}, row_keys=("law",), get=get,
+                          pause_seconds=REQUEST_INTERVAL_SECONDS))
     if not any(str(r.get("법령ID") or "") == str(law_id) for r in history):
         raise OpenApiError(f"law.go.kr Open API 법령 연혁이 비어 있음: LID={law_id}")
     return history
 
 
-def fetch_former_titles(law_id: str, title: str, get: Optional[Callable] = None) -> List[str]:
+def fetch_former_titles(law_id: str, title: str, get: Optional[Callable] = None,
+                        sleep: Callable[[float], None] = time.sleep) -> List[str]:
+    """일일 저장이 쓴다. 앞선 Open API 호출과 간격을 두고 부른다."""
+    sleep(REQUEST_INTERVAL_SECONDS)
     return former_titles(fetch_history(law_id, get), law_id, title)

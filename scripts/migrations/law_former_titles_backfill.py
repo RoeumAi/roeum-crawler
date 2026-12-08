@@ -6,6 +6,7 @@
 `metadata.former_titles` 한 칸만 `$set` 한다. 본문·해시·임베딩·`metadata.updated_at` 은 건드리지 않는다(재임베딩 없음).
 옛 이름이 없는 행에 이미 값이 있으면 지우지 않고 센다(`kept_without_history`). `--clear` 를 주면 그 칸을 지운다. 연혁 조회가 실패한 법은 건너뛰고 종료코드 1.
 `--apply` 는 바꾸기 전 값을 남길 `--backup <새 파일>` 이 필요하다(줄마다 `_id`·`law_id`·`before`, 칸이 없었으면 null).
+되돌리기: `before` 가 null 이면 그 행의 칸을 지우고, 아니면 `before` 값으로 `$set` 한다.
 
     python3 manual.py fix:former-titles                                   # 미리 보기(운영 DB 읽기만 + 연혁 API)
     python3 manual.py fix:former-titles --law-id 000130                   # 이 법만
@@ -30,24 +31,31 @@ FIELD = f"metadata.{META_KEY}"
 BATCH = 1000
 
 
-def stored_rows(collection, law_ids: Optional[set] = None) -> Dict[str, List[dict]]:
-    """법령ID → [{_id, metadata}]. 법령ID가 없는 행은 연혁을 물을 수 없어 뺀다."""
+def stored_rows(collection, law_ids: Optional[set] = None,
+                skipped: Optional[Dict[str, int]] = None) -> Dict[str, List[dict]]:
+    """법령ID → [{_id, metadata}]. 법령ID 가 없거나 숫자가 아닌 행(일일 수집의 대체값 = 법령 이름)은 연혁을 물을 수
+    없어 빼고, 숫자가 아닌 것은 `skipped` 에 값마다 행 수를 센다."""
     query = {"metadata.law_id": {"$in": sorted(law_ids)}} if law_ids else {}
     rows: Dict[str, List[dict]] = {}
     for row in collection.find(query, {"title": 1, "metadata.law_id": 1, FIELD: 1}):
         law_id = str((row.get("metadata") or {}).get("law_id") or "")
-        if law_id:
+        if law_id.isdigit():
             rows.setdefault(law_id, []).append(row)
+        elif law_id and skipped is not None:
+            skipped[law_id] = skipped.get(law_id, 0) + 1
     return rows
 
 
 def run(db, *, law_ids: Optional[set] = None, apply: bool = False, backup=None, clear: bool = False,
         fetch: Callable = fetch_history, sleep: Callable = time.sleep, out=print) -> dict:
     collection = db["law"]
-    documents = stored_rows(collection, law_ids)
+    skipped: Dict[str, int] = {}
+    documents = stored_rows(collection, law_ids, skipped)
+    for value, count in sorted(skipped.items()):
+        out(f"  법령ID 아님: law_id={value} ({count}행)")
     stat = {"laws": len(documents), "rows": sum(len(v) for v in documents.values()), "fetch_failed": 0,
             "laws_with_former_titles": 0, "laws_to_write": 0, "rows_to_write": 0, "rows_written": 0,
-            "rows_to_clear": 0, "rows_cleared": 0, "kept_without_history": 0}
+            "rows_to_clear": 0, "rows_cleared": 0, "kept_without_history": 0, "rows_not_law_id": sum(skipped.values())}
     for law_id, rows in sorted(documents.items()):
         try:
             history = fetch(law_id)

@@ -25,7 +25,7 @@ from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_art
 from scripts.core.lawgokr_page import dump_error_artifacts, load_rendered_page
 from scripts.core.lawgokr_annex import annex_metadata, collect_annex_articles, stored_unrestored_annexes
 from scripts.core.lawgokr_stable_id import fetch_record, stable_law_id as read_stable_law_id
-from scripts.core.run_report import LAWGOKR_API_ERROR, note_failed_document, note_reason
+from scripts.core.run_report import LAWGOKR_API_ERROR, note_annex, note_failed_document, note_reason
 
 logger = get_logger(__name__, scraper_type='law')
 
@@ -335,24 +335,25 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
                 annex_failed = 1
 
         # 옛 이름은 법령ID 로만 물을 수 있다(대체 law_id 는 법령 이름이다). 상세 응답 자체가 없으면(None) 위 별표
-        # 수집이 이미 실패로 남겼고, 응답은 있는데 법령ID 가 없으면 여기서 실패로 남긴다.
-        former_titles, former_problem = [], None
+        # 수집이 이미 실패로 남겼다. 응답은 있는데 법령ID 가 없는 것은 다시 받아도 같으므로 실패가 아니라 건수로 알린다.
+        former_titles, former_checked = [], False
         if stable_law_id:
             try:
                 former_titles = fetch_former_titles(stable_law_id, unified_doc.get("title", ""))
+                former_checked = True
             except Exception as e:  # noqa: BLE001 - 본문은 저장하고 문서는 실패로 남겨 다음 실행이 다시 받는다
-                former_problem = f"법령 연혁(옛 이름) 조회 실패: {e}"
+                detail = f"법령 연혁(옛 이름) 조회 실패: {e}"
+                logger.error(f"{detail} (doc_id={base_doc_id})")
+                if not annex_failed:
+                    note_reason(LAWGOKR_API_ERROR)
+                    note_failed_document(f"doc:{base_doc_id}", unified_doc.get("title", ""), LAWGOKR_API_ERROR, detail)
+                    annex_failed = 1
         elif record:
-            former_problem = "상세 응답에 법령ID 가 없어 옛 이름을 확인하지 못함"
-        if former_problem:
-            logger.error(f"{former_problem} (doc_id={base_doc_id})")
-            if not annex_failed:
-                note_reason(LAWGOKR_API_ERROR)
-                note_failed_document(f"doc:{base_doc_id}", unified_doc.get("title", ""), LAWGOKR_API_ERROR, former_problem)
-                annex_failed = 1
+            logger.warning(f"상세 응답에 법령ID 가 없어 옛 이름을 확인하지 못함: doc_id={base_doc_id}")
+            note_annex("former_unknown")
 
         # 2. 각 조마다 독립 문서 생성 및 저장
-        return save_articles(
+        action = save_articles(
             repo, articles,
             build_doc=_article_doc_builder(unified_doc, base_doc_id, law_id, dept_code, document_meta, former_titles),
             log_action=_log_action,
@@ -360,6 +361,13 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             annex_failed=annex_failed,
             logger=logger,
         )
+        if former_checked and not former_titles:  # 연혁이 정정돼 옛 이름이 없어진 판: 남은 값을 지운다
+            try:
+                repo.collection.update_many({"doc_id": base_doc_id, f"metadata.{FORMER_TITLES}": {"$exists": True}},
+                                            {"$unset": {f"metadata.{FORMER_TITLES}": ""}})
+            except Exception as e:  # noqa: BLE001 - 저장은 끝났다. 남은 값은 fix:former-titles --clear 가 지운다
+                logger.warning(f"낡은 옛 이름 지우기 실패: doc_id={base_doc_id}: {e}")
+        return action
 
     except Exception as e:
         logger.error(f"MongoDB 저장 중 오류 발생: {str(e)}")

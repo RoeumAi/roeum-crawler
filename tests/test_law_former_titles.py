@@ -9,6 +9,7 @@ from scripts.core.law_former_titles import fetch_former_titles, former_titles
 from scripts.core.lawgokr_openapi import OpenApiError
 from scripts.law.logic import scraper as law_scraper
 from scripts.migrations import law_former_titles_backfill as backfill
+from scripts.notify import daily_summary
 
 
 def row(name, effective, code="연혁", law_id="000130"):
@@ -122,10 +123,46 @@ def test_daily_save_history_failure_keeps_body_and_marks_incomplete():
     assert result == "" and len(repo.saved) == 2 and repo.marks == [False]
 
 
-def test_daily_save_without_stable_id_is_marked_incomplete():
+def test_daily_save_without_stable_id_is_counted_not_failed():
     asked = []
-    result, repo = save(lambda *a: asked.append(a), stable=None, record={"법령": {}})
-    assert result == "" and repo.marks == [False] and asked == []
+    with patch.object(law_scraper, "note_annex") as noted:
+        result, repo = save(lambda *a: asked.append(a), stable=None, record={"법령": {}})
+    assert result == "new_version" and repo.marks == [True] and asked == []
+    noted.assert_called_once_with("former_unknown")
+
+
+def test_daily_save_with_no_former_names_clears_a_stored_value():
+    _, repo = save(lambda law_id, title: [])
+    repo.collection.update_many.assert_called_once_with(
+        {"doc_id": "1", "metadata.former_titles": {"$exists": True}}, {"$unset": {"metadata.former_titles": ""}})
+
+
+def test_daily_save_keeps_the_stored_value_when_history_fails_or_has_names():
+    def boom(law_id, title):
+        raise OpenApiError("down")
+    for fetch in (boom, lambda law_id, title: ["옛 법"]):
+        _, repo = save(fetch)
+        repo.collection.update_many.assert_not_called()
+
+
+def test_daily_lookup_waits_before_calling_the_api():
+    waits = []
+    response = Mock()
+    response.json.return_value = {"LawSearch": {"totalCnt": "1", "law": [row("지금 법", "20200101")]}}
+    assert fetch_former_titles("000130", "지금 법", get=lambda *a, **k: response, sleep=waits.append) == []
+    assert waits == [1.0]
+
+
+def test_summary_reports_unknown_former_names_on_their_own_line():
+    lines = daily_summary.annex_lines({"law": {"annex": {"former_unknown": 2}}})
+    assert lines == ["🏷 법령 옛 이름 확인 못 함 2건(상세 응답에 법령ID 없음)"]
+
+
+def test_backfill_counts_rows_whose_law_id_is_not_a_number():
+    collection = Laws([{"_id": 9, "title": "어떤 법", "metadata": {"law_id": "어떤 법"}}])
+    asked = []
+    stat = backfill.run({"law": collection}, fetch=asked.append, sleep=lambda s: None, out=lambda *a: None)
+    assert (stat["laws"], stat["rows_not_law_id"], stat["fetch_failed"], asked) == (0, 1, 0, [])
 
 
 class Laws:

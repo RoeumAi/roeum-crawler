@@ -11,13 +11,19 @@ import re
 from typing import Optional, Tuple
 
 # 공백과 가운뎃점 자리에 섞여 쓰이는 글자: . · (U+00B7) ㆍ(U+318D) ‧(U+2027) ・(U+30FB)
-_NAME_NOISE = re.compile(r"[\s.\u00b7\u318d\u2027\u30fb]")
+# 가운뎃점으로 쓰이는 글자들: . · ㆍ ‧ ・ ． ･ ∙
+_DOTS = re.compile(r"[.\u00b7\u318d\u2027\u30fb\uff0e\uff65\u2219]")
+_NAME_NOISE = re.compile(r"(?<!\d)\.(?!\d)")
 _CLAUSE = re.compile(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?")
 
 
 def normalize_name(name: str) -> str:
-    """법령 이름 비교·키용(띄어쓰기·가운뎃점 모양 차이 무시, 마침표를 가운뎃점으로 쓴 인용 포함). 이름 비교는 이 함수만 쓴다."""
-    return _NAME_NOISE.sub("", name or "")
+    """법령 이름 비교·키용(띄어쓰기·가운뎃점 모양 차이 무시, 마침표를 가운뎃점으로 쓴 인용 포함). 이름 비교는 이 함수만 쓴다.
+
+    숫자에 붙은 점은 '.' 하나로 남긴다('5.18'·'5ㆍ18' → '5.18'. 지우면 '518' 이 되어 다른 수와 섞인다).
+    """
+    spaced_out = re.sub(r"\s", "", _DOTS.sub(".", name or ""))
+    return _NAME_NOISE.sub("", spaced_out)
 
 
 def article_number(number, branch=None) -> Optional[str]:

@@ -21,6 +21,7 @@ from scripts.core.database.source_versioning import enrich_source_document
 from scripts.core.identifiers import article_chunk_id
 from scripts.core.law_meta import iso_day, law_document_meta
 from scripts.core.lawgokr_annex import annexes_from_units
+from scripts.core.relations.keys import normalize_name
 from scripts.law.logic.version_doc_id import version_doc_id
 
 SOURCE_ID = "lawgokr-eflaw-history"
@@ -34,14 +35,6 @@ DEFAULT_SINCE_YEAR = 2015
 BASE_LAWS = ("근로기준법", "최저임금법", "근로자퇴직급여 보장법", "남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률",
              "고용보험법", "산업안전보건법")
 CORE_LAW_NAMES = tuple(name for base in BASE_LAWS for name in (base, f"{base} 시행령", f"{base} 시행규칙"))
-
-_NAME_NOISE = re.compile(r"[\sㆍ·・]")
-
-
-def normalize_name(name: str) -> str:
-    """법령 이름 비교용(띄어쓰기·가운뎃점 모양 차이 무시)."""
-    return _NAME_NOISE.sub("", name or "")
-
 
 @dataclass(frozen=True)
 class Version:

@@ -3,6 +3,7 @@ import hashlib
 import json
 from datetime import datetime
 from typing import Dict, Iterable, List, Optional
+from zoneinfo import ZoneInfo
 
 COLLECTION = "law_relation"
 INDEX_NAME = "idx_kind_to_keys_decided"
@@ -48,7 +49,8 @@ def edges_hash(edges: Iterable[dict]) -> str:
 
 
 def now_iso() -> str:
-    return datetime.now().isoformat()
+    """한국 시각(표시 없는 ISO 글). 삭제 확인의 '날마다'를 이 날짜로 센다."""
+    return datetime.now(ZoneInfo("Asia/Seoul")).replace(tzinfo=None).isoformat()
 
 
 def with_extra_edges(document: Dict, extra: List[dict]) -> Dict:

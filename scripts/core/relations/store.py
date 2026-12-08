@@ -2,7 +2,7 @@
 from typing import Dict, Iterable, List, Optional
 
 from scripts.core.relations.doc import COLLECTION, INDEX_KEYS, INDEX_NAME
-from scripts.core.relations.sync_plan import Decision, decide_write
+from scripts.core.relations.sync_plan import Decision, decide_write, same_version
 
 
 STATE_COLLECTION = "law_relation_state"  # 일일 단계가 어디까지 계산했는지(관계 문서와 섞지 않는다)
@@ -27,7 +27,7 @@ class RelationStore:
     def write(self, doc: dict, existing: Optional[dict], *, apply: bool, force: bool = False) -> Decision:
         """`existing`(이미 읽은 저장 문서)과 견줘 판정하고 반영한다. apply 가 거짓이면 판정만 한다.
 
-        새 문서를 쓰면 `held` 기록은 함께 사라진다. "pending" 은 간선이 달라졌으면 `merged` 를 쓰고, 같으면 간선·updated_at 은
+        새 문서를 쓰면 `held` 기록은 함께 사라진다. "pending" 은 간선이나 판본이 달라졌으면 `merged` 를 쓰고, 같으면 간선·updated_at 은
         두고 `held` 만 갱신한다. 그 밖에 쓰지 않는 판정은 남은 `held` 를 지운다."""
         decision = decide_write(existing, doc, force=force)
         if not apply:
@@ -35,7 +35,8 @@ class RelationStore:
         if decision.verdict in ("write", "removed"):
             self.collection.replace_one({"_id": doc["_id"]}, doc, upsert=True)
         elif decision.verdict == "pending":
-            changed = decision.merged["edges_hash"] != existing.get("edges_hash")
+            changed = (decision.merged["edges_hash"] != existing.get("edges_hash")
+                       or not same_version(existing, decision.merged))
             kept = {**(decision.merged if changed else existing), "held": decision.held}
             if kept != existing:
                 self.collection.replace_one({"_id": doc["_id"]}, kept)

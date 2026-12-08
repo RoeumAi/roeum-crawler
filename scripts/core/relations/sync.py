@@ -140,8 +140,8 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
 
     `resume` 은 지난 실행이 마친 주인 다음부터 돈다. 시간 상한에 걸려도 늘 같은 뒤쪽 주인만 빠지지 않게 일일 단계가 쓴다.
 
-    이름 해석기는 처음 쓰기 전에 범위의 체계도 이름까지 모두 넣고 그 뒤로는 바꾸지 않는다. 계산 순서·대상에 따라 간선이
-    달라지지 않게 하기 위해서다. 하위 법령 판본(`depends_on`)은 DB 의 법령 이름만으로 정한다."""
+    이름 해석기는 처음 쓰기 전에 계산할 주인들의 상위 법 체계도 이름까지 모두 넣고 그 뒤로는 바꾸지 않는다. 계산 순서에
+    따라 간선이 달라지지 않게 하기 위해서다. 하위 법령 판본(`depends_on`)은 DB 의 법령 이름만으로 정한다."""
     summary = Summary()
     # 이름 해석·하위 법령 판본은 범위와 상관없이 현행 법령 전체로 한다. 범위는 계산할 주인만 좁힌다.
     everyone = load_owners(database, "all") if owners is None else owners
@@ -181,11 +181,12 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
     names_loaded = False
 
     def load_names() -> bool:
-        """위임 간선을 처음 만들기 전에 범위의 체계도 이름을 모두 넣는다(`owner_ids` 와 상관없이). 시간이 다 되면 False."""
+        """위임 간선을 처음 만들기 전에 계산할 주인들의 상위 법 체계도 이름을 모두 넣는다. 시간이 다 되면 False."""
         nonlocal names_loaded
         if names_loaded:
             return True
-        laws = {law.mst: law for law in map(parent_law, (o for o in everyone_in_scope if o.kinds())) if law}
+        computed = (o for o in everyone_in_scope if o.kinds() and (not owner_ids or o.law_id in owner_ids))
+        laws = {law.mst: law for law in map(parent_law, computed) if law}
         for _, law in sorted(laws.items()):
             if expired():
                 return False
@@ -239,12 +240,12 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 continue
             if verdict == "pending":
                 summary.pending_targets.append(target)
-                if decision.held["count"] == 1:
+                if (existing.get("held") or {}).get("hash") != decision.held["hash"]:  # 같은 날 재실행은 새 보류가 아니다
                     logger.warning("저장된 간선 일부가 빠져 삭제를 보류: %s", change)
                     summary.new_pending_targets.append(target)
                 else:
                     logger.info("간선 삭제 확인 중(%d회): %s", decision.held["count"], change)
-                if written["edges_hash"] == existing.get("edges_hash"):
+                if written["edges_hash"] == existing.get("edges_hash") and same_version(existing, written):
                     summary.counts[kind]["unchanged"] += 1
                     continue
             if verdict == "unchanged":

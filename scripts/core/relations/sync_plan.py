@@ -73,20 +73,19 @@ def decide_write(existing: Optional[dict], new_doc: dict, *, force: bool = False
     """저장 문서와 새 문서를 견줘 정한다. 해시가 같으면 쓰지 않아 updated_at 이 바뀌지 않는다.
 
     - 간선 급감(`HOLD_RATIO` 미만)은 "held". 반복돼도 자동 반영하지 않는다(`--force`).
-    - 판본이 그대로인데 저장된 간선 중 빠진 것이 있으면, 덜 채워진 자료일 수 있어 "pending". 빠진 간선은 남긴 채
+    - 저장된 간선 중 빠진 것이 있으면 **판본이 바뀌었어도** 덜 채워진 자료일 수 있어 "pending". 빠진 간선은 남긴 채
       추가·보충만 반영한다(`merged`). **빠진 간선 묶음**이 날마다 같게 `REMOVAL_STREAK`번 잇달아 나오면 "removed".
       빠진 묶음이 달라지거나 하루라도 거르면 처음부터 센다. 같은 날 재실행은 세지 않는다.
-    - 추가·보충만 됐거나(`lost_edges` 없음) 판본이 바뀌었으면 "write"."""
+    - 빠진 간선이 없으면(`lost_edges` 없음) "write"."""
     if not existing:
         return Decision("write")
-    same = same_version(existing, new_doc)
-    if same and existing.get("edges_hash") == new_doc["edges_hash"]:
+    if same_version(existing, new_doc) and existing.get("edges_hash") == new_doc["edges_hash"]:
         return Decision("unchanged")
     if force:
         return Decision("write")
     if edge_count(new_doc) < edge_count(existing) * HOLD_RATIO:
         return Decision("held")
-    lost = lost_edges(existing, new_doc) if same else []
+    lost = lost_edges(existing, new_doc)
     if not lost:
         return Decision("write")
     today = str(new_doc["updated_at"])[:10]

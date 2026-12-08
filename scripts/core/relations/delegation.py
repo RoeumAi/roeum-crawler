@@ -159,7 +159,10 @@ def apply_adrule_ids(edges: List[dict], ids_by_serial: Dict[str, str]) -> int:
 def _dedupe(edges: Iterable[dict]) -> List[dict]:
     seen: Dict[tuple, dict] = {}
     for edge in edges:
-        seen.setdefault(edge_ident(edge), edge)
+        ident = edge_ident(edge)
+        if ident is None:
+            raise ShapeError(f"알 수 없는 간선 모양: {sorted(edge)}")
+        seen.setdefault(ident, edge)
     return list(seen.values())
 
 

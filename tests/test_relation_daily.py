@@ -30,6 +30,12 @@ def test_daily_rechecks_every_owner_and_keeps_the_shrink_guard(monkeypatch):
     assert seen["apply"] is True and seen["recheck"] is True and seen["resume"] is True and not seen.get("force")
 
 
+def test_daily_refuses_a_scope_other_than_core(monkeypatch):
+    monkeypatch.setattr(daily, "RELATION_SYNC", config.RelationSyncConfig(enabled=True, scope="all"))
+    monkeypatch.setattr("scripts.core.relations.sync.run_sync", lambda *a, **k: pytest.fail("시작하면 안 된다"))
+    assert daily.run()["failed_targets"] == ["relation:run"]
+
+
 def test_daily_never_raises_and_writes_result(tmp_path, monkeypatch):
     monkeypatch.setattr(daily, "RELATION_SYNC", config.RelationSyncConfig(enabled=True))
     monkeypatch.setattr("scripts.core.database.mongo_client.get_mongo_db", lambda: (_ for _ in ()).throw(RuntimeError("x")))

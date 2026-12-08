@@ -4,7 +4,7 @@ from collections import Counter
 
 import pytest
 
-from scripts.core.relations import cli, doc, fetch, sync, sync_plan
+from scripts.core.relations import delegation, cli, doc, fetch, sync, sync_plan
 from scripts.core.relations.store import RelationStore
 from tests.fakes import FakeDB
 
@@ -247,7 +247,8 @@ SWAPPED = LESS + [f"x{i}" for i in range(5)]
     (kept(BASE, BASE[:5], 2), reldoc(BASE[1:], day="2026-12-02"), "pending", 1),            # 빠진 묶음이 다름
     (reldoc(BASE), reldoc(BASE[:9]), "held", None),                               # 급감
     (kept(BASE, BASE[9:], 2), reldoc(BASE[:9], day="2026-12-02"), "held", None),  # 급감은 반복해도 자동 반영 안 함
-    (reldoc(BASE), reldoc(BASE[1:], mst="2"), "write", None),                     # 판본이 바뀌면 바로
+    (reldoc(BASE), reldoc(BASE[1:], mst="2", day="2026-12-02"), "pending", 1),    # 판본이 바뀌어도 보류
+    (reldoc(BASE), reldoc(BASE + ["x"], mst="2"), "write", None),
     (reldoc(BASE), reldoc(BASE[:9], mst="2"), "held", None),
 ])
 def test_decide_write(existing, new, verdict, count):
@@ -415,6 +416,36 @@ def test_a_changed_field_keeps_only_the_new_copy_while_another_removal_is_pendin
                                       document([changed, third], "2026-12-02"))
     assert decision.verdict == "pending"
     assert sorted(decision.merged["edges"], key=str) == sorted([changed, other, third], key=str)
+
+
+def test_pending_across_a_version_change_writes_the_new_version_mark():
+    db = FakeDB()
+    store = RelationStore(db)
+    old = reldoc(BASE)
+    db["law_relation"].docs.append(old)
+    new = reldoc(BASE[1:], mst="2", day="2026-12-02")
+    assert store.write(new, old, apply=True).verdict == "pending"
+    saved = db["law_relation"].docs[0]
+    assert saved["source"]["mst"] == "2" and saved["counts"]["edges"] == len(BASE) and saved["held"]["count"] == 1
+
+
+def test_a_same_day_rerun_is_not_a_new_pending_removal(patched, monkeypatch):
+    db = make_db()
+    only = dict(apply=True, owner_ids=["001872"], kinds=["delegation"])
+    run(db, **only)
+    on_day(monkeypatch, "2099-01-01", partial_delegated())
+    first, again = run(db, recheck=True, **only), run(db, recheck=True, **only)
+    assert len(first.new_pending_targets) == 1 and again.new_pending_targets == [] and len(again.pending_targets) == 1
+
+
+def test_owner_filter_loads_only_the_charts_it_needs(patched):
+    run(make_db(), apply=False, owner_ids=["003058"], kinds=["delegation"])
+    assert patched["hierarchy"] == 1
+
+
+def test_unknown_edge_shape_is_an_error():
+    with pytest.raises(delegation.ShapeError):
+        delegation._dedupe([{"x": 1}, {"y": 2}])
 
 
 def test_run_reads_each_stored_document_once(patched, monkeypatch):

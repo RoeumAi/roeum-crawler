@@ -23,6 +23,9 @@ def run(out_path: str = "") -> dict:
         from scripts.core.database.mongo_client import get_mongo_db
         from scripts.core.lawgokr_maintenance import probe_maintenance
         from scripts.core.relations.sync import run_sync
+        if RELATION_SYNC.scope != "core":  # 전체 범위는 체계도 이름 읽기만으로 시간 상한을 넘겨 매일 아무것도 못 한다
+            logger.error("일일 관계 동기화는 scope=core 만 된다(설정: %s)", RELATION_SYNC.scope)
+            raise ValueError("relation daily scope")
         summary = run_sync(get_mongo_db(), apply=True, scope=RELATION_SYNC.scope, recheck=True,
                            pause_seconds=RELATION_SYNC.pause_seconds, maintenance=probe_maintenance,
                            resume=True,

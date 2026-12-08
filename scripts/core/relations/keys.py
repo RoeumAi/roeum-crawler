@@ -11,20 +11,23 @@ import re
 import unicodedata
 from typing import Optional, Tuple
 
-# 가운뎃점으로 쓰이는 글자(NFKC 뒤 모양). ㆍ(U+318D)는 U+119E, ･(U+FF65)는 U+30FB, U+0387 은 U+00B7, ．은 '.' 가 된다.
+# 가운뎃점으로 쓰이는 글자. 마침표(. ．․﹒), 가운뎃점(· · ㆍ ᆞ ‧ ・ ･), 글머리 점(• ∙ ⋅ ⸱).
 # 유니코드 이름으로 넓게 잡지 않는다(⊙·◦ 처럼 가운뎃점이 아닌 글자까지 점이 된다)
-_DOTS = frozenset(".\u00b7\u119e\u2027\u30fb\u2022\u2219\u22c5\u2e31")
-_NAME_NOISE = re.compile(r"(?<!\d)\.(?!\d)")
+_DOTS = frozenset(".．․﹒··ㆍᆞ‧・･•∙⋅⸱")
+# 전각 영문·숫자만 반각으로. NFKC 전체는 쓰지 않는다(Ⅱ·①·㈜·호환 자모까지 바뀌고, 전각 '：' 가 lawname 키 구분자 ':' 가 된다)
+_FULLWIDTH_ALNUM = {c: c - 0xFEE0 for first, last in ("０９", "ＡＺ", "ａｚ") for c in range(ord(first), ord(last) + 1)}
+_NAME_NOISE = re.compile(r"(?<!\d)\.|\.(?!\d)")
 _CLAUSE = re.compile(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?")
 
 
 def normalize_name(name: str) -> str:
     """법령 이름 비교·키용(띄어쓰기·폭 없는 서식 문자·가운뎃점 모양 차이 무시, 마침표를 가운뎃점으로 쓴 인용 포함). 이름 비교는 이 함수만 쓴다.
 
-    전각·호환 글자는 먼저 NFKC 로 맞춘다. 숫자에 붙은 점은 '.' 하나로 남긴다('5.18'·'5ㆍ18'·'5..18' → '5.18'.
-    지우면 '518' 이 되어 다른 수와 섞인다). 이 규칙을 바꾸면 `doc.PARSER_VERSION` 을 올린다.
+    점은 **양쪽이 모두 숫자일 때만** '.' 하나로 남긴다('5.18'·'5ㆍ18'·'5..18' → '5.18'. 지우면 '518' 이 되어
+    다른 수와 섞인다). 한쪽만 숫자인 점('남북ㆍ6자')과 끝 마침표('5.18.')는 지운다. 전각 영문·숫자만 반각으로 맞추고
+    다른 호환 글자는 그대로 둔다. 이 규칙을 바꾸면 `doc.PARSER_VERSION` 을 올린다.
     """
-    text = unicodedata.normalize("NFKC", name or "")
+    text = unicodedata.normalize("NFC", name or "").translate(_FULLWIDTH_ALNUM)  # NFC: 풀어 쓴 한글(NFD)만 합친다
     dotted = "".join("." if c in _DOTS else c for c in text
                      if not (c.isspace() or unicodedata.category(c) == "Cf"))  # Cf: U+200B·U+2060·U+FEFF 등
     return _NAME_NOISE.sub("", re.sub(r"\.{2,}", ".", dotted))

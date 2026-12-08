@@ -25,9 +25,16 @@ EXTRA_ADRULE_NAMES = (
 )
 
 
+# 목록 행마다 부르므로 기본 목록의 비교 값은 한 번만 만든다
+_EXTRA_LAW_KEYS = frozenset(map(normalize_name, EXTRA_LAW_NAMES))
+_EXTRA_ADRULE_KEYS = frozenset(map(normalize_name, EXTRA_ADRULE_NAMES))
+
+
 def is_extra_law(name: str, names=EXTRA_LAW_NAMES) -> bool:
-    return normalize_name(name) in {normalize_name(n) for n in names}
+    keys = _EXTRA_LAW_KEYS if names is EXTRA_LAW_NAMES else frozenset(map(normalize_name, names))
+    return normalize_name(name) in keys
 
 
 def is_extra_adrule(name: str, names=EXTRA_ADRULE_NAMES) -> bool:
-    return normalize_name(name) in {normalize_name(n) for n in names}
+    keys = _EXTRA_ADRULE_KEYS if names is EXTRA_ADRULE_NAMES else frozenset(map(normalize_name, names))
+    return normalize_name(name) in keys

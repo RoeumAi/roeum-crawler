@@ -51,7 +51,7 @@ def test_normalize_name_folds_width_and_dot_runs():
 
 
 def test_dot_characters_are_an_explicit_set():
-    assert keys._DOTS == frozenset(".\u00b7\u119e\u2027\u30fb\u2022\u2219\u22c5\u2e31")
+    assert keys._DOTS == frozenset(".\uff0e\u2024\ufe52\u00b7\u0387\u318d\u119e\u2027\u30fb\uff65\u2022\u2219\u22c5\u2e31")
     written = (".", "\u00b7", "\u318d", "\u2027", "\u30fb", "\uff65", "\u2022", "\u2219", "\u22c5", "\u119e", "\u2e31", "\u0387")
     assert all(keys.normalize_name(f"일{mark}가정") == "일가정" for mark in written)
     # 가운뎃점이 아닌 둥근 기호·옛한글 모음은 그대로 둔다
@@ -63,6 +63,23 @@ def test_normalize_name_drops_format_characters():
     for mark in ("\u200b", "\u2060", "\ufeff", "\u200d", "\u00ad"):
         assert keys.normalize_name(f"일{mark}가정") == "일가정", repr(mark)
     assert keys.normalize_name("5\u200b.\u200b18") == "5.18"
+
+
+def test_normalize_name_drops_dot_unless_digits_on_both_sides():
+    for written in ("남북.6자", "남북ㆍ6자", "남북 6자"):
+        assert keys.normalize_name(written) == "남북6자", written
+    assert keys.normalize_name("6.남북") == keys.normalize_name("6남북")
+    for written in ("5.18.", "5ㆍ18.", ".5.18"):
+        assert keys.normalize_name(written) == "5.18", written
+
+
+def test_normalize_name_converts_only_width_of_letters_and_digits():
+    assert keys.normalize_name("ＡＢｃ１２\u3000법") == "ABc12법"
+    assert keys.normalize_name("\u1100\u1161법") == "가법"  # 풀어 쓴 한글(NFD)
+    for kept in ("\u3131\u314f", "\u2161", "\u2460", "\u321c", "\uff1a", "\uff08가\uff09"):
+        assert keys.normalize_name(kept) == kept, repr(kept)
+    # 전각 콜론이 lawname 키 구분자가 되지 않는다
+    assert keys.lawname_key("가\uff1a나법", "3").split(":") == ["lawname", "가\uff1a나법", "3"]
 
 
 def test_name_resolver_matches_dot_variants():

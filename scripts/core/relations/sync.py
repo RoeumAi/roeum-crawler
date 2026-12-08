@@ -155,7 +155,7 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
     by_id = {o.law_id: o for o in everyone}
     store = RelationStore(database)
     wanted_kinds = set(kinds or KIND_LABELS)
-    charts: Dict[str, object] = {}  # 법률 MST → parse_hierarchy 결과 또는 받다가 난 예외
+    charts: Dict[str, object] = {}  # 법률 MST → parse_hierarchy 결과, 실패했으면 그 예외
 
     def call(fn, *args):
         sleep(pause_seconds)
@@ -164,13 +164,23 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
     def expired() -> bool:
         return deadline is not None and clock() > deadline
 
+    def fetch_chart(law: Owner) -> dict:
+        try:
+            return call(fetch.fetch_hierarchy, law.mst)
+        except ShapeError:  # 다시 받아도 같다
+            raise
+        except Exception as exc:  # noqa: BLE001 - 가져오기 오류만 한 번 더
+            logger.warning("체계도를 다시 받습니다 %s: %s", law.name, type(exc).__name__)
+            return call(fetch.fetch_hierarchy, law.mst)
+
     def chart(law: Owner):
-        if law.mst not in charts:  # 성공한 것만 담는다. 실패는 한 번 더 받아 본다
+        if law.mst not in charts:  # 실패도 담아 같은 실행에서 다시 부르지 않는다
             try:
-                charts[law.mst] = hierarchy.parse_hierarchy(call(fetch.fetch_hierarchy, law.mst))
+                charts[law.mst] = hierarchy.parse_hierarchy(fetch_chart(law))
             except Exception as exc:  # noqa: BLE001
-                logger.warning("체계도를 다시 받습니다 %s: %s", law.name, type(exc).__name__)
-                charts[law.mst] = hierarchy.parse_hierarchy(call(fetch.fetch_hierarchy, law.mst))
+                charts[law.mst] = exc
+        if isinstance(charts[law.mst], Exception):
+            raise charts[law.mst]
         return charts[law.mst]
 
     def parent_law(owner: Owner) -> Optional[Owner]:
@@ -192,27 +202,32 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
             todo = force or recheck or needs_rebuild(existing, owner.mst, depends_on, owner.doc_id)
             states[owner.law_id, kind] = (depends_on, existing, todo)
     delegating = [o for o in owners if states.get((o.law_id, "delegation"), (None, None, False))[2]]
-    names: List[str] = []  # 한 번 읽은 결과: "ok" | "failed"
+    names_loaded: List[bool] = []
+    unnamed: set = set()  # 체계도를 받지 못한 상위 법 MST — 그 법을 쓰는 주인만 건너뛴다
 
-    def load_names() -> str:
-        """위임 간선을 처음 만들기 전에 상위 법 체계도 이름을 모두 넣는다. 하나라도 못 받으면 "failed"(이름이 빠진 채
-        계산하지 않는다), 시간이 다 되면 "timeout"."""
-        if names:
-            return names[0]
+    def load_names() -> bool:
+        """위임 간선을 처음 만들기 전에 상위 법 체계도 이름을 넣는다. 시간이 다 되면 거짓."""
+        if names_loaded:
+            return True
         laws = {law.mst: law for law in map(parent_law, delegating) if law}
-        for _, law in sorted(laws.items()):
+        for mst, law in sorted(laws.items()):
             if expired():
-                return "timeout"
+                return False
             try:
                 _, _, registry = chart(law)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("체계도를 받지 못해 위임 계산을 건너뜁니다 %s: %s", law.name, type(exc).__name__)
-                names.append("failed")
-                return "failed"
+                logger.warning("체계도를 받지 못해 이 법의 위임 계산을 건너뜁니다 %s: %s", law.name, type(exc).__name__)
+                unnamed.add(mst)
+                continue
             for name, law_id in registry["laws"]:
                 resolver.add(name, law_id)
-        names.append("ok")
-        return "ok"
+        names_loaded.append(True)
+        return True
+
+    def fail(target: str, existing: Optional[dict]) -> None:
+        summary.failed_targets.append(target)
+        if apply and hold_removals:
+            store.keep_streak(existing, doc.now_iso()[:10])
 
     if resume:
         owners = _after(owners, store.cursor())
@@ -230,19 +245,19 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 summary.counts[kind]["unchanged"] += 1
                 continue
             if kind == "delegation":
-                loaded = load_names()
-                if loaded == "timeout":
+                if not load_names():
                     summary.stopped_early = True
                     break
-                if loaded == "failed":
-                    summary.failed_targets.append(target)
+                law = parent_law(owner)
+                if law and law.mst in unnamed:
+                    fail(target, existing)
                     continue
             try:
                 new_doc = _build(database, kind, owner, depends_on, resolver, parent_law(owner), call, chart, summary)
                 decision = store.write(new_doc, existing, apply=apply, force=force, hold_removals=hold_removals)
             except Exception as exc:  # noqa: BLE001 - 그 주인만 건너뛰고 옛 문서를 유지한다
                 logger.warning("관계 계산 실패 %s: %s: %s", target, type(exc).__name__, exc)
-                summary.failed_targets.append(target)
+                fail(target, existing)
                 continue
             verdict = decision.verdict
             written = decision.merged if verdict == "pending" else new_doc  # 실제로 남는(남길) 간선

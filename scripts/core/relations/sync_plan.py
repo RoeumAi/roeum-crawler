@@ -76,7 +76,7 @@ def decide_write(existing: Optional[dict], new_doc: dict, *, force: bool = False
     - 간선 급감(`HOLD_RATIO` 미만)은 "held". 반복돼도 자동 반영하지 않는다(`--force`).
     - `hold_removals`(일일 단계만 켠다): 저장된 간선 중 빠진 것이 있으면 **판본이 바뀌었어도** 덜 채워진 자료일 수 있어 "pending". 빠진 간선은 남긴 채
       추가·보충만 반영한다(`merged`). **빠진 간선 묶음**이 날마다 같게 `REMOVAL_STREAK`번 잇달아 나오면 "removed".
-      빠진 묶음이 달라지거나 하루라도 거르면 처음부터 센다. 같은 날 재실행은 세지 않는다.
+      빠진 묶음이 달라지거나 하루라도 거르면 처음부터 센다(계산에 실패한 날은 거른 것으로 치지 않는다, `store.keep_streak`). 같은 날 재실행은 세지 않는다.
     - 빠진 간선이 없거나, `hold_removals` 가 꺼진 수동 실행(사람이 확인하고 돌린다)이면 "write"."""
     if not existing:
         return Decision("write")

@@ -424,7 +424,7 @@ def test_pending_across_a_version_change_writes_the_new_version_mark():
     old = reldoc(BASE)
     db["law_relation"].docs.append(old)
     new = reldoc(BASE[1:], mst="2", day="2026-12-02")
-    assert store.write(new, old, apply=True).verdict == "pending"
+    assert store.write(new, old, apply=True, hold_removals=True).verdict == "pending"
     saved = db["law_relation"].docs[0]
     assert saved["source"]["mst"] == "2" and saved["counts"]["edges"] == len(BASE) and saved["held"]["count"] == 1
 
@@ -485,6 +485,47 @@ def test_chart_failure_is_retried_once_then_delegation_is_skipped(patched, monke
     summary = run(db, apply=True, owner_ids=["001872"], kinds=["delegation"])
     assert bool(db["law_relation"].docs) is computed
     assert (summary.failed_targets == []) is computed and patched["delegated"] == int(computed)
+
+
+def test_chart_shape_error_is_not_fetched_again(patched, monkeypatch):
+    calls = []
+
+    def broken(mst, get=None):
+        calls.append(mst)
+        return {}
+
+    monkeypatch.setattr(fetch, "fetch_hierarchy", broken)
+    summary = run(make_db(), apply=True, owner_ids=["001872"])
+    assert len(calls) == 1 and len(summary.failed_targets) == 2
+
+
+def test_a_day_that_cannot_be_computed_does_not_reset_the_removal_streak(patched, monkeypatch):
+    db = make_db()
+    only = dict(apply=True, owner_ids=["001872"], kinds=["delegation"], recheck=True, hold_removals=True)
+    run(db, **only)
+    full = RelationStore(db).get("delegation:law:001872")["counts"]["edges"]
+    on_day(monkeypatch, "2099-01-01", partial_delegated())
+    run(db, **only)
+    on_day(monkeypatch, "2099-01-02", partial_delegated())
+    ok = fetch.fetch_hierarchy
+    monkeypatch.setattr(fetch, "fetch_hierarchy", lambda mst, get=None: (_ for _ in ()).throw(ConnectionError()))
+    assert run(db, **only).failed_targets
+    assert RelationStore(db).get("delegation:law:001872")["held"]["count"] == 1
+    monkeypatch.setattr(fetch, "fetch_hierarchy", ok)
+    on_day(monkeypatch, "2099-01-03", partial_delegated())
+    run(db, **only)
+    assert RelationStore(db).get("delegation:law:001872")["held"]["count"] == 2
+    on_day(monkeypatch, "2099-01-04", partial_delegated())
+    assert run(db, **only).removed_targets
+    assert RelationStore(db).get("delegation:law:001872")["counts"]["edges"] < full
+
+
+def test_a_sharp_drop_leaves_the_stored_document_and_its_hold(patched):
+    db = FakeDB()
+    old = {**reldoc(BASE), "held": {"hash": "x", "count": 2, "since": "2026-11-30", "last": "2026-12-01"}}
+    db["law_relation"].docs.append(old)
+    decision = RelationStore(db).write(reldoc(BASE[:1], day="2026-12-02"), old, apply=True, hold_removals=True)
+    assert decision.verdict == "held" and db["law_relation"].docs == [old]
 
 
 def test_run_reads_each_stored_document_once(patched, monkeypatch):

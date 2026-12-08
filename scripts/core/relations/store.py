@@ -2,7 +2,7 @@
 from typing import Dict, Iterable, List, Optional
 
 from scripts.core.relations.doc import COLLECTION, INDEX_KEYS, INDEX_NAME
-from scripts.core.relations.sync_plan import decide_write
+from scripts.core.relations.sync_plan import Decision, decide_write
 
 
 class RelationStore:
@@ -12,12 +12,21 @@ class RelationStore:
     def get(self, doc_id: str) -> Optional[dict]:
         return self.collection.find_one({"_id": doc_id})
 
-    def write(self, doc: dict, *, apply: bool, force: bool = False) -> str:
-        """"write" | "unchanged" | "held". apply 가 거짓이면 판정만 하고 쓰지 않는다."""
-        verdict = decide_write(self.get(doc["_id"]), doc, force=force)
-        if verdict == "write" and apply:
+    def write(self, doc: dict, existing: Optional[dict], *, apply: bool, force: bool = False) -> Decision:
+        """`existing`(이미 읽은 저장 문서)과 견줘 판정하고 반영한다. apply 가 거짓이면 판정만 한다.
+
+        새 문서를 쓰면 `held` 기록은 함께 사라진다. 쓰지 않을 때도 `held` 만 최신 판정에 맞춘다(간선·updated_at 은 그대로)."""
+        decision = decide_write(existing, doc, force=force)
+        if not apply:
+            return decision
+        if decision.verdict in ("write", "removed"):
             self.collection.replace_one({"_id": doc["_id"]}, doc, upsert=True)
-        return verdict
+        elif decision.held != existing.get("held"):
+            kept = {k: v for k, v in existing.items() if k != "held"}
+            if decision.held:
+                kept["held"] = decision.held
+            self.collection.replace_one({"_id": doc["_id"]}, kept)
+        return decision
 
     def stale_owners(self, live_owner_keys: Iterable[str], kinds=("delegation", "hierarchy")) -> List[str]:
         """주인(현행 법령)이 없어진 관계 문서 `_id` 목록. 일일 단계는 지우지 않고 `relation:prune` 만 쓴다."""

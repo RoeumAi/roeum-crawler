@@ -216,45 +216,134 @@ def test_version_change_is_not_reported_as_same_version(patched):
     assert summary.counts["delegation"]["updated"] == 1 and summary.as_dict()["changed_same_version"] == []
 
 
-def stored(edges, hash_="h", depends_on=None, mst="1", counts=True):
-    out = {"parser_version": doc.PARSER_VERSION, "owner": {"doc_id": "1"}, "edges_hash": hash_,
-           "source": {"mst": mst, "depends_on": depends_on}}
-    if counts:
-        out["counts"] = {"edges": edges}
+def reldoc(names, *, mst="1", day="2026-12-01", depends_on=None):
+    source = {"mst": mst, "depends_on": depends_on}
+    return doc.build_doc("delegation", {"key": "law:1", "doc_id": "1"}, source, [{"n": n} for n in names], now=day)
+
+
+def kept(names, held_names, count, last="2026-12-01", since="2026-12-01"):
+    out = reldoc(names)
+    out["held"] = {"hash": reldoc(held_names)["edges_hash"], "count": count, "since": since, "last": last}
     return out
 
 
-@pytest.mark.parametrize("old, new, expected", [
-    (stored(100, "a", {}), stored(97, "b", {}), "held"),              # 같은 판본에서 줄면 보류
-    (stored(100, "a", {}), stored(103, "b", {}), "write"),            # 늘면 저장
-    (stored(100, "a", {}), stored(100, "b", {}), "write"),            # 같은 수·다른 해시는 저장
-    (stored(100, "a", {}), stored(97, "b", {}, mst="2"), "write"),    # 판본이 바뀌면 줄어도 저장(50% 이상)
-    (stored(100, "a", {}), stored(49, "b", {}, mst="2"), "held"),     # 급감 막이
-    (stored(100, "a", None), stored(100, "a", {}), "unchanged"),      # depends_on 없음 == {}
-    (stored(100, "a", {}, counts=False), stored(5, "b", {}), "write"),  # counts 없는 옛 문서
+BASE = [f"e{i}" for i in range(20)]
+LESS = BASE[5:]
+SWAPPED = LESS + [f"x{i}" for i in range(5)]
+
+
+@pytest.mark.parametrize("existing, new, verdict, count", [
+    (None, reldoc(BASE), "write", None),
+    (reldoc(BASE), reldoc(BASE), "unchanged", None),
+    (reldoc(BASE, depends_on=None), reldoc(BASE, depends_on={}), "unchanged", None),
+    (reldoc(BASE), reldoc(BASE + ["x"]), "write", None),                          # 추가만
+    (reldoc(BASE), reldoc(BASE[1:], day="2026-12-02"), "pending", 1),             # 일부 빠짐
+    (reldoc(BASE), reldoc(SWAPPED, day="2026-12-02"), "pending", 1),              # 5개 빠지고 5개 추가(수는 같음)
+    (kept(BASE, LESS, 1), reldoc(LESS, day="2026-12-02"), "pending", 2),
+    (kept(BASE, LESS, 2, "2026-12-02"), reldoc(LESS, day="2026-12-03"), "removed", None),   # 3회 연속 같은 결과
+    (kept(BASE, LESS, 2, "2026-12-02"), reldoc(LESS, day="2026-12-02"), "pending", 2),      # 같은 날 재실행은 안 센다
+    (kept(BASE, LESS, 2), reldoc(BASE[1:], day="2026-12-03"), "pending", 1),                # 중간에 다른 결과
+    (reldoc(BASE), reldoc(BASE[:9]), "held", None),                               # 급감
+    (kept(BASE, BASE[:9], 2), reldoc(BASE[:9], day="2026-12-03"), "held", None),  # 급감은 반복해도 자동 반영 안 함
+    (reldoc(BASE), reldoc(BASE[1:], mst="2"), "write", None),                     # 판본이 바뀌면 바로
+    (reldoc(BASE), reldoc(BASE[:9], mst="2"), "held", None),
 ])
-def test_decide_write(old, new, expected):
-    assert sync_plan.decide_write(old, new) == expected
+def test_decide_write(existing, new, verdict, count):
+    decision = sync_plan.decide_write(existing, new)
+    assert (decision.verdict, (decision.held or {}).get("count")) == (verdict, count)
 
 
-def test_decide_write_force_allows_same_version_decrease():
-    assert sync_plan.decide_write(stored(100, "a", {}), stored(97, "b", {}), force=True) == "write"
+BRIEF = {"from": {"article": "116", "paragraph": None}, "to": {"key": "law:2:60"}, "via": ["thdCmp"], "line": ""}
+DETAILED = {"from": {"article": "116", "paragraph": "1"}, "to": {"key": "law:2:60"}, "via": ["lsDelegated", "thdCmp"],
+            "line": "대통령령으로 정하는"}
 
 
-def test_recheck_holds_a_same_version_decrease(patched, monkeypatch):
-    db = make_db()
-    run(db, apply=True, owner_ids=["001872"], kinds=["delegation"])
-    kept = json.dumps(db["law_relation"].docs, sort_keys=True)
-    full = load("lsDelegated")
-    partial = json.loads(json.dumps(full))
+@pytest.mark.parametrize("before, after, verdict", [
+    ([BRIEF], [DETAILED], "write"),                                   # 빈 칸이 채워진 것은 빠진 게 아니다
+    ([DETAILED], [BRIEF], "pending"),                                 # 상세가 사라지면 빠진 것
+    ([BRIEF], [{**DETAILED, "to": {"key": "law:2:61"}}], "pending"),  # 대상이 바뀌면 빠진 것
+])
+def test_decide_write_treats_filled_in_detail_as_the_same_edge(before, after, verdict):
+    def document(edges):
+        return doc.build_doc("delegation", {"key": "law:1", "doc_id": "1"}, {"mst": "1"}, edges, now="2026-12-01")
+    assert sync_plan.decide_write(document(before), document(after)).verdict == verdict
+
+
+def test_pending_record_keeps_first_day_and_latest_hash():
+    first = sync_plan.decide_write(reldoc(BASE), reldoc(LESS, day="2026-12-02")).held
+    assert first == {"hash": reldoc(LESS)["edges_hash"], "count": 1, "since": "2026-12-02", "last": "2026-12-02"}
+    again = sync_plan.decide_write(kept(BASE, LESS, 1), reldoc(LESS, day="2026-12-02T09:00")).held
+    assert (again["since"], again["last"], again["count"]) == ("2026-12-01", "2026-12-02", 2)
+
+
+def test_decide_write_force_writes_a_decrease():
+    assert sync_plan.decide_write(reldoc(BASE), reldoc(BASE[:2]), force=True).verdict == "write"
+
+
+def partial_delegated():
+    partial = load("lsDelegated")
     items = partial
     while "위임조문정보" not in items:
         items = next(v for v in items.values() if isinstance(v, dict))
-    items["위임조문정보"] = items["위임조문정보"][:-5]
-    monkeypatch.setattr(fetch, "fetch_delegated", lambda law_id, get=None: partial)
-    summary = run(db, apply=True, owner_ids=["001872"], kinds=["delegation"], recheck=True)
-    assert summary.held_targets == ["relation:delegation:law:001872"] and summary.counts["delegation"]["updated"] == 0
-    assert json.dumps(db["law_relation"].docs, sort_keys=True) == kept
+    items["위임조문정보"] = items["위임조문정보"][:-1]
+    return partial
+
+
+def on_day(monkeypatch, day, data):
+    monkeypatch.setattr(doc, "now_iso", lambda: f"{day}T00:10:00")
+    monkeypatch.setattr(fetch, "fetch_delegated", lambda law_id, get=None: data)
+
+
+def test_recheck_holds_a_removal_then_applies_the_third_same_result(patched, monkeypatch):
+    db = make_db()
+    only = dict(apply=True, owner_ids=["001872"], kinds=["delegation"])
+    run(db, **only)
+    store = RelationStore(db)
+    full = store.get("delegation:law:001872")["counts"]["edges"]
+    results = []
+    for day in ("2099-01-01", "2099-01-02", "2099-01-03"):
+        on_day(monkeypatch, day, partial_delegated())
+        results.append(run(db, recheck=True, **only))
+    first, second, third = results
+    target = "relation:delegation:law:001872"
+    assert (first.held_targets, first.pending_targets, first.removed_targets) == ([target], [target], [])
+    assert (second.held_targets, second.pending_targets, second.removed_targets) == ([], [target], [])
+    assert third.removed_targets[0].startswith(target) and third.pending_targets == []
+    after = store.get("delegation:law:001872")
+    assert after["counts"]["edges"] < full and "held" not in after
+
+
+def test_recheck_forgets_the_pending_removal_when_the_edges_come_back(patched, monkeypatch):
+    db = make_db()
+    only = dict(apply=True, owner_ids=["001872"], kinds=["delegation"])
+    run(db, **only)
+    before = dict(RelationStore(db).get("delegation:law:001872"))
+    on_day(monkeypatch, "2099-01-01", partial_delegated())
+    run(db, recheck=True, **only)
+    held = RelationStore(db).get("delegation:law:001872")
+    assert held["held"]["count"] == 1 and held["edges"] == before["edges"] and held["updated_at"] == before["updated_at"]
+    on_day(monkeypatch, "2099-01-02", load("lsDelegated"))
+    run(db, recheck=True, **only)
+    assert "held" not in RelationStore(db).get("delegation:law:001872")
+
+
+def test_preview_does_not_record_a_pending_removal(patched, monkeypatch):
+    db = make_db()
+    only = dict(owner_ids=["001872"], kinds=["delegation"])
+    run(db, apply=True, **only)
+    on_day(monkeypatch, "2099-01-01", partial_delegated())
+    run(db, apply=False, recheck=True, **only)
+    assert "held" not in RelationStore(db).get("delegation:law:001872")
+
+
+def test_run_reads_each_stored_document_once(patched, monkeypatch):
+    db = make_db()
+    run(db, apply=True, owner_ids=["001872"], kinds=["delegation"])
+    reads = []
+    original = RelationStore.get
+    monkeypatch.setattr(RelationStore, "get", lambda self, i: reads.append(i) or original(self, i))
+    run(db, apply=True, recheck=True, owner_ids=["001872"], kinds=["delegation"])
+    assert reads == ["delegation:law:001872"]
 
 
 def test_same_version_rewrite_of_document_without_counts_does_not_stop_the_run(patched):
@@ -262,6 +351,7 @@ def test_same_version_rewrite_of_document_without_counts_does_not_stop_the_run(p
     run(db, apply=True, owner_ids=["001872"])
     for row in db["law_relation"].docs:
         row.pop("counts")
+        row.pop("edges")
         row["edges_hash"] = "old"
     summary = run(db, apply=True, owner_ids=["001872"], recheck=True)
     assert summary.failed_targets == [] and len(summary.changed_same_version) == 2

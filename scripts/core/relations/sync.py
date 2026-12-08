@@ -61,7 +61,9 @@ class Owner:
 class Summary:
     counts: Dict[str, Counter] = field(default_factory=lambda: {k: Counter() for k in KIND_LABELS})
     failed_targets: List[str] = field(default_factory=list)
-    held_targets: List[str] = field(default_factory=list)
+    held_targets: List[str] = field(default_factory=list)       # 알릴 보류: 급감, 또는 삭제 확인 첫날
+    pending_targets: List[str] = field(default_factory=list)    # 간선 삭제를 확인하는 중(첫날 포함)
+    removed_targets: List[str] = field(default_factory=list)    # 확인이 끝나 간선 삭제를 반영
     skipped: Counter = field(default_factory=Counter)
     unresolved: List[str] = field(default_factory=list)
     changed_same_version: List[str] = field(default_factory=list)  # 판본은 그대로인데 간선이 달라져 다시 쓴 대상
@@ -77,6 +79,8 @@ class Summary:
                 "updated_total": updated, "failed_targets": self.failed_targets, "held_targets": self.held_targets,
                 "skipped": dict(self.skipped), "unresolved": len(self.unresolved),
                 "changed_same_version": self.changed_same_version,
+                "pending": len(self.pending_targets) - len(set(self.pending_targets) & set(self.held_targets)),
+                "pending_targets": self.pending_targets, "removed_targets": self.removed_targets,
                 "maintenance": self.maintenance, "stopped_early": self.stopped_early}
 
 
@@ -131,7 +135,7 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
              get: Optional[Callable] = None, sleep: Callable[[float], None] = time.sleep,
              clock: Callable[[], float] = time.monotonic, owners: Optional[List[Owner]] = None,
              recheck: bool = False) -> Summary:
-    """`recheck` 는 판본이 그대로여도 다시 계산해 간선 해시가 다르면 쓴다(간선 급감 막이는 유지, `force` 와 다름)."""
+    """`recheck` 는 판본이 그대로여도 다시 계산한다. 쓸지는 `sync_plan.decide_write` 가 정한다(`force` 와 다름)."""
     summary = Summary()
     # 이름 해석·하위 법령 판본은 범위와 상관없이 현행 법령 전체로 한다. 범위는 계산할 주인만 좁힌다.
     everyone = load_owners(database, "all") if owners is None else owners
@@ -174,21 +178,32 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 continue
             try:
                 new_doc = _build(database, kind, owner, depends_on, resolver, by_id, call, hierarchy_registry, summary)
-                verdict = store.write(new_doc, apply=apply, force=force)
+                decision = store.write(new_doc, existing, apply=apply, force=force)
             except Exception as exc:  # noqa: BLE001 - 그 주인만 건너뛰고 옛 문서를 유지한다
                 logger.warning("관계 계산 실패 %s: %s: %s", target, type(exc).__name__, exc)
                 summary.failed_targets.append(target)
                 continue
+            verdict = decision.verdict
             summary.previews.append({"kind": kind, "owner": owner.name, "verdict": verdict,
                                      "edges": new_doc["counts"]["edges"], "bytes": len(_size_json(new_doc))})
             change = f"{target} {edge_count(existing)}→{edge_count(new_doc)}"
             if verdict == "held":
-                logger.warning("간선이 줄어 저장 보류: %s", change)
+                logger.warning("간선이 급감해 저장 보류: %s", change)
                 summary.held_targets.append(target)
-            elif verdict == "write":
+            elif verdict == "pending":
+                summary.pending_targets.append(target)
+                if decision.held["count"] == 1:
+                    logger.warning("저장된 간선 일부가 빠져 보류: %s", change)
+                    summary.held_targets.append(target)
+                else:
+                    logger.info("간선 삭제 확인 중(%d회): %s", decision.held["count"], change)
+            elif verdict in ("write", "removed"):
                 summary.counts[kind]["updated"] += 1
+                if verdict == "removed":
+                    logger.warning("같은 결과가 이어져 간선 삭제 반영: %s", change)
+                    summary.removed_targets.append(change)
                 if same_version(existing, new_doc):
-                    logger.warning("판본은 같은데 간선이 달라 다시 씀: %s", change)
+                    logger.info("판본은 같은데 간선이 달라 다시 씀: %s", change)
                     summary.changed_same_version.append(change)
             else:
                 summary.counts[kind]["unchanged"] += 1

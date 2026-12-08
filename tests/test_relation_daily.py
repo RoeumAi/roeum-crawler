@@ -1,3 +1,4 @@
+import pytest
 import json
 
 from scripts.core import config
@@ -48,6 +49,17 @@ def test_summary_line_shows_same_version_changes():
                                               "changed_same_version": ["relation:delegation:law:1 3→4",
                                                                        "relation:delegation:law:2 5→5"]})
     assert line.endswith("갱신, 보류 0, 실패 0 · 같은 판본 변경 2건") and warn is False
+
+
+@pytest.mark.parametrize("extra, tail, warn", [
+    ({"pending": 2}, " · 삭제 확인 중 2건", False),                          # 보류 둘째 날부터는 알림만
+    ({"held": 1, "pending": 1}, " · 삭제 확인 중 1건", True),                 # 보류 첫날
+    ({"removed_targets": ["a 5→4"]}, " · 간선 삭제 반영 1건", True),          # 반영한 날
+    ({"stopped_early": True}, " (시간 예산 초과로 중단)", True),
+])
+def test_summary_line_pending_removed_and_stopped(extra, tail, warn):
+    line, warned = daily_summary.relation_line({"updated": {}, "held": 0, "failed": 0, **extra})
+    assert line.endswith(tail) and warned is warn
 
 
 def test_message_has_relation_line_and_warn_status():

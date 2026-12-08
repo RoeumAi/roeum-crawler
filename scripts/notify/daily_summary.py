@@ -175,13 +175,20 @@ def relation_line(relation: dict | None) -> tuple[str | None, bool]:
     line = f"🔗 관계 {'·'.join(parts)} 갱신, 보류 {held}, 실패 {failed}"
     if relation.get("maintenance"):
         line += " (법제처 점검으로 건너뜀)"
+    if relation.get("stopped_early"):
+        line += " (시간 예산 초과로 중단)"
+    pending, removed = _n(relation, "pending"), len(relation.get("removed_targets") or [])
+    if pending:
+        line += f" · 삭제 확인 중 {pending}건"
+    if removed:
+        line += f" · 간선 삭제 반영 {removed}건"
     changed = len(relation.get("changed_same_version") or [])
     if changed:
         line += f" · 같은 판본 변경 {changed}건"
     skipped = sum((relation.get("skipped") or {}).values())
     if skipped:
         line += f" · 키 없는 대상 {skipped:,}건 제외"
-    return line, bool(held or failed)
+    return line, bool(held or failed or removed or relation.get("stopped_early"))
 
 
 def build_message(

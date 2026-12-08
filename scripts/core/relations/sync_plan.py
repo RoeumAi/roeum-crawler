@@ -1,9 +1,11 @@
 """관계 문서를 다시 계산할지, 새 문서를 쓸지 판정(설계 5-5). 순수 함수만 둔다."""
-from typing import Dict, Optional
+import json
+from typing import Dict, NamedTuple, Optional
 
 from scripts.core.relations.doc import PARSER_VERSION
 
 HOLD_RATIO = 0.5  # 새 간선 수가 옛 간선 수의 이 비율 미만이면 바꾸지 않는다
+REMOVAL_STREAK = 3  # 같은 판본에서 간선이 빠진 결과가 이만큼 잇달아 같으면 실제 삭제로 보고 반영한다
 
 
 def needs_rebuild(existing: Optional[dict], mst: str, depends_on: Dict[str, str], owner_doc_id: Optional[str] = None
@@ -36,17 +38,54 @@ def edge_count(document: Optional[dict]) -> int:
     return int(((document or {}).get("counts") or {}).get("edges") or 0)
 
 
-def decide_write(existing: Optional[dict], new_doc: dict, *, force: bool = False) -> str:
-    """"write" | "unchanged" | "held". 해시가 같으면 쓰지 않아 updated_at 이 바뀌지 않는다.
+class Decision(NamedTuple):
+    verdict: str  # "write" | "unchanged" | "held"(급감) | "pending"(삭제 확인 중) | "removed"(확인 끝, 저장)
+    held: Optional[dict] = None  # "pending" 일 때 문서에 남길 {hash, count, since, last}
 
-    "held": 간선 급감(`HOLD_RATIO` 미만), 또는 판본이 그대로인데 간선이 줄어듦(법제처 연결 자료가 덜 채워진 때로 본다).
-    늘거나 수가 같고 내용만 다르면 쓴다. 정말 줄어든 것이면 `relation:sync --force` 로 반영한다."""
+
+def _holds(new, old) -> bool:
+    """`new` 가 `old` 의 값을 모두 담는가. 옛 값이 비어 있으면(None·"") 새로 채워진 것도 담은 것이다."""
+    if isinstance(old, dict):
+        return isinstance(new, dict) and all(_holds(new.get(k), v) for k, v in old.items())
+    if isinstance(old, list):
+        return isinstance(new, list) and all(item in new for item in old)
+    return old in (None, "") or new == old
+
+
+def lost_edges(existing: dict, new_doc: dict) -> list:
+    """저장된 간선 중 새 결과의 어느 간선에도 담기지 않은 것. 3단 비교의 조 단위 간선이 항·원문까지 채워지면 남은 것으로 본다."""
+    new_edges = new_doc.get("edges") or []
+    exact = {json.dumps(edge, ensure_ascii=False, sort_keys=True) for edge in new_edges}
+    return [old for old in existing.get("edges") or []
+            if json.dumps(old, ensure_ascii=False, sort_keys=True) not in exact
+            and not any(_holds(new, old) for new in new_edges)]
+
+
+def decide_write(existing: Optional[dict], new_doc: dict, *, force: bool = False) -> Decision:
+    """저장 문서와 새 문서를 견줘 정한다. 해시가 같으면 쓰지 않아 updated_at 이 바뀌지 않는다.
+
+    - 간선 급감(`HOLD_RATIO` 미만)은 "held". 반복돼도 자동 반영하지 않는다(`--force`).
+    - 판본이 그대로인데 저장된 간선 중 빠진 것이 있으면, 덜 채워진 자료일 수 있어 "pending". 같은 해시가
+      `REMOVAL_STREAK`번 잇달아 나오면 "removed". 다른 결과가 나오면 처음부터 센다. 같은 날 재실행은 세지 않는다.
+    - 추가·보충만 됐거나(`lost_edges` 없음) 판본이 바뀌었으면 "write"."""
     if not existing:
-        return "write"
+        return Decision("write")
     same = same_version(existing, new_doc)
     if same and existing.get("edges_hash") == new_doc["edges_hash"]:
-        return "unchanged"
-    minimum = edge_count(existing) if same else edge_count(existing) * HOLD_RATIO
-    if not force and edge_count(new_doc) < minimum:
-        return "held"
-    return "write"
+        return Decision("unchanged")
+    if force:
+        return Decision("write")
+    if edge_count(new_doc) < edge_count(existing) * HOLD_RATIO:
+        return Decision("held")
+    if not same or not lost_edges(existing, new_doc):
+        return Decision("write")
+    today = str(new_doc["updated_at"])[:10]
+    before = existing.get("held") or {}
+    if before.get("hash") == new_doc["edges_hash"]:
+        count = int(before["count"]) + (before.get("last") != today)
+        since = before["since"]
+    else:
+        count, since = 1, today
+    if count >= REMOVAL_STREAK:
+        return Decision("removed")
+    return Decision("pending", {"hash": new_doc["edges_hash"], "count": count, "since": since, "last": today})

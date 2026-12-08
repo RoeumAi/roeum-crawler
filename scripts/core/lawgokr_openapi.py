@@ -83,12 +83,14 @@ def _total(body: dict) -> Optional[int]:
 def search(target: str, params: Optional[dict] = None, *, row_keys: Iterable[str] = (),
            max_pages: Optional[int] = None, get: Optional[Callable] = None,
            on_page_error: Optional[Callable[[int, Exception], None]] = None,
-           pause_seconds: float = 0.0, should_stop: Optional[Callable[[], bool]] = None) -> Iterator[dict]:
+           pause_seconds: float = 0.0, should_stop: Optional[Callable[[], bool]] = None,
+           attempts: int = 3) -> Iterator[dict]:
     """목록 검색 결과 행을 쪽마다 받아 차례로 내놓는다. 쪽마다 몇 번 더 시도한다.
 
     첫 쪽을 끝내 못 받으면 예외를 올린다. 2쪽부터는 on_page_error 가 있으면 그 쪽을 알리고 다음 쪽으로 넘어간다
     (없으면 예외). 전체 건수(totalCnt)를 못 읽으면 꽉 찬 쪽이 이어지는 동안 계속 받는다(조용히 1쪽에서 멈추지 않게).
     pause_seconds: 쪽 사이 쉬는 시간(전체 목록을 수백 쪽 도는 행정규칙·행정심판이 서버 부하를 덜려고 쓴다).
+    attempts: 쪽마다 시도 횟수(1 이면 다시 시도하지 않는다).
     should_stop: 쪽을 요청하기 전마다 물어 True 면 멈춘다(실패한 쪽이 이어져도 멈춘다).
     """
     keys = tuple(row_keys) or (target, target[:1].upper() + target[1:])
@@ -98,7 +100,7 @@ def search(target: str, params: Optional[dict] = None, *, row_keys: Iterable[str
             return
         query = {"target": target, "display": PAGE_SIZE, "page": page, **(params or {})}
         try:
-            body = call_with_retry(lambda: _get_body(SEARCH_URL, query, get))
+            body = call_with_retry(lambda: _get_body(SEARCH_URL, query, get), attempts=attempts)
         except Exception as exc:
             if page == 1 or on_page_error is None or total is None:
                 raise

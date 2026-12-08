@@ -337,7 +337,7 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
                 annex_failed = 1
 
         # 옛 이름은 법령ID 로만 물을 수 있다(대체 law_id 는 법령 이름이다). 확인하지 못해도 문서 실패가 아니다: 사유별
-        # 건수로 알리고, 새 행에는 같은 법령 저장 행의 값을 이어받는다.
+        # 건수로 알리고, 새 행에는 같은 법령·같은 이름 저장 행의 값을 이어받는다(없으면 칸 없음).
         former_titles, unknown = None, None  # former_titles None = 확인 못 함
         if stable_law_id:
             former_titles, unknown = fetch_former_titles(stable_law_id, unified_doc.get("title", ""))
@@ -345,9 +345,13 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             unknown = FETCH_FAILED if record is None else NO_LAW_ID  # 상세 응답을 못 받은 것과 응답에 ID 가 없는 것
         row_titles = former_titles
         if former_titles is None:
+            try:
+                row_titles = stored_former_titles(repo.collection, stable_law_id, unified_doc.get("title", ""))
+            except Exception as e:  # noqa: BLE001 - 칸 없이 저장하고 '조회 실패'로 센다
+                logger.warning(f"저장된 옛 이름 조회 실패: doc_id={base_doc_id}: {type(e).__name__}")
+                unknown = FETCH_FAILED
             logger.warning(f"옛 이름을 확인하지 못함({unknown}): doc_id={base_doc_id}")
             note_former_unknown(unknown)
-            row_titles = stored_former_titles(repo.collection, stable_law_id, unified_doc.get("title", ""))
 
         # 2. 각 조마다 독립 문서 생성 및 저장
         action = save_articles(

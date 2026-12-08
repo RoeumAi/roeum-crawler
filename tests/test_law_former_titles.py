@@ -162,17 +162,38 @@ def test_daily_save_that_fails_leaves_stored_values():
     assert result == "" and repo.collection.update_many.call_args_list == []
 
 
-@pytest.mark.parametrize("law_id, expected_query", [("000130", "metadata.law_id"), (None, "title")])
-def test_stored_names_come_from_the_latest_row_of_the_same_law_without_the_own_title(law_id, expected_query):
+@pytest.mark.parametrize("law_id, key", [("000130", "metadata.law_id"), (None, "title")])
+def test_stored_names_come_only_from_rows_of_the_same_name(law_id, key):
     asked = {}
 
     class Rows:
-        def find_one(self, query, projection, sort):
-            asked.update(query=query, sort=sort)
-            return {"metadata": {"former_titles": ["처음 법", "지금 법"]}}
+        def find(self, query, projection):
+            asked.update(query)
+            return [{"title": "지금 법", "metadata": {"effective": "2024-01-01", "former_titles": ["옛 값"]}},
+                    {"title": "지금 법(약칭: 지금)", "metadata": {"effective": "2025-01-01", "former_titles": ["처음 법"]}},
+                    {"title": "나중 법", "metadata": {"effective": "2026-01-01", "former_titles": ["처음 법", "지금 법"]}}]
 
-    assert stored_former_titles(Rows(), law_id, "지금 법") == ["처음 법"]
-    assert expected_query in asked["query"] and asked["sort"] == [("metadata.effective", -1)]
+    assert stored_former_titles(Rows(), law_id, "지금 법") == ["처음 법"] and key in asked
+    assert stored_former_titles(Rows(), law_id, "아직 없는 법") == []
+
+
+def test_failed_inherit_lookup_saves_without_the_field():
+    with patch.object(law_scraper, "note_former_unknown") as noted, \
+         patch.object(law_scraper, "stored_former_titles", side_effect=RuntimeError("read")):
+        result, repo = save(lambda *a: (None, "title_mismatch"))
+    assert result == "new_version" and all("former_titles" not in r["metadata"] for r in repo.saved)
+    noted.assert_called_once_with("fetch_failed")
+
+
+def test_daily_history_request_is_not_retried():
+    calls = []
+
+    def down(url, params=None, timeout=None):
+        calls.append(url)
+        raise ConnectionError("down")
+
+    assert fetch_former_titles("000130", "법", get=down, sleep=lambda s: None) == (None, "fetch_failed")
+    assert len(calls) == 1
 
 
 class Laws:

@@ -12,6 +12,7 @@ AI 쪽 법령 이름 색인(chat_generation)이 옛 이름으로 물어도 지�
   metadata 를 쓴다(계약 `legal-sources-fetch.md` D7 "on the law's rows").
 """
 import logging
+import threading
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -20,6 +21,7 @@ from scripts.core.relations.keys import normalize_name
 from scripts.core.relations.name_resolver import strip_abbreviation
 
 logger = logging.getLogger(__name__)
+_call_gap = threading.Lock()  # 저장 스레드가 같이 쓴다: 연혁 호출은 이 잠금 안에서 쉬고 시작한다
 
 META_KEY = "former_titles"
 NO_HISTORY, TITLE_MISMATCH, FETCH_FAILED, NO_LAW_ID = "no_history", "title_mismatch", "fetch_failed", "no_law_id"
@@ -56,7 +58,8 @@ def fetch_former_titles(law_id: str, title: str, get: Optional[Callable] = None,
                         sleep: Callable[[float], None] = time.sleep) -> Tuple[Optional[List[str]], Optional[str]]:
     """(옛 이름, 확인 못 한 사유). 일일 저장이 쓴다. 앞선 Open API 호출과 간격을 두고 **한 번만** 부른다(느린 날 일일 실행이
     길어지지 않게). 예외를 올리지 않는다."""
-    sleep(REQUEST_INTERVAL_SECONDS)
+    with _call_gap:  # 앞선 상세 호출과도, 다른 스레드의 연혁 호출과도 1초 이상 벌어진다
+        sleep(REQUEST_INTERVAL_SECONDS)
     try:
         history = fetch_history(law_id, get, attempts=1)
     except Exception as exc:  # noqa: BLE001 - 본문 저장은 계속한다

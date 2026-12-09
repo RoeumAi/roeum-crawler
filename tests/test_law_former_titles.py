@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from scripts.core import law_former_titles
 from scripts.core.law_former_titles import fetch_former_titles, former_titles, stored_former_titles
 from scripts.core.lawgokr_openapi import OpenApiError
 from scripts.law.logic import scraper as law_scraper
@@ -182,7 +183,13 @@ def test_failed_inherit_lookup_saves_without_the_field():
          patch.object(law_scraper, "stored_former_titles", side_effect=RuntimeError("read")):
         result, repo = save(lambda *a: (None, "title_mismatch"))
     assert result == "new_version" and all("former_titles" not in r["metadata"] for r in repo.saved)
-    noted.assert_called_once_with("fetch_failed")
+    noted.assert_called_once_with("title_mismatch")
+
+
+def test_history_calls_wait_their_gap_under_a_shared_lock():
+    held = []
+    fetch_former_titles("000130", "법", get=api(), sleep=lambda s: held.append((s, law_former_titles._call_gap.locked())))
+    assert held == [(1.0, True)] and not law_former_titles._call_gap.locked()
 
 
 def test_daily_history_request_is_not_retried():

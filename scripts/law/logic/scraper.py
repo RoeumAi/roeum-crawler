@@ -347,9 +347,8 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
         if former_titles is None:
             try:
                 row_titles = stored_former_titles(repo.collection, stable_law_id, unified_doc.get("title", ""))
-            except Exception as e:  # noqa: BLE001 - 칸 없이 저장하고 '조회 실패'로 센다
+            except Exception as e:  # noqa: BLE001 - 칸 없이 저장한다. 건수의 사유는 원래 것을 둔다
                 logger.warning(f"저장된 옛 이름 조회 실패: doc_id={base_doc_id}: {type(e).__name__}")
-                unknown = FETCH_FAILED
             logger.warning(f"옛 이름을 확인하지 못함({unknown}): doc_id={base_doc_id}")
             note_former_unknown(unknown)
 

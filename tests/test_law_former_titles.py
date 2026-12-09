@@ -136,6 +136,8 @@ def test_daily_save_without_former_names_clears_stored_value():
     assert all("former_titles" not in r["metadata"] for r in repo.saved)
     assert [call.args[1] for call in repo.collection.update_many.call_args_list] == [
         {"$unset": {"metadata.former_titles": ""}}]
+    query = repo.collection.update_many.call_args.args[0]
+    assert (query["metadata.law_id"], query["title"]) == ("000130", "새 법") and "doc_id" not in query
 
 
 @pytest.mark.parametrize("stable, record, answer, reason", [
@@ -163,8 +165,8 @@ def test_daily_save_that_fails_leaves_stored_values():
     assert result == "" and repo.collection.update_many.call_args_list == []
 
 
-@pytest.mark.parametrize("law_id, key", [("000130", "metadata.law_id"), (None, "title")])
-def test_stored_names_come_only_from_rows_of_the_same_name(law_id, key):
+@pytest.mark.parametrize("law_id", ["000130", None])
+def test_stored_names_come_only_from_rows_of_the_same_name(law_id):
     asked = {}
 
     class Rows:
@@ -172,9 +174,11 @@ def test_stored_names_come_only_from_rows_of_the_same_name(law_id, key):
             asked.update(query)
             return [{"title": "지금 법", "metadata": {"effective": "2024-01-01", "former_titles": ["옛 값"]}},
                     {"title": "지금 법(약칭: 지금)", "metadata": {"effective": "2025-01-01", "former_titles": ["처음 법"]}},
+                    {"title": "지금 법", "metadata": {"effective": "99991231", "former_titles": ["미상 값"]}},
                     {"title": "나중 법", "metadata": {"effective": "2026-01-01", "former_titles": ["처음 법", "지금 법"]}}]
 
-    assert stored_former_titles(Rows(), law_id, "지금 법") == ["처음 법"] and key in asked
+    assert stored_former_titles(Rows(), law_id, "지금 법") == ["처음 법"]
+    assert asked["$or"] == [{"title": "지금 법"}] + ([{"metadata.law_id": law_id}] if law_id else [])
     assert stored_former_titles(Rows(), law_id, "아직 없는 법") == []
 
 

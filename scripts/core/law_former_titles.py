@@ -21,7 +21,7 @@ from scripts.core.relations.keys import normalize_name
 from scripts.core.relations.name_resolver import strip_abbreviation
 
 logger = logging.getLogger(__name__)
-_call_gap = threading.Lock()  # 저장 스레드가 같이 쓴다: 연혁 호출은 이 잠금 안에서 쉬고 시작한다
+_call_gap = threading.Lock()  # 저장 스레드가 같이 쓴다: 연혁 호출은 이 잠금 안에서 쉬고 시작한다(연혁 호출끼리만 간격)
 
 META_KEY = "former_titles"
 NO_HISTORY, TITLE_MISMATCH, FETCH_FAILED, NO_LAW_ID = "no_history", "title_mismatch", "fetch_failed", "no_law_id"
@@ -56,9 +56,9 @@ def fetch_history(law_id: str, get: Optional[Callable] = None, attempts: int = 3
 
 def fetch_former_titles(law_id: str, title: str, get: Optional[Callable] = None,
                         sleep: Callable[[float], None] = time.sleep) -> Tuple[Optional[List[str]], Optional[str]]:
-    """(옛 이름, 확인 못 한 사유). 일일 저장이 쓴다. 앞선 Open API 호출과 간격을 두고 **한 번만** 부른다(느린 날 일일 실행이
+    """(옛 이름, 확인 못 한 사유). 일일 저장이 쓴다. 잠깐 쉰 뒤 **한 번만** 부른다(느린 날 일일 실행이
     길어지지 않게). 예외를 올리지 않는다."""
-    with _call_gap:  # 앞선 상세 호출과도, 다른 스레드의 연혁 호출과도 1초 이상 벌어진다
+    with _call_gap:  # 연혁 호출끼리만 1초 간격(다른 스레드의 상세·별표 호출과는 맞추지 않는다)
         sleep(REQUEST_INTERVAL_SECONDS)
     try:
         history = fetch_history(law_id, get, attempts=1)
@@ -72,15 +72,20 @@ def fetch_former_titles(law_id: str, title: str, get: Optional[Callable] = None,
 
 
 def stored_former_titles(collection, law_id: Optional[str], title: str) -> List[str]:
-    """같은 법령의 **같은 이름(정규화)** 저장 행에 있는 옛 이름(시행일이 가장 늦은 행). 확인하지 못한 판을 저장할 때 이어받는다.
+    """같은 법령의 **같은 이름(정규화)** 저장 행에 있는 옛 이름(시행일이 가장 늦은 행, 시행일 미상은 뒤로). 확인하지 못한
+    판을 저장할 때 이어받는다. 값은 판본 이름마다 달라 다른 이름의 행에서는 가져오지 않는다.
 
-    값은 판본 이름마다 달라 다른 이름의 행에서는 가져오지 않는다. 법령ID 를 모르면 같은 제목의 행에서 찾는다."""
-    query = {"metadata.law_id": law_id} if law_id else {"title": title}
-    rows = collection.find({**query, f"metadata.{META_KEY}": {"$exists": True}},
+    행은 법령ID 나 제목으로 찾는다(예전에 대체 law_id=법령 이름으로 저장된 행도 있다)."""
+    matches = [{"title": title}] + ([{"metadata.law_id": law_id}] if law_id else [])
+    rows = collection.find({"$or": matches, f"metadata.{META_KEY}": {"$exists": True}},
                            {"title": 1, "metadata.effective": 1, f"metadata.{META_KEY}": 1})
     own = normalize_name(strip_abbreviation(title))
     same = [r for r in rows if normalize_name(strip_abbreviation(str(r.get("title") or ""))) == own]
     if not same:
         return []
-    latest = max(same, key=lambda r: str(r["metadata"].get("effective") or ""))
-    return list(latest["metadata"].get(META_KEY) or [])
+
+    def dated(row: dict) -> tuple:
+        effective = str(row["metadata"].get("effective") or "")
+        return (not effective.startswith("9999"), effective)
+
+    return list(max(same, key=dated)["metadata"].get(META_KEY) or [])

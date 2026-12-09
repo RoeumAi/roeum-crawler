@@ -361,9 +361,10 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             annex_failed=annex_failed,
             logger=logger,
         )
-        if action and former_titles == []:  # 옛 이름이 없다고 확인한 판에 남은 값을 지운다(저장이 끝난 경우만)
+        if action and former_titles == []:  # 옛 이름이 없다고 확인되면 같은 법령·같은 제목 행의 남은 값을 지운다(저장이 끝난 경우만)
             try:
-                repo.collection.update_many({"doc_id": base_doc_id, f"metadata.{FORMER_TITLES}": {"$exists": True}},
+                repo.collection.update_many({"metadata.law_id": stable_law_id, "title": unified_doc.get("title", ""),
+                                             f"metadata.{FORMER_TITLES}": {"$exists": True}},
                                             {"$unset": {f"metadata.{FORMER_TITLES}": ""}})
             except Exception as e:  # noqa: BLE001 - 저장은 끝났다. 남은 값은 fix:former-titles --clear 가 지운다
                 logger.warning(f"낡은 옛 이름 지우기 실패: doc_id={base_doc_id}: {e}")

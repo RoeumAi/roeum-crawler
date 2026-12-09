@@ -13,6 +13,10 @@ from scripts.case import review_queue as rq
 
 def _case_list() -> int:
     recs = list(rq._coll().find({"verdict": rq.REVIEW, "manual_verdict": {"$exists": False}}, {"_id": 0}))
+    saved = [r for r in recs if rq._in_case(r["doc_id"])]  # 이미 case 에 들어간 건은 검토 대기가 아니다
+    recs = [r for r in recs if r not in saved]
+    if saved:
+        print(f"이미 case 에 있어 뺌 {len(saved)}건: {', '.join(r['doc_id'] for r in saved)}", file=sys.stderr)
     print(f"검토 대기 {len(recs)}건\n")
     print(rq.review_table(rq.fetch_review_rows(recs)))
     return 0
@@ -24,13 +28,17 @@ def _case_migrate(apply: bool) -> int:
     if not apply:
         print("미리 보기입니다. 실제 반영은 --apply")
         return 0
-    print("검토 대기로 옮김:", rq.migrate_to_review(plan))
+    moved = rq.migrate_to_review(plan)
+    print("검토 대기로 옮김:", moved["moved"])
     with rq.scraper() as scrape:
         out = asyncio.run(rq.rejudge(plan["rejudge"], scrape))
     print("재판정:", out)
     if out["failed"]:
         print("재판정 실패(다시 실행하면 이어서 한다):", ", ".join(out["failed"]), file=sys.stderr)
-    return 1 if out["failed"] else 0
+    record_failed = moved["record_failed"] + out["record_failed"]
+    if record_failed:
+        print("판정 기록 저장 실패(다시 실행):", ", ".join(record_failed), file=sys.stderr)
+    return 1 if out["failed"] or record_failed else 0
 
 
 def _case_admit(ids: list, apply: bool) -> int:

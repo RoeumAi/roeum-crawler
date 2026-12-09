@@ -1,7 +1,7 @@
-"""판례 '검토 대기' 보관함 로직(roeum-work#82) — 명령은 `python3 manual.py scope:review list|migrate|admit --collection case`.
+"""판례 '검토 대기' 보관함 로직(roeum-work#82) — 명령은 `python3 manual.py scope:review list|migrate|admit|reject --collection case`.
 
 거르기에서 노동 단어가 1~2회뿐이던 형사·민사 판례는 저장하지도 버리지도 않고 `case_screened_out` 에
-verdict='review' 로 보관한다(예은 님이 직접 고른다). 이 도구는 세 가지를 한다.
+verdict='review' 로 보관한다(예은 님이 직접 고른다). 이 도구는 네 가지를 한다.
 
   list                    검토 대기 목록을 md 표로 출력(조회만, 법제처 상세 API 를 읽는다)
   migrate [--apply]       규칙 판 1 기록을 2 로 옮긴다: B 규칙 1~2회 제외 기록 → 검토 대기(본문 없이 점수로 판단),
@@ -12,6 +12,7 @@ verdict='review' 로 보관한다(예은 님이 직접 고른다). 이 도구는
 
 기본은 미리 보기다. 운영 DB 에는 --apply 를 줄 때만 쓴다.
 """
+import asyncio
 import contextlib
 import logging
 import re
@@ -82,10 +83,16 @@ def _coll(db=None):
     return screened_out._coll(db)
 
 
-def set_verdict(doc_id: str, verdict: str, db=None, now=None, **extra) -> None:
-    _coll(db).update_one({"doc_id": str(doc_id)},
-                         {"$set": {**extra, "verdict": verdict, "rules_version": screening.RULES_VERSION,
-                                   "verdict_at": (now or datetime.now(screened_out.KST)).isoformat(timespec="seconds")}})
+def set_verdict(doc_id: str, verdict: str, db=None, now=None, **extra) -> bool:
+    """자동 판정 기록 갱신. 실패하면 False(한 건 실패가 일괄 작업을 멈추지 않게 호출자가 모은다)."""
+    try:
+        _coll(db).update_one({"doc_id": str(doc_id)},
+                             {"$set": {**extra, "verdict": verdict, "rules_version": screening.RULES_VERSION,
+                                       "verdict_at": (now or datetime.now(screened_out.KST)).isoformat(timespec="seconds")}})
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.error("판정 기록 갱신 실패(%s): %s", doc_id, type(exc).__name__)
+        return False
 
 
 def set_manual(doc_id: str, verdict: str, db=None, now=None) -> bool:
@@ -106,10 +113,14 @@ def effective_verdict(rec: dict) -> str | None:
     return rec.get("manual_verdict") or rec.get("verdict")
 
 
-def migrate_to_review(plan: dict, db=None) -> int:
+def migrate_to_review(plan: dict, db=None) -> dict:
+    out = {"moved": 0, "record_failed": []}
     for rec in plan["to_review"]:
-        set_verdict(rec["doc_id"], REVIEW, db, reason=screening.REASON_LABOR_WORDS_FEW)
-    return len(plan["to_review"])
+        if set_verdict(rec["doc_id"], REVIEW, db, reason=screening.REASON_LABOR_WORDS_FEW):
+            out["moved"] += 1
+        else:
+            out["record_failed"].append(rec["doc_id"])
+    return out
 
 
 def _hit(rec: dict, screens: list, provider: str = "", manual: bool = False) -> dict:
@@ -143,13 +154,21 @@ def _in_case(doc_id: str, db=None) -> bool:
                                 "metadata.save_incomplete": {"$ne": True}}) is not None
 
 
-async def rejudge(records: list, scrape, db=None, provider=provider_from_api) -> dict:
+async def _pause(index: int, pause_seconds, sleep) -> None:
+    """상세 페이지·API 호출 사이 간격(목록 검색과 같은 KEYWORD_PAUSE_SECONDS)."""
+    seconds = KEYWORD_PAUSE_SECONDS if pause_seconds is None else pause_seconds
+    if index and seconds:
+        await sleep(seconds)
+
+
+async def rejudge(records: list, scrape, db=None, provider=provider_from_api, pause_seconds=None, sleep=asyncio.sleep) -> dict:
     """기록의 검색어 규칙(A·B·phrase)을 실제 수집 경로로 다시 판정한다. 본문을 못 읽으면 실패로 모은다(저장 안 함).
 
     통과하면 case 에 저장되고 기록은 'in', 아니면 기록이 새 판(review|out)으로 덮인다.
     """
-    out = {"kept": [], "review": [], "out": [], "failed": []}
-    for rec in records:
+    out = {"kept": [], "review": [], "out": [], "failed": [], "record_failed": []}
+    for index, rec in enumerate(records):
+        await _pause(index, pause_seconds, sleep)
         res = await scrape(_hit(rec, screens_of(rec) or [{"rule": rec.get("rule"), "phrase": rec.get("keyword") or ""}],
                                 provider(rec["doc_id"])))
         if (res or {}).get("status") == "failed":
@@ -159,15 +178,15 @@ async def rejudge(records: list, scrape, db=None, provider=provider_from_api) ->
         if int(now.get("rules_version") or 1) >= screening.RULES_VERSION:
             out["review" if now.get("verdict") == REVIEW else "out"].append(rec["doc_id"])
         else:
-            set_verdict(rec["doc_id"], ADDED, db)
-            out["kept"].append(rec["doc_id"])
+            (out["kept"] if set_verdict(rec["doc_id"], ADDED, db) else out["record_failed"]).append(rec["doc_id"])
     return out
 
 
-async def add_cases(doc_ids: list, scrape, db=None, provider=provider_from_api) -> dict:
+async def add_cases(doc_ids: list, scrape, db=None, provider=provider_from_api, pause_seconds=None, sleep=asyncio.sleep) -> dict:
     """고른 판례를 거르기 없이 case 에 저장하고 사람의 결정(manual_verdict='in')을 남긴다. case 에 이미 있으면 건너뛰되 결정은 남긴다."""
     out = {"added": [], "skipped": [], "failed": [], "record_failed": []}
-    for doc_id in doc_ids:
+    for index, doc_id in enumerate(doc_ids):
+        await _pause(index, pause_seconds, sleep)
         rec = _coll(db).find_one({"doc_id": str(doc_id)}) or {"doc_id": str(doc_id)}
         if _in_case(doc_id, db):
             (out["skipped"] if set_manual(doc_id, ADDED, db) else out["record_failed"]).append(doc_id)

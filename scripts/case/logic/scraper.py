@@ -209,8 +209,14 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
             doc_filename = os.path.join(output_dir, f'{output_name}_document.jsonl')
             save_to_file({"doc_id": doc_id, "title": doc_title, "subtitle": doc_subtitle, "source_url": url}, doc_filename)
 
+        manual = screened_out.manual_verdict(doc_id) if save_to_db and keyword_hit else None
+        if manual == "out" and keyword_hit.get("acquisition_source") != "manual_review":
+            # 사람이 '넣지 않음'으로 닫은 판례(scope:review reject)는 재수집·기준 변경에도 저장·재판정하지 않는다
+            # (다시 넣으려면 scope:review admit — 그 수동 저장만 이 건너뜀을 통과한다).
+            logger.info(f"✋ {doc_id}: 사람 결정(out)이 있어 저장·재판정하지 않습니다")
+            return {"doc_id": doc_id, "status": "success", "action": "no_change"}
         verdict = screen_keyword_hit(keyword_hit, chunks)
-        if verdict and verdict.excluded and save_to_db and screened_out.manual_verdict(doc_id) == "in":
+        if verdict and verdict.excluded and manual == "in":
             # 사람이 넣기로 한 판례(scope:review admit)는 재수집·규칙 판 변경에도 자동 거르기로 다시 빠지지 않는다.
             logger.info(f"✋ {doc_id}: 사람 결정(in)이 있어 자동 거르기를 건너뜁니다")
             verdict = None

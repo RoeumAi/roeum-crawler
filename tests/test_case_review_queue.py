@@ -9,6 +9,7 @@ from tests.fakes import FakeDB
 
 
 NO_PROVIDER = lambda _id: ""
+rq.KEYWORD_PAUSE_SECONDS = 0  # 시험은 요청 간격을 두지 않는다
 
 
 def rec(doc_id, rule, score, **kw):
@@ -185,6 +186,73 @@ class ManualDecisionTest(unittest.TestCase):
         self.assertTrue(db["case"].docs)  # 노동 단어 0회라 자동 판정은 제외지만 사람 결정이 우선
 
 
+class PacingAndWriteFailureTest(unittest.TestCase):
+    def test_calls_are_spaced_by_the_listing_interval_except_before_the_first(self):
+        sleeps = []
+
+        async def fake_sleep(sec):
+            sleeps.append(sec)
+
+        async def scrape(hit):
+            return {"status": "failed"}
+        asyncio.run(rq.add_cases(["1", "2", "3"], scrape, FakeDB(), provider=NO_PROVIDER, pause_seconds=2.5, sleep=fake_sleep))
+        asyncio.run(rq.rejudge([rec("1", "A", 0), rec("2", "A", 0)], scrape, FakeDB(), provider=NO_PROVIDER,
+                               pause_seconds=2.5, sleep=fake_sleep))
+        self.assertEqual(sleeps, [2.5, 2.5, 2.5])
+
+    def test_one_failed_record_write_does_not_stop_the_batch(self):
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.extend([rec("1", "B", 2), rec("2", "B", 2)])
+        db[screened_out.COLLECTION].fail_update = lambda update, filter_: filter_.get("doc_id") == "1"
+        out = rq.migrate_to_review(rq.migration_plan(db[screened_out.COLLECTION].docs), db)
+        self.assertEqual(out, {"moved": 1, "record_failed": ["1"]})
+        self.assertEqual(db[screened_out.COLLECTION].docs[1]["verdict"], "review")
+
+
+class ListSavedTest(unittest.TestCase):
+    def test_list_leaves_out_records_already_in_case(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from scripts.tools import scope_review
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.extend([rec("1", "B", 2, verdict="review"), rec("2", "B", 2, verdict="review")])
+        db["case"].docs.append({"doc_id": "1", "metadata": {"is_active": True}})
+        buf = io.StringIO()
+        with patch.object(rq, "_coll", lambda d=None: screened_out._coll(db)), \
+             patch.object(rq, "_in_case", lambda doc_id, d=None: doc_id == "1"), \
+             patch.object(rq, "fetch_review_rows", lambda recs: [{"doc_id": r["doc_id"], "score": r["score"]} for r in recs]), \
+             redirect_stdout(buf):
+            scope_review.main(["list", "--collection", "case"])
+        self.assertIn("검토 대기 1건", buf.getvalue())
+        self.assertIn("[2](", buf.getvalue())
+        self.assertNotIn("[1](", buf.getvalue())
+
+
+class ManualOutTest(unittest.TestCase):
+    def hit(self, **extra):
+        from tests.test_case_screening import URL
+        return {"url": URL, "name": "x", "acquisition_query": "q", "data_provider": "대법원",
+                "screens": [{"rule": "B", "phrase": "영업비밀"}], **extra}
+
+    def test_rejected_case_is_not_saved_or_rejudged_even_when_the_rules_now_pass(self):
+        from tests.test_case_screening import page, run, body
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.append(rec("900", "B", 2, manual_verdict="out", verdict="out"))
+        before = dict(db[screened_out.COLLECTION].docs[0])
+        result, db = run(page(body=body("피고인 갑", extra="근로자 입사 퇴직 " + "가" * 600)), db=db, url=self.hit())
+        self.assertEqual((db["case"].docs, result["action"]), ([], "no_change"))
+        self.assertEqual(db[screened_out.COLLECTION].docs[0], before)  # 기록도 다시 쓰지 않는다
+
+    def test_admit_can_override_an_earlier_reject(self):
+        from tests.test_case_screening import page, run, body
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.append(rec("900", "B", 2, manual_verdict="out", verdict="out"))
+        _, db = run(page(body=body("피고인 갑", extra="가" * 600)), db=db,
+                    url=self.hit(screens=[], acquisition_source="manual_review"))
+        self.assertTrue(db["case"].docs)
+
+
 class RejudgeTest(unittest.TestCase):
     def test_kept_review_out_and_failed_are_reported_separately(self):
         db = FakeDB()
@@ -199,7 +267,7 @@ class RejudgeTest(unittest.TestCase):
                 coll[2].update(rules_version=2, verdict="review")
             return {"status": "failed" if i == "4" else "success"}
         out = asyncio.run(rq.rejudge([dict(r) for r in coll], scrape, db, provider=NO_PROVIDER))
-        self.assertEqual(out, {"kept": ["1"], "review": ["3"], "out": ["2"], "failed": ["4"]})
+        self.assertEqual(out, {"kept": ["1"], "review": ["3"], "out": ["2"], "failed": ["4"], "record_failed": []})
         self.assertEqual(coll[0]["verdict"], "in")
         self.assertNotIn("verdict", coll[3])
 

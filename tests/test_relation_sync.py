@@ -449,11 +449,6 @@ def test_a_same_day_rerun_is_not_a_new_pending_removal(patched, monkeypatch):
     assert len(first.new_pending_targets) == 1 and again.new_pending_targets == [] and len(again.pending_targets) == 1
 
 
-def test_owner_filter_loads_only_the_charts_it_needs(patched):
-    run(make_db(), apply=False, owner_ids=["003058"], kinds=["delegation"])
-    assert patched["hierarchy"] == 1
-
-
 def test_unknown_edge_shape_is_an_error():
     with pytest.raises(delegation.ShapeError):
         delegation._dedupe([{"x": 1}, {"y": 2}])
@@ -507,7 +502,7 @@ def test_chart_shape_error_is_not_fetched_again(patched, monkeypatch):
 
     monkeypatch.setattr(fetch, "fetch_hierarchy", broken)
     summary = run(make_db(), apply=True, owner_ids=["001872"])
-    assert len(calls) == 1 and len(summary.failed_targets) == 2
+    assert len(calls) == len(set(calls)) and len(summary.failed_targets) == 2
 
 
 def test_only_successful_checks_are_counted(patched, monkeypatch):
@@ -565,6 +560,22 @@ def test_one_missing_chart_skips_every_delegation_of_the_run(patched, monkeypatc
     summary = run(db, **only)
     assert {"relation:delegation:law:001872", "relation:delegation:law:000129"} <= set(summary.failed_targets)
     assert json.dumps([d for d in db["law_relation"].docs if d["kind"] == "delegation"], sort_keys=True) == stored
+
+
+def test_one_owner_run_reads_the_names_of_the_whole_scope(patched, monkeypatch):
+    asked = []
+    ok = fetch.fetch_hierarchy
+    monkeypatch.setattr(fetch, "fetch_hierarchy", lambda mst, get=None: (asked.append(mst), ok(mst, get))[1])
+    run(make_db(), apply=True, owner_ids=["001872"], kinds=["delegation"])
+    assert set(asked) == {"285279", "218303"}
+
+
+def test_cli_recheck_is_passed_to_the_run(monkeypatch, capsys):
+    seen = {}
+    monkeypatch.setattr(cli, "_db", lambda: None)
+    monkeypatch.setattr(cli, "run_sync", lambda db, **kwargs: (seen.update(kwargs), sync.Summary())[1])
+    cli.main(["sync", "--recheck", "--owner", "001872"])
+    assert seen["recheck"] is True and seen.get("hold_removals", False) is False
 
 
 def test_run_reads_each_stored_document_once(patched, monkeypatch):

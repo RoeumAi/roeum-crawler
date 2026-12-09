@@ -49,8 +49,8 @@ def edges_hash(edges: Iterable[dict]) -> str:
 
 
 def now_iso() -> str:
-    """한국 시각(표시 없는 ISO 글). 삭제 확인의 '날마다'를 이 날짜로 센다."""
-    return datetime.now(ZoneInfo("Asia/Seoul")).replace(tzinfo=None).isoformat()
+    """한국 시각 ISO 글(`+09:00` 표시). 삭제 확인의 '같은 날'을 이 날짜로 판단한다."""
+    return datetime.now(ZoneInfo("Asia/Seoul")).isoformat()
 
 
 def with_extra_edges(document: Dict, extra: List[dict]) -> Dict:

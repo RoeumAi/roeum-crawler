@@ -189,7 +189,7 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
         base = strip_abbreviation(owner.name)[: -len("시행령")].strip()
         return by_id.get(db_names.resolve(base) or "")
 
-    # 다시 계산할지를 먼저 정한다. 계산할 것이 하나라도 있으면 범위 안 위임 주인의 상위 법 이름을 모두 읽는다.
+    # 다시 계산할지를 먼저 정한다. 계산할 것이 하나라도 있으면 범위 안 위임 주인 전체의 상위 법 이름을 읽는다.
     states: Dict[tuple, tuple] = {}  # (법령ID, 종류) → (depends_on, 저장 문서, 다시 계산할지)
     for owner in owners:
         if owner_ids and owner.law_id not in owner_ids:
@@ -201,7 +201,7 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
             existing = store.get(doc.doc_id(kind, owner.key))
             todo = force or recheck or needs_rebuild(existing, owner.mst, depends_on, owner.doc_id)
             states[owner.law_id, kind] = (depends_on, existing, todo)
-    delegating = [o for o in owners if (o.law_id, "delegation") in states]  # 범위가 같으면 이름도 같게
+    delegating = [o for o in owners if "delegation" in o.kinds()]  # owner_ids 와 무관: 범위가 같으면 이름도 같게
     names: List[str] = []  # 한 번 읽은 결과: "ok" | "failed"
 
     def load_names() -> str:

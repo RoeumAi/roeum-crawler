@@ -42,6 +42,10 @@ class ParseMetaTest(unittest.TestCase):
     def test_noise_is_removed_before_reading_kind(self):
         self.assertEqual(parse_subtitle_meta("고용노동부령 제9호, 2026. 3. 4., 타법개정입법예고안")["revision_kind"], "타법개정")
 
+    def test_impossible_date_gives_nothing(self):
+        for sub in ("법률 제1호, 2026. 2. 30., 일부개정", "법률 제1호, 2026. 13. 1., 일부개정", "법률 제1호, 2026. 0. 1., 일부개정"):
+            self.assertEqual(parse_subtitle_meta(sub), {}, sub)
+
     def test_unreadable_shapes_give_nothing(self):
         for sub in ("", "고용노동부령 제1호", "법률 제1호, 2026. 1. 2.", "법률 제1호, 날짜없음, 일부개정",
                     "a, b, 2026. 1. 2., 일부개정", "법률 제1호, 2026. 1. 2., 제3호"):
@@ -53,15 +57,23 @@ class ChangeDetectionTest(unittest.TestCase):
     NEW = {"title": "A", "sub_title": "법률 제1호, 2026. 1. 2., 일부개정", "content": "본문"}
 
     def test_noise_in_stored_subtitle_is_not_a_change(self):
-        self.assertFalse(ChangeDetector.is_content_changed(self.OLD, self.NEW))
-        comparison = ChangeDetector.compare_documents(self.OLD, self.NEW)
+        self.assertFalse(ChangeDetector.is_content_changed(self.OLD, self.NEW, True))
+        comparison = ChangeDetector.compare_documents(self.OLD, self.NEW, True)
         self.assertFalse(comparison["changed"])
         self.assertEqual(comparison["old_hash"], comparison["new_hash"])
 
+    def test_other_collections_compare_subtitle_as_is(self):
+        self.assertTrue(ChangeDetector.is_content_changed(self.OLD, self.NEW))
+        self.assertTrue(ChangeDetector.compare_documents(self.OLD, self.NEW)["changed"])
+
+    def test_noise_is_stripped_only_with_the_law_flag(self):
+        self.assertFalse(ChangeDetector.needs_new_version(self.OLD, self.NEW, False, True))
+        self.assertTrue(ChangeDetector.needs_new_version(self.OLD, self.NEW, False, False))
+
     def test_real_subtitle_change_is_still_a_change(self):
         new = {**self.NEW, "sub_title": "법률 제2호, 2026. 3. 4., 일부개정"}
-        self.assertTrue(ChangeDetector.is_content_changed(self.OLD, new))
-        self.assertIn("sub_title", ChangeDetector.compare_documents(self.OLD, new)["changed_fields"])
+        self.assertTrue(ChangeDetector.is_content_changed(self.OLD, new, True))
+        self.assertIn("sub_title", ChangeDetector.compare_documents(self.OLD, new, True)["changed_fields"])
 
 
 class ParseLawHtmlTest(unittest.TestCase):
@@ -170,6 +182,12 @@ class MigrationTest(unittest.TestCase):
         preview = tool.run(self.args(), {"law": coll}, out=lambda *_: None)
         expected = preview["a_rows"] + sum(preview[f"fill_{k}_rows"] for k in tool.KEYS)
         self.assertEqual(tool.run(self.args(apply=True), {"law": coll}, out=lambda *_: None)["written"], expected)
+
+    def test_report_escapes_pipes_and_newlines(self):
+        data = rows()
+        data[0]["title"] = "A|법\n제목"
+        text = tool.render_report(tool.plan(data), applied=False)
+        self.assertIn("| A\\|법 제목 |", text)
 
     def test_report_has_both_sets(self):
         text = tool.render_report(tool.plan(FakeCollection(rows()).find({})), applied=False)

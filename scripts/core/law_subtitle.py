@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+from datetime import date
 from typing import Dict
 
 # 부제 끝에 붙는 수집 잡음. 구분 바로 뒤에 붙거나 공백으로 떨어져 있을 수 있고, 겹쳐 붙을 수도 있다.
@@ -35,8 +36,12 @@ def parse_subtitle_meta(sub_title: str) -> Dict[str, str]:
     kind = parts[2]
     if not match or not kind or re.search(r"\d", kind):
         return {}
-    year, month, day = match.groups()
-    meta = {"promulgation_date": f"{year}-{int(month):02d}-{int(day):02d}", "revision_kind": kind}
+    year, month, day = (int(v) for v in match.groups())
+    try:
+        promulgated = date(year, month, day)  # 없는 날짜(2026. 2. 30. 등)는 읽지 않는다
+    except ValueError:
+        return {}
+    meta = {"promulgation_date": promulgated.isoformat(), "revision_kind": kind}
     number = _NUMBER.search(parts[0])
     if number:  # 연혁 행과 같은 모양: 앞의 0 을 뗀 숫자 문자열(law_history)
         meta["promulgation_number"] = number.group(1).lstrip("0") or number.group(1)

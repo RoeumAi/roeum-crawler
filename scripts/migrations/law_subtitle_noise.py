@@ -79,6 +79,11 @@ def plan(rows) -> dict:
     return {"noisy": sorted(noisy, key=key), "fill": sorted(fill, key=key), "stat": dict(stat)}
 
 
+def cell(text) -> str:
+    """마크다운 표 칸에 넣을 글: '|' 는 이스케이프하고 줄바꿈은 공백으로 바꾼다."""
+    return " ".join(str(text).split()).replace("|", "\\|")
+
+
 def render_report(result: dict, applied: bool) -> str:
     s = result["stat"]
     lines = [f"# 법령 부제 잡음 정리 {'적용' if applied else '미리 보기(dry-run, 읽기만)'}", "",
@@ -86,7 +91,8 @@ def render_report(result: dict, applied: bool) -> str:
              f"- 판본(doc_id) {s.get('a_docs', 0)}개 · 행 {s.get('a_rows', 0)}개 · 정리하면 빈 부제가 되어 건너뛴 행 {s.get('a_skipped_empty_rows', 0)}개", "",
              "| 법령 | doc_id | 시행일 | 행 | 전 | 후 |", "|---|---|---|---|---|---|"]
     for g in result["noisy"]:
-        lines.append(f"| {g['title']} | {g['doc_id']} | {g['effective'] or ''} | {g['rows']} | {g['before']} | {g['after']} |")
+        lines.append(f"| {cell(g['title'])} | {cell(g['doc_id'])} | {cell(g['effective'] or '')} | {g['rows']} | "
+                     f"{cell(g['before'])} | {cell(g['after'])} |")
     by_title = defaultdict(lambda: [0, set()])
     for g in result["fill"]:
         by_title[g["title"]][0] += g["date_missing_rows"]
@@ -96,7 +102,7 @@ def render_report(result: dict, applied: bool) -> str:
               "- 칸별로 채울 행(비어 있는 것만): " + " · ".join(f"{k} {s.get(f'fill_{k}_rows', 0)}개" for k in KEYS), "",
               "| 법령 | 판본 | 채울 행 |", "|---|---|---|"]
     for title, (rows, docs) in sorted(by_title.items()):
-        lines.append(f"| {title} | {len(docs)} | {rows} |")
+        lines.append(f"| {cell(title)} | {len(docs)} | {rows} |")
     return "\n".join(lines) + "\n"
 
 

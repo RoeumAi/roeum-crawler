@@ -348,7 +348,7 @@ class UnifiedDocumentRepository:
                 existing_doc = self.find_by_id(doc_id, active_only=True)
             
             # 2. 변경 감지
-            comparison = ChangeDetector.compare_documents(existing_doc or {}, new_doc)
+            comparison = ChangeDetector.compare_documents(existing_doc or {}, new_doc, self.collection_name == "law")
             
             # 로깅
             ChangeLogger.log_change_detection(doc_id, comparison, logger)
@@ -366,7 +366,8 @@ class UnifiedDocumentRepository:
             needs_new_version = ChangeDetector.needs_new_version(
                 existing_doc, 
                 new_doc, 
-                effective_date_changed
+                effective_date_changed,
+                self.collection_name == "law",  # 부제의 수집 잡음은 법령만 떼고 견준다
             )
             
             # 4. 메타데이터 준비

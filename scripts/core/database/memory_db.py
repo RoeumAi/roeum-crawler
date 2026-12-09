@@ -3,6 +3,7 @@
 행정규칙 과거 버전 넣기(`scripts/adrule/history_import.py`)가 일일 수집과 같은 저장 함수를 그대로 돌린 뒤, 온전히 읽은
 판본만 골라 `adrule` 에 넣는 데 쓴다. 저장 경로가 쓰는 연산만 있고, 모르는 조건·갱신 연산은 조용히 틀리지 않게 오류다.
 """
+import copy
 from types import SimpleNamespace
 
 from bson import ObjectId
@@ -84,8 +85,11 @@ class MemoryCollection:
     def create_index(self, *args, **kwargs) -> None:
         pass
 
+    def _stored(self, flt=None) -> list:
+        return [d for d in self.docs if _matches(d, flt or {})]
+
     def find(self, flt=None, projection=None) -> MemoryCursor:
-        return MemoryCursor(d for d in self.docs if _matches(d, flt or {}))
+        return MemoryCursor(copy.deepcopy(self._stored(flt)))  # pymongo 처럼 읽은 문서를 고쳐도 저장은 그대로다
 
     def find_one(self, flt=None, projection=None):
         return next(iter(self.find(flt)), None)
@@ -100,22 +104,22 @@ class MemoryCollection:
 
     def insert_one(self, doc: dict):
         doc.setdefault("_id", ObjectId())  # pymongo 처럼 넘긴 문서에 _id 를 채운다
-        self.docs.append(doc)
+        self.docs.append(copy.deepcopy(doc))
         return _result(inserted_id=doc["_id"])
 
     def insert_many(self, docs, ordered=True):
         return _result(inserted_ids=[self.insert_one(doc).inserted_id for doc in docs])
 
     def update_one(self, flt: dict, update: dict):
-        found = self.find_one(flt)
+        found = next(iter(self._stored(flt)), None)
         if found is not None:
             _apply(found, update)
         return _result(matched_count=int(found is not None), modified_count=int(found is not None), upserted_id=None)
 
     def update_many(self, flt: dict, update: dict):
-        found = self.find(flt)
+        found = self._stored(flt)
         for doc in found:
-            _apply(doc, update)
+            _apply(doc, copy.deepcopy(update))
         return _result(matched_count=len(found), modified_count=len(found), upserted_id=None)
 
 

@@ -28,7 +28,7 @@ from typing import Dict, Iterable, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from scripts.core.adrule_history_chain import STORED_PROJECTION, chain_of, link, relink_update
+from scripts.core.adrule_history_chain import STORED_PROJECTION, chain_of, link, relink_update, version_sort_key
 from scripts.core.adrule_history_chain import plan_chain as plan_with_stored
 
 SOURCE = "adrule_history"
@@ -71,7 +71,7 @@ def split_documents(rows: Iterable[dict]) -> Tuple[Dict[str, List[dict]], Dict[s
 
 def version_order(doc_rows: List[dict]) -> Tuple[str, str, str]:
     meta = doc_rows[0].get("metadata") or {}
-    return (str(meta.get("effective") or ""), str(meta.get("promulgation_date") or ""), str(doc_rows[0].get("doc_id")))
+    return version_sort_key(meta.get("effective"), meta.get("promulgation_date"), doc_rows[0].get("doc_id"))
 
 
 def to_adrule_row(row: dict, run_id: str) -> dict:

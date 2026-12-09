@@ -197,10 +197,11 @@ SCRAPERS = {
         display_name='노동위원회 결정문',
         dept_code='1492000',
         collection_name='nlrc_decision',
-        max_concurrent=1,
+        max_concurrent=3,
         list_page_url='https://www.law.go.kr/DRF/lawSearch.do?target=nlrc',
         retry_save_incomplete=True,
-        max_new_per_run=1500,
+        # 요청 간격 2.5초에서 시간 예산 안에 받는 양(약 2,000~2,150건)에 맞춘 하루 요청 상한. 간격을 줄이면 함께 본다.
+        max_new_per_run=2200,
         time_budget_seconds=110 * 60,
     ),
     'committee_decision': ScraperConfig(

@@ -1,10 +1,13 @@
 """위원회 결정문 수집(#61) — tests/fixtures/committee/ 는 실제 Open API 응답 표본(2026-11-29, 긴 본문은 줄임)."""
 import asyncio
 import json
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.core import run_report
 from scripts.core import lawgokr_committee as com
 from scripts.core.run_report import start_run_report
 from tests.fakes import FakeDB
@@ -145,6 +148,55 @@ def list_get(pages):
         rows = pages[target]
         return Response({target.capitalize(): {"totalCnt": str(len(rows)), target: rows}})
     return get
+
+
+class PacerTurnTest(unittest.TestCase):
+    def test_threads_pass_in_the_order_they_arrived(self):
+        release, order = threading.Event(), []
+
+        def sleep(_seconds):  # 차례 안에서 불리므로 호출 순서가 통과 순서다
+            release.wait(5)
+            order.append(int(threading.current_thread().name))
+
+        pacer = com.Pacer(1.0, clock=lambda: 0.0, sleep=sleep)
+        pacer.wait()  # 다음 요청부터는 간격을 기다린다
+        threads = []
+        for number in range(6):
+            thread = threading.Thread(target=pacer.wait, name=str(number))
+            thread.start()
+            threads.append(thread)
+            deadline = time.monotonic() + 5
+            while pacer._issued < number + 2 and time.monotonic() < deadline:  # 번호표를 받은 뒤 다음 스레드를 세운다
+                time.sleep(0.001)
+            self.assertGreaterEqual(pacer._issued, number + 2)
+        release.set()
+        for thread in threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(list(range(6)), order)
+
+    def test_ticket_abandoned_before_its_turn_is_skipped(self):
+        pacer = com.Pacer(0.0, clock=lambda: 0.0, sleep=lambda _s: None)
+        pacer._issued = 1  # 0번은 다른 스레드가 지나는 중
+        with patch.object(pacer._turn, "wait_for", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            pacer.wait()
+        pacer._leave(0)
+        self.assertEqual(2, pacer._serving)
+        pacer.wait()
+
+    def test_queue_wait_is_not_charged_to_the_retry_limits(self):
+        now = [0.0]
+        report = run_report.start_run_report("nlrc_decision")
+
+        def fetch():
+            now[0] += 100.0  # 100초 중 99초는 차례를 기다렸다
+            run_report.note_queue_wait(99.0)
+            raise ConnectionError("끊김")
+
+        with self.assertRaises(ConnectionError):
+            run_report.retry_detail_fetch(fetch, clock=lambda: now[0], sleep=lambda _s: None)
+        # 3번 시도(90초 상한에 걸리지 않음): 대기 5+10초와 재시도 2번의 요청 1초씩만 총량에서 뺀다
+        self.assertAlmostEqual(run_report.DETAIL_RETRY_BUDGET_SECONDS - 17.0, report.retry_budget_left())
 
 
 class CollectItemsTest(unittest.TestCase):

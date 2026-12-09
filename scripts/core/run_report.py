@@ -52,12 +52,14 @@ class RunReport:
         # 시간 예산의 마지막 시각(epoch 초). crawl.py 가 설정(time_budget_seconds)에 따라 넣는다.
         self.deadline: Optional[float] = None
         self._retry_lock = threading.Lock()
+        self._count_lock = threading.Lock()  # 여러 작업 스레드가 같이 실패를 센다
 
     def fail(self, target: str, reason: str) -> None:
         reason = strip_oc(reason)
-        self.failed_targets.append(f"{self.scraper_type}:{target}")
-        self.reasons.append(f"{target}: {reason}"[:300])
-        self.reason_counts[classify_failure(reason)] += 1
+        with self._count_lock:
+            self.failed_targets.append(f"{self.scraper_type}:{target}")
+            self.reasons.append(f"{target}: {reason}"[:300])
+            self.reason_counts[classify_failure(reason)] += 1
 
 
     def retry_budget_left(self) -> float:
@@ -148,7 +150,8 @@ def note_reason(category: str) -> None:
     """실패 대상은 따로 세는 곳(문서 결과)이 있고 원인만 남길 때 쓴다. 보고가 없으면 무시."""
     report = _current.get()
     if report is not None:
-        report.reason_counts[category] += 1
+        with report._count_lock:
+            report.reason_counts[category] += 1
 
 
 # ============================================================================
@@ -188,6 +191,18 @@ def is_transient_error(exc: BaseException) -> bool:
     return any(marker in str(exc) for marker in _TRANSIENT_BROWSER_MARKERS)
 
 
+_queued = threading.local()  # 이 스레드가 요청 간격 조절기의 차례를 기다린 누적 시간
+
+
+def note_queue_wait(seconds: float) -> None:
+    """요청 전에 기다린 시간(차례 대기 + 간격 sleep 포함). 재시도 시간 상한·총량은 law.go.kr 때문에 쓴 시간만 세므로 여기서 뺀다."""
+    _queued.total = queued_seconds() + seconds
+
+
+def queued_seconds() -> float:
+    return getattr(_queued, "total", 0.0)
+
+
 class _RetryState:
     """한 번의 call_with_retry 호출 동안 시간·재시도 총량을 따라간다(동기·비동기 공용)."""
 
@@ -201,17 +216,20 @@ class _RetryState:
         self.report = _current.get() if budgeted else None
         self.started = clock()
         self.attempt_started = self.started
+        self.queued_at_start = self.attempt_queued = queued_seconds()
         self.retrying = False
         self.is_retry_attempt = False
 
     def begin_attempt(self) -> None:
         self.attempt_started = self.clock()
+        self.attempt_queued = queued_seconds()
         self.is_retry_attempt = self.retrying
 
     def end_attempt(self) -> None:
         # 재시도 요청이 걸린 시간도 총량에 센다(첫 시도는 원래 하던 일이라 세지 않는다).
         if self.is_retry_attempt and self.report is not None:
-            self.report.charge_retry_time(self.clock() - self.attempt_started)
+            queued = queued_seconds() - self.attempt_queued
+            self.report.charge_retry_time(self.clock() - self.attempt_started - queued)
 
     def next_wait(self, attempt: int, exc: Exception) -> Optional[float]:
         """다시 시도해야 하면 대기 시간(초), 아니면 None."""
@@ -220,7 +238,8 @@ class _RetryState:
         if self.retry_if is not None and not self.retry_if(exc):
             return None
         wait = self.wait_seconds * attempt
-        if self.max_total_seconds is not None and (self.clock() - self.started) + wait >= self.max_total_seconds:
+        elapsed = self.clock() - self.started - (queued_seconds() - self.queued_at_start)
+        if self.max_total_seconds is not None and elapsed + wait >= self.max_total_seconds:
             return None
         if self.report is not None and self.report.retry_budget_left() <= wait:
             return None
@@ -294,7 +313,11 @@ def retry_detail_fetch(fn: Callable[[], T], **overrides) -> T:
 
 
 async def retry_detail_fetch_async(make_awaitable: Callable[[], Awaitable[T]], **overrides) -> T:
-    """retry_detail_fetch 의 비동기판(예: Playwright page.goto, asyncio.to_thread 로 부른 요청)."""
+    """retry_detail_fetch 의 비동기판(예: Playwright page.goto, asyncio.to_thread 로 부른 요청).
+
+    `Pacer` 차례 대기 차감(`note_queue_wait`)은 이 비동기판에서 쓸 수 없다: 대기는 작업 스레드에 쌓이고 여기서는
+    이벤트 루프 스레드의 값을 읽는다. `paced_get` 을 쓰는 요청은 동기판 `retry_detail_fetch` 로 부른다.
+    """
     return await call_with_retry_async(make_awaitable, **_detail_options(overrides))
 
 

@@ -547,6 +547,26 @@ def test_a_sharp_drop_leaves_the_stored_document_and_its_hold(patched):
     assert decision.verdict == "held" and db["law_relation"].docs == [old]
 
 
+def test_one_missing_chart_skips_every_delegation_of_the_run(patched, monkeypatch):
+    db = make_db()
+    only = dict(apply=True, owner_ids=["001872", "000129"], recheck=True, hold_removals=True)
+    run(db, **only)
+    before = [d for d in db["law_relation"].docs if d["kind"] == "delegation"]
+    stored = json.dumps(before, sort_keys=True)
+    ok = fetch.fetch_hierarchy
+
+    def down_for_minimum_wage(mst, get=None):
+        if mst == "218303":
+            raise ConnectionError("끊김")
+        return ok(mst, get)
+
+    monkeypatch.setattr(fetch, "fetch_hierarchy", down_for_minimum_wage)
+    on_day(monkeypatch, "2099-01-01", partial_delegated())
+    summary = run(db, **only)
+    assert {"relation:delegation:law:001872", "relation:delegation:law:000129"} <= set(summary.failed_targets)
+    assert json.dumps([d for d in db["law_relation"].docs if d["kind"] == "delegation"], sort_keys=True) == stored
+
+
 def test_run_reads_each_stored_document_once(patched, monkeypatch):
     db = make_db()
     run(db, apply=True, owner_ids=["001872"], kinds=["delegation"])

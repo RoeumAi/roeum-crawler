@@ -202,27 +202,27 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
             todo = force or recheck or needs_rebuild(existing, owner.mst, depends_on, owner.doc_id)
             states[owner.law_id, kind] = (depends_on, existing, todo)
     delegating = [o for o in owners if (o.law_id, "delegation") in states]  # 범위가 같으면 이름도 같게
-    names_loaded: List[bool] = []
-    unnamed: set = set()  # 체계도를 받지 못한 상위 법 MST — 그 법을 쓰는 주인만 건너뛴다
+    names: List[str] = []  # 한 번 읽은 결과: "ok" | "failed"
 
-    def load_names() -> bool:
-        """위임 간선을 처음 만들기 전에 상위 법 체계도 이름을 넣는다. 시간이 다 되면 거짓."""
-        if names_loaded:
-            return True
+    def load_names() -> str:
+        """위임 간선을 처음 만들기 전에 상위 법 체계도 이름을 모두 넣는다. 하나라도 못 받으면 "failed" — 이름이 빠지면 다른 법의
+        간선도 달라지므로 그 실행은 위임을 계산하지 않는다(검사 회차로 치지 않는다). 시간이 다 되면 "timeout"."""
+        if names:
+            return names[0]
         laws = {law.mst: law for law in map(parent_law, delegating) if law}
-        for mst, law in sorted(laws.items()):
+        for _, law in sorted(laws.items()):
             if expired():
-                return False
+                return "timeout"
             try:
                 _, _, registry = chart(law)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("체계도를 받지 못해 이 법의 위임 계산을 건너뜁니다 %s: %s", law.name, type(exc).__name__)
-                unnamed.add(mst)
-                continue
+                logger.warning("체계도를 받지 못해 이번 위임 계산을 모두 건너뜁니다 %s: %s", law.name, type(exc).__name__)
+                names.append("failed")
+                return "failed"
             for name, law_id in registry["laws"]:
                 resolver.add(name, law_id)
-        names_loaded.append(True)
-        return True
+        names.append("ok")
+        return "ok"
 
     if resume:
         owners = _after(owners, store.cursor())
@@ -240,11 +240,11 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 summary.counts[kind]["unchanged"] += 1
                 continue
             if kind == "delegation":
-                if not load_names():
+                loaded = load_names()
+                if loaded == "timeout":
                     summary.stopped_early = True
                     break
-                law = parent_law(owner)
-                if law and law.mst in unnamed:
+                if loaded == "failed":
                     summary.failed_targets.append(target)
                     continue
             try:

@@ -5,6 +5,7 @@
 
 - 옮기는 행: `adrule_history` 의 켜진(`is_active != false`) 행. 문서(doc_id) 단위로 고른다 — 켜진 행이 있고 일부만 읽은 표시
   (`save_incomplete`·`pdf_extraction_status=partial`)가 없는 문서만 옮긴다(`import:adrule-history` 가 꺼 둔 실패·부분 추출 버전은 건너뛴다).
+  화면의 첨부 안내 문구만 저장된 판본은 "본문 없음 보류"로 두고 옮기지 않는다(`import:adrule-history` 가 첨부 원문을 읽어 넣는다).
 - `_id`·`doc_id`·`chunk_id`·본문·`content_hash`·`source_version_id` 는 그대로다. `doc_id` 는 행정규칙일련번호라 현행 `adrule` 행과 겹치지 않는다
   (겹치면 그 문서는 건너뛰고 센다). 같은 `_id` 를 쓰므로 다시 실행해도 빠진 행만 채운다.
 - 바꾸는 칸: `metadata.is_active=false`, `history=true`, `is_upcoming=false`, `moved_from`·`history_run_id` 추가, 임베딩 칸
@@ -28,6 +29,7 @@ from typing import Dict, Iterable, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from scripts.adrule.logic.attachment_body import POINTER_TO_ATTACHMENT
 from scripts.core.adrule_history_chain import STORED_PROJECTION, chain_of, link, relink_update, version_sort_key
 from scripts.core.adrule_history_chain import plan_chain as plan_with_stored
 
@@ -62,6 +64,9 @@ def split_documents(rows: Iterable[dict]) -> Tuple[Dict[str, List[dict]], Dict[s
     for doc_id, doc_rows in list(by_doc.items()):
         if any(is_incomplete(r) for r in doc_rows):
             reasons[doc_id] = "일부만 읽은 행이 있음"
+            del by_doc[doc_id]
+        elif any(POINTER_TO_ATTACHMENT.search(str(r.get("content") or "")) for r in doc_rows):
+            reasons[doc_id] = "본문 없음 보류(첨부 안내 문구만 저장됨)"
             del by_doc[doc_id]
         elif not (doc_rows[0].get("metadata") or {}).get("adrule_id"):
             reasons[doc_id] = "행정규칙ID 없음"
@@ -150,7 +155,7 @@ def run(args, db, out=print) -> dict:
         backup.write(json.dumps({"run_id": run_id, "created_at": datetime.now().isoformat(), "collection": TARGET,
                                  "note": "되돌릴 때: `relink` 표시가 없는 줄의 _id 는 이번에 넣은 행이라 adrule 에서 metadata.moved_from=adrule_history 인 것만 지운다. "
                                          "`relink: true` 줄은 이미 있던 행이라 지우지 말고 `before` 의 version·current_version·previous_version_id 로 되돌린다. "
-                                         "현행 adrule 행·adrule_history 는 바꾸지 않았다."}, ensure_ascii=False) + "\n")
+                                         "현행 adrule 행·adrule_history 는 바꾸지 않았다. 줄은 bson.json_util.loads 로 읽는다(_id 가 {\"$oid\": …} 형식)."}, ensure_ascii=False) + "\n")
         inserted = 0
         for start in range(0, len(new_rows), BATCH):
             batch = new_rows[start:start + BATCH]

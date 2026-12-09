@@ -298,7 +298,36 @@ class MissingSuccessorTest(unittest.TestCase):
                                 apply=True, backup=io.StringIO(), out=lambda *_: None, broken={"A": ["old"]})
         self.assertEqual(0, report["removed"])
         self.assertEqual(before, kept())
-        self.assertIn("중단된 저장을 그대로 둠", report["held"][-1]["reason"])
+        self.assertIn("중단된 저장을 그대로 둠", report["failed"][-1]["reason"])
+
+
+class OverlapAndGroupTest(unittest.TestCase):
+    def test_new_version_inside_a_stored_period_is_held_as_a_mismatch(self):
+        stored_old = {"V0": [{"history": True, "effective": "2022-01-01", "effective_to": "2023-12-31",
+                              "superseded_by": "V2"}]}
+        inside = version("V1", "2023-01-01", effective_to="2023-12-31", superseded_by="V2")
+        before = version("OLDER", "2021-01-01", effective_to="2021-12-31", superseded_by="V0")
+        found = hi.overlapping_stored([inside, before], stored_old)
+        self.assertEqual(["V1"], list(found))
+        self.assertIn("불일치: 저장된 판본 V0", found["V1"])
+        self.assertEqual({}, hi.overlapping_stored([inside], {"V0": [{"history": False, "effective": "2022-01-01",
+                                                                      "effective_to": "2023-12-31"}]}))
+
+    def test_chain_of_holds_names_one_root_and_prints_one_line(self):
+        planned = [version(d, f"202{i}-01-01", superseded_by=n) for i, (d, n) in enumerate([("A", "B"), ("B", "C")])]
+        held = hi.hold_predecessors(planned, {"C"})
+        self.assertEqual(1, len({reason for _, reason in held}))
+        lines = hi.grouped([{"doc_id": v["doc_id"], "effective": v["effective"], "reason": r} for v, r in held])
+        self.assertEqual(1, len(lines))
+        self.assertIn("보류 2건", lines[0])
+
+    def test_interrupted_rows_that_cannot_be_recovered_fail_the_run(self):
+        db = InterruptedTest().half_published("elsewhere")
+        found = [row("A", "고시", "20231201", "20240101", "1", adrule_id="22271"),
+                 row("NOW", "고시", "20251201", "20260101", "2", adrule_id="22271")]
+        code, printed = InsertOnlyTest().main(db, found=found)
+        self.assertEqual(1, code)
+        self.assertIn("중단된 저장이 남아 있음", printed)
 
 
 class MemoryCopyTest(unittest.TestCase):
@@ -466,7 +495,7 @@ class InsertOnlyTest(unittest.TestCase):
         code, printed = self.main(db, found)
         self.assertEqual(0, code)
         self.assertEqual({"PREV", "X", "Y"}, set(hi.blocked_versions(found, "22271", {})))
-        self.assertIn("보류 PREV 2024-01-01: 다음 판본을 정할 수 없음", printed)
+        self.assertIn("보류 1건 PREV(2024-01-01): 다음 판본을 정할 수 없음", printed)
         self.assertEqual([], db["adrule"].find({}))
 
     def test_later_notice_of_a_published_effective_date_is_held(self):
@@ -479,7 +508,7 @@ class InsertOnlyTest(unittest.TestCase):
                  row("NOW", "고시", "20251201", "20260101", "3", adrule_id="22271")]
         code, printed = self.main(db, found)
         self.assertEqual(0, code)
-        self.assertIn("보류 LATE 2025-01-01: 같은 시행일의 EARLY", printed)
+        self.assertIn("보류 1건 LATE(2025-01-01): 같은 시행일의 EARLY", printed)
         self.assertEqual(["EARLY"], [r["doc_id"] for r in db["adrule"].find({})])
 
     def test_annual_rule_with_a_year_gap_is_failed_as_a_whole(self):

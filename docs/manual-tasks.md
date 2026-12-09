@@ -81,7 +81,7 @@ python3 manual.py <작업> [인자...]    # 실행
 - 같은 시행일의 앞 발령본이 이미 연혁에 있으면 뒤 발령본은 보류한다. 같은 시행일 판본 가운데 발령일자가 빠진 것이 있으면 순서를 추정하지 않고 그 판본들과 바로 앞 판본을 보류한다. 같은 시행일의 뒤 발령본이 있는 저장 판본(켜진 행·꺼진 행)은 '정리 대상'으로 알리기만 한다.
 - **보류**(별지 표 누락·위 경우)는 설계상 거절이라 종료 코드에 넣지 않는다. 실패(조회·읽기·저장)는 종료 코드 1.
 - `--annual` 은 판본 시행일 사이가 397일(1년 + 한 달)을 넘는 규칙을 **통째로 실패**로 두고 넣지 않는다(검색이 중간 판본을 놓치면 앞 판본의 종료일·다음 판본이 틀린다). 지금 목록 6종은 모두 통과하므로 종료 코드 0 이 정상이고, 실패가 나오면 새 빈틈이나 조회 오류다.
-- 각 행에 `effective_to`(다음 버전 시행일 전날)·`superseded_by`(다음 버전 doc_id)·`history: true`를 남긴다. 같은 행정규칙ID의 연혁 행은 시행일 순으로 `version`·`previous_version_id` 를 잇고(`move:adrule-history` 와 같은 함수), 이미 있던 연혁 행은 이 두 값(과 `current_version`)만 바뀔 수 있다. 현행 행은 바꾸지 않는다. 연혁 표시는 판본의 행을 모두 넣은 뒤에 켜고, 넣다 실패하면 이번에 넣은 행을 되돌린다. 프로세스가 끊겨 `history_pending` 이 남은 판본은(일부 행이 이미 공개됐을 수 있다) 다음 `--apply` 가 **그 판본을 다시 쓰기 직전에** 그 실행이 넣은 행 전체를 백업(`removed_interrupted` 줄)하고 지운다. 이번에 다시 쓰지 않으면(읽기 실패·보류·대상 밖) 남겨 두고 '보류'로 알린다 — 원인을 고쳐 다시 돌린다. 모든 행이 이 도구가 넣은 것이 아니면 건드리지 않고 알린다. 다음 판본을 이번에 넣지 못하거나(실패·보류) `adrule` 에도 이번 삽입에도 없으면 앞 판본도 보류하고 계획·결과에 사유를 적으며, 최신 판본부터 넣는다. 같은 명령을 다시 돌리면 사슬을 맞춘다(넣을 판본이 없어도 맞춘다).
+- 각 행에 `effective_to`(다음 버전 시행일 전날)·`superseded_by`(다음 버전 doc_id)·`history: true`를 남긴다. 같은 행정규칙ID의 연혁 행은 시행일 순으로 `version`·`previous_version_id` 를 잇고(`move:adrule-history` 와 같은 함수), 이미 있던 연혁 행은 이 두 값(과 `current_version`)만 바뀔 수 있다. 현행 행은 바꾸지 않는다. 연혁 표시는 판본의 행을 모두 넣은 뒤에 켜고, 넣다 실패하면 이번에 넣은 행을 되돌린다. 새 판본의 적용 기간이 저장된 연혁 판본과 겹치면 새 판본을 '불일치' 보류한다(저장 행은 고치지 않는다). 중단 저장이 남은 판본(되돌릴 수 없거나 이번에 다시 쓰지 못한 것)은 종료 코드 1이다. 프로세스가 끊겨 `history_pending` 이 남은 판본은(일부 행이 이미 공개됐을 수 있다) 다음 `--apply` 가 **그 판본을 다시 쓰기 직전에** 그 실행이 넣은 행 전체를 백업(`removed_interrupted` 줄)하고 지운다. 이번에 다시 쓰지 않으면(읽기 실패·보류·대상 밖) 남겨 두고 '보류'로 알린다 — 원인을 고쳐 다시 돌린다. 모든 행이 이 도구가 넣은 것이 아니면 건드리지 않고 알린다. 다음 판본을 이번에 넣지 못하거나(실패·보류) `adrule` 에도 이번 삽입에도 없으면 앞 판본도 보류하고 계획·결과에 사유를 적으며, 최신 판본부터 넣는다. 같은 명령을 다시 돌리면 사슬을 맞춘다(넣을 판본이 없어도 맞춘다).
 - `--annual` 은 산재·임금 연도 고시 6종(`history_import.ANNUAL_NOTICES`)을 2015년 이후 적용분까지 다룬다. 한 규칙만 넣을 때는 `--adrule-id`·`--query`.
 - **연혁에 보이지 않는 꺼진 판본 2건**(출산전후휴가 급여등 상한액 55577. 일일 수집이 꺼 둔 행이라 이 도구는 건드리지 않는다. 연혁 표시 방식은 따로 설계한다): `2100000271634`(시행 2026-01-01), `2100000285290`(시행 2026-09-18).
 - **원문 확인 뒤 따로 넣을 대상 9종**(2026-12-09 연혁 검색에서 판본 사이가 비어 `--annual` 에서 뺐다). law.go.kr 원문으로 판본이 빠지지 않았는지 확인한 규칙만 `--adrule-id <ID> --query '<검색어>' --since-year 2015` 로 넣는다(이 경로는 빈틈 검사를 하지 않는다).
@@ -97,7 +97,8 @@ python3 manual.py <작업> [인자...]    # 실행
   | 〃 | 2035216 | 근로자의 기준보수 | 기준보수 |
   | 2024년판이 없음(2023-07 → 2025-01) | 85986 | 노무제공자 직종별 산재보험료율 | 노무제공자 직종별 산재보험료율 |
   | 〃 | 85988 | 노무제공자 최저 휴업급여 보장액 | 최저 휴업급여 |
-- 기본은 계획만, `--extract` 는 본문까지 읽어 행 수·크기를 보고(쓰기 없음), `--apply --backup <새 파일 | ->` 로 저장한다. 되돌리기(별도 승인): 백업(확장 JSON, `_id` 형 유지)의 `_id` 가 있고 `relink` 표시가 없는 줄의 `_id` 를 지운다(`removed_interrupted` 줄은 반쪽 저장이라 되살리지 않는다). 기존 연혁 행의 사슬이 바뀐 실행이었으면(`relink: true` 줄) 그 행은 `before` 값으로 `$set` 한다.
+- 기본은 계획만, `--extract` 는 본문까지 읽어 행 수·크기를 보고(쓰기 없음), `--apply --backup <새 파일 | ->` 로 저장한다. 되돌리기(별도 승인): 백업(확장 JSON, `_id` 형 유지)의 `_id` 가 있고 `relink` 표시가 없는 줄의 `_id` 를 지운다(`removed_interrupted` 줄은 반쪽 저장이라 되살리지 않는다). 기존 연혁 행의 사슬이 바뀐 실행이었으면(`relink: true` 줄) 그 행은 `before` 값으로 `$set` 한다. 줄은 `bson.json_util.loads` 로 읽는다(`_id` 가 `{"$oid": …}` 형식).
+- **저장 행 때문에 보류가 이어질 때(수동 정리, 운영 삭제라 별도 승인)**: "같은 시행일의 X 가 이미 연혁에 있음"(뒤 발령본과 그보다 옛 판본이 줄줄이 보류)·"불일치: 저장된 판본 X 와 적용 기간이 겹침"은 이 도구가 저장 행을 고치지 않아 스스로 풀리지 않는다. ① law.go.kr 에서 어느 값이 맞는지 확인한다 ② `adrule` 의 `{doc_id: X, "metadata.history": true}` 행을 `bson.json_util.dumps` 로 파일에 백업한 뒤 지운다 ③ `import:adrule-history` 미리 보기에서 X(필요하면)와 보류가 풀린 판본을 확인하고 `--apply` 한다.
 - 본문은 일일 크롤링과 같은 경로(상세 페이지 + 첨부 원본 추출)라 추출 서버가 필요하다. 운영에서는 크롤러 ECS 태스크로 돌린다.
 
 ```bash
@@ -125,11 +126,11 @@ python3 manual.py import:law-history --cache-dir /tmp/law-history-cache --apply 
 
 `adrule_history` 의 고시 과거 버전을 법령 옛 판본(`import:law-history`)과 같은 원칙으로 `adrule` 컬렉션의 **옛 판본 행**(`metadata.is_active=false`·`history=true`)으로 옮긴다. 법제처를 다시 부르지 않고 DB 안에서 행을 옮기므로 추출 서버가 필요 없다.
 
-- 옮길 행: `adrule_history` 의 켜진 행을 문서(`doc_id`) 단위로 고른다. 켜진 행이 없거나(추출 실패로 꺼 둔 버전) 일부만 읽은 행(`save_incomplete`·`pdf_extraction_status=partial`)이 있거나 `adrule` 에 같은 `doc_id` 가 이미 있는 문서는 건너뛰고 미리 보기에 이유를 낸다.
+- 옮길 행: `adrule_history` 의 켜진 행을 문서(`doc_id`) 단위로 고른다. 켜진 행이 없거나(추출 실패로 꺼 둔 버전) 일부만 읽은 행(`save_incomplete`·`pdf_extraction_status=partial`)이 있거나 `adrule` 에 같은 `doc_id` 가 이미 있는 문서는 건너뛰고 미리 보기에 이유를 낸다. 화면의 첨부 안내 문구("자세한 내용은 … 버튼을 이용")만 저장된 판본은 "본문 없음 보류"로 옮기지 않는다 — 이어서 그 행정규칙을 `import:adrule-history` 로 돌려 첨부 원문을 읽어 넣는다. 그때까지 앞 판본의 `superseded_by` 는 아직 연혁에 없는 판본을 가리킨다.
 - `_id`·`doc_id`(행정규칙일련번호)·`chunk_id`·본문·`content_hash`·`source_version_id`·`effective_to`·`superseded_by` 는 그대로다. 같은 `_id` 를 쓰므로 다시 실행하면 빠진 행만 채운다. 임베딩 칸(`embedding`·`embedding_hash`·`embed_recipe`·`embedding_updated_at`·`is_searchable`)은 비운다. `metadata.moved_from="adrule_history"`·`history_run_id` 를 더한다.
 - 사슬: 같은 행정규칙ID 안에서 시행일 순으로 같은 칸(chunk_id 에서 doc_id 를 뺀 것)의 앞 행 `_id` 를 `previous_version_id`, 순서를 `version`·`current_version`(1부터)로 매긴다. **현행 `adrule` 행은 바꾸지 않는다**(법령과 같은 안전 조건). 시간 순서는 `effective` 로 읽는다. 앞 판본이 나중에 옮겨지거나(추출을 고친 뒤) 더 옛 연혁이 더해지면, 저장된 연혁 행(옮긴 것·`import:adrule-history` 가 넣은 것)의 `version`·`previous_version_id` 만 다시 잇는다(바꾸기 전 값은 백업에 남긴다).
 - 일일 흐름 보호: 현행 판정(`refresh_current_status_flow`)·시행예정 비교(`upcoming_diff_sync`)는 `is_active=true` 행만 읽고, 승격은 `is_active != false` 행만 켜므로 옮긴 행을 건드리지 않는다(시험: `tests/test_adrule_history_to_adrule.py`). 일일 수집의 "이미 수집" 판단(`get_crawled_effective_dates`)은 꺼진 행도 존재로 본다.
-- 이 도구는 `adrule_history` 를 지우지 않는다(서버는 `adrule` 의 연혁 행을 읽는다). 되돌리기(별도 승인): 백업에서 `relink` 표시가 없는 줄의 `_id` 는 이번에 넣은 행이라 `adrule` 에서 `metadata.moved_from=adrule_history` 인 것만 지운다. `relink: true` 줄은 이미 있던 행이라 **지우지 않고** `before` 의 `version`·`current_version`·`previous_version_id` 로 되돌린다.
+- 이 도구는 `adrule_history` 를 지우지 않는다(서버는 `adrule` 의 연혁 행을 읽는다). 되돌리기(별도 승인): 백업에서 `relink` 표시가 없는 줄의 `_id` 는 이번에 넣은 행이라 `adrule` 에서 `metadata.moved_from=adrule_history` 인 것만 지운다. `relink: true` 줄은 이미 있던 행이라 **지우지 않고** `before` 의 `version`·`current_version`·`previous_version_id` 로 되돌린다. 백업 줄은 `bson.json_util.loads` 로 읽는다 — `_id` 가 문자열이 아니라 `{"$oid": …}` 형식이라 `json.loads` 로 읽은 값을 그대로 조건에 넣으면 아무 행도 안 잡힌다.
 - `--apply` 는 `--backup <새 파일 | ->` 이 필수다(`-` 는 ECS 일회성 실행용 `BACKUP_JSONL` 로그 줄).
 
 ```bash

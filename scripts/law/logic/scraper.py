@@ -20,6 +20,7 @@ from scripts.core.law_former_titles import (
     FETCH_FAILED, META_KEY as FORMER_TITLES, NO_LAW_ID, fetch_former_titles, stored_former_titles,
 )
 from scripts.core.law_meta import law_document_meta, unreadable_form_parts
+from scripts.core.law_subtitle import parse_subtitle_meta, strip_subtitle_noise
 from scripts.law.logic.version_doc_id import resolve_version_doc_id
 from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_articles_by_number 는 기존 import 경로 유지
     run_in_executor_with_context, save_articles, save_to_file as save_json_lines, split_articles_by_number,
@@ -110,6 +111,9 @@ def parse_law_html(html: str, url: str) -> Optional[Dict]:
         
         # 여러 공백을 하나로, 앞뒤 공백 제거
         sub_title = re.sub(r'\s+', ' ', sub_title).strip()
+
+        # 구분 뒤에 붙는 수집 잡음("현재시행법령확인"·"입법예고안")을 뗀다
+        sub_title = strip_subtitle_noise(sub_title)
     
     # 5. 콘텐츠 (모든 청크를 통합) 추출
     content_div = soup.select_one('#contentBody, #conScroll, .law-view-content')
@@ -175,7 +179,9 @@ def parse_law_html(html: str, url: str) -> Optional[Dict]:
             "source_type": "web",
             "effective": effective_date,
             "created_at": datetime.now().strftime('%Y-%m-%d'),
-            "is_active": True
+            "is_active": True,
+            # 공포일·개정 구분(부제가 '<번호>, YYYY. M. D., <구분>' 모양일 때만. 연혁 행과 같은 칸)
+            **parse_subtitle_meta(sub_title),
         }
     }
     

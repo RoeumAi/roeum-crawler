@@ -89,7 +89,8 @@ class LawParseTest(unittest.TestCase):
             "content": ("[제1조(목적)]\n제1장 총칙\n제1조(목적)이 법은 근로조건의 기준을 정한다.\n\n"
                         "[제2조(정의)]\n제2조(정의)① 정의는 다음과 같다.\n1. 근로자"),
             "metadata": {"source_url": LAW_URL, "source_type": "web", "effective": "2026-01-05",
-                         "created_at": TODAY, "is_active": True},
+                         "created_at": TODAY, "is_active": True,
+                         "promulgation_date": "2025-01-01", "revision_kind": "일부개정"},
         })
 
     def test_missing_doc_id_title_or_body_returns_none(self):

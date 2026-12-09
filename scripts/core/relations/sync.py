@@ -170,6 +170,8 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
         except ShapeError:  # 다시 받아도 같다
             raise
         except Exception as exc:  # noqa: BLE001 - 가져오기 오류만 한 번 더
+            if expired():  # 시간 상한을 넘겨 다시 부르지 않는다
+                raise
             logger.warning("체계도를 다시 받습니다 %s: %s", law.name, type(exc).__name__)
             return call(fetch.fetch_hierarchy, law.mst)
 
@@ -268,12 +270,12 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 summary.removed_targets.append(target)
             if verdict == "pending":
                 summary.pending_targets.append(target)
-                known = {record["edge"] for record in existing.get("held") or []}
-                if any(record["edge"] not in known for record in decision.held):  # 같은 날 재실행은 새 보류가 아니다
+                known = {record["edge"] for record in existing.get("removal_watch") or []}
+                if any(record["edge"] not in known for record in decision.removal_watch):  # 같은 날 재실행은 새 보류가 아니다
                     logger.warning("저장된 간선 일부가 빠져 삭제를 보류: %s", change)
                     summary.new_pending_targets.append(target)
                 else:
-                    logger.info("간선 삭제 확인 중(%d개): %s", len(decision.held), change)
+                    logger.info("간선 삭제 확인 중(%d개): %s", len(decision.removal_watch), change)
                 if written["edges_hash"] == existing.get("edges_hash") and same_version(existing, written):
                     summary.counts[kind]["unchanged"] += 1
                     continue

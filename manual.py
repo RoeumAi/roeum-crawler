@@ -67,7 +67,7 @@ TASKS = [
 
     # 법령 관계 정보(law_relation) — 모두 기본=미리보기, --apply 로만 운영 DB 에 쓴다. 일일 실행 시간(00:00~00:30)을 피한다.
     Task("relation:sync", "scripts.core.relations.cli", "법령 관계 정보", DRY_RUN_DEFAULT,
-         "법령 위임·체계도를 법제처 API 로 계산해 law_relation 에 넣기(--kind --owner --scope --force, --apply 로 저장)", ("sync",)),
+         "법령 위임·체계도를 법제처 API 로 계산해 law_relation 에 넣기(--kind --owner --scope --recheck --force, --apply 로 저장)", ("sync",)),
     Task("relation:init-indexes", "scripts.core.relations.cli", "법령 관계 정보", DRY_RUN_DEFAULT,
          "law_relation 컬렉션·색인 만들기(1회, --apply 로 생성 — 운영 DB 변경 승인 필요)", ("init-indexes",)),
     Task("relation:prune", "scripts.core.relations.cli", "법령 관계 정보", DRY_RUN_DEFAULT,

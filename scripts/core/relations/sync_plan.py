@@ -24,12 +24,15 @@ def needs_rebuild(existing: Optional[dict], mst: str, depends_on: Dict[str, str]
 
 
 def same_version(existing: Optional[dict], new_doc: dict) -> bool:
-    """저장 문서와 새 문서의 계산 기준(주인 판본·MST·하위 법령 판본·파서 판)이 같은가."""
+    """저장 문서와 새 문서의 계산 기준(주인 판본·MST·하위 법령 판본·파서 판)이 같은가. 같은 판본에 전부개정 일자가 새로
+    생겨도 다르다고 본다(줄거나 빈 응답은 아니다 — 그것만으로는 덮어쓰지 않는다)."""
     if not existing:
         return False
     source = existing.get("source") or {}
+    owner, new_owner = existing.get("owner") or {}, new_doc.get("owner") or {}
     return (existing.get("parser_version") == new_doc["parser_version"]
-            and (existing.get("owner") or {}).get("doc_id") == (new_doc.get("owner") or {}).get("doc_id")
+            and owner.get("doc_id") == new_owner.get("doc_id")
+            and set(new_owner.get("full_revision_dates") or []) <= set(owner.get("full_revision_dates") or [])
             and source.get("mst") == new_doc["source"].get("mst")
             and (source.get("depends_on") or {}) == (new_doc["source"].get("depends_on") or {}))
 
@@ -40,7 +43,7 @@ def edge_count(document: Optional[dict]) -> int:
 
 class Decision(NamedTuple):
     verdict: str  # "write" | "unchanged" | "held"(급감) | "pending"(삭제 확인 중) | "removed"(확인 끝, 저장)
-    held: Optional[List[dict]] = None  # "pending" 일 때 문서에 남길 간선별 {edge(키), count, since, last}
+    removal_watch: Optional[List[dict]] = None  # "pending" 일 때 문서에 남길 간선별 {edge(키), count, since, last}
     merged: Optional[dict] = None  # "pending" 일 때 쓸 문서: 새 결과 + 아직 빼지 않은 옛 간선
     removed: int = 0  # 이번 회차에 확인이 끝나 뺀 간선 수
 
@@ -96,7 +99,7 @@ def decide_write(existing: Optional[dict], new_doc: dict, *, hold_removals: bool
     if not lost:
         return Decision("write")
     today = str(new_doc["updated_at"])[:10]
-    before = {record["edge"]: record for record in existing.get("held") or []}
+    before = {record["edge"]: record for record in existing.get("removal_watch") or []}
     records, waiting, removed = {}, [], 0
     for edge in lost:
         key = _record_key(edge)

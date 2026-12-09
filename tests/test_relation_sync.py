@@ -223,7 +223,7 @@ def reldoc(names, *, mst="1", day="2026-12-01", depends_on=None):
 
 def kept(names, lost_names, count, last="2026-12-01", since="2026-12-01"):
     out = reldoc(names)
-    out["held"] = [{"edge": sync_plan._record_key({"n": n}), "count": count, "since": since, "last": last}
+    out["removal_watch"] = [{"edge": sync_plan._record_key({"n": n}), "count": count, "since": since, "last": last}
                    for n in lost_names]
     return out
 
@@ -254,14 +254,14 @@ SWAPPED = LESS + [f"x{i}" for i in range(5)]
 ])
 def test_decide_write(existing, new, verdict, count):
     decision = sync_plan.decide_write(existing, new, hold_removals=True)
-    assert (decision.verdict, max((r["count"] for r in decision.held or []), default=None)) == (verdict, count)
+    assert (decision.verdict, max((r["count"] for r in decision.removal_watch or []), default=None)) == (verdict, count)
 
 
 def test_each_edge_is_counted_on_its_own():
     existing = kept(BASE, ["e0"], 2)
     decision = sync_plan.decide_write(existing, reldoc(BASE[2:], day="2026-12-02"), hold_removals=True)
     assert (decision.verdict, decision.removed) == ("pending", 1)  # e0 은 3회차라 빠지고 e1 은 1회차
-    assert [(r["edge"], r["count"]) for r in decision.held] == [(sync_plan._record_key({"n": "e1"}), 1)]
+    assert [(r["edge"], r["count"]) for r in decision.removal_watch] == [(sync_plan._record_key({"n": "e1"}), 1)]
     assert sorted(e["n"] for e in decision.merged["edges"]) == sorted(BASE[1:])
 
 
@@ -285,8 +285,8 @@ def test_pending_keeps_lost_edges_and_takes_additions():
     decision = sync_plan.decide_write(reldoc(BASE), reldoc(SWAPPED, day="2026-12-02"), hold_removals=True)
     assert sorted(e["n"] for e in decision.merged["edges"]) == sorted(BASE + SWAPPED[len(LESS):])
     assert decision.merged["counts"]["edges"] == 25
-    assert sorted(r["edge"] for r in decision.held) == sorted(sync_plan._record_key({"n": n}) for n in BASE[:5])
-    assert {(r["count"], r["since"], r["last"]) for r in decision.held} == {(1, "2026-12-02", "2026-12-02")}
+    assert sorted(r["edge"] for r in decision.removal_watch) == sorted(sync_plan._record_key({"n": n}) for n in BASE[:5])
+    assert {(r["count"], r["since"], r["last"]) for r in decision.removal_watch} == {(1, "2026-12-02", "2026-12-02")}
 
 
 def test_pending_does_not_duplicate_a_thinner_form_of_a_lost_edge():
@@ -335,7 +335,7 @@ def test_recheck_holds_a_removal_then_applies_the_third_same_result(patched, mon
     assert (second.new_pending_targets, second.pending_targets, second.removed_targets) == ([], [target], [])
     assert third.removed_targets == [target] and third.pending_targets == [] and third.changed_same_version == []
     after = store.get("delegation:law:001872")
-    assert after["counts"]["edges"] < full and "held" not in after
+    assert after["counts"]["edges"] < full and "removal_watch" not in after
 
 
 def test_recheck_forgets_the_pending_removal_when_the_edges_come_back(patched, monkeypatch):
@@ -345,11 +345,11 @@ def test_recheck_forgets_the_pending_removal_when_the_edges_come_back(patched, m
     before = dict(RelationStore(db).get("delegation:law:001872"))
     on_day(monkeypatch, "2099-01-01", partial_delegated())
     run(db, recheck=True, hold_removals=True, **only)
-    held = RelationStore(db).get("delegation:law:001872")
-    assert {r["count"] for r in held["held"]} == {1} and held["edges"] == before["edges"] and held["updated_at"] == before["updated_at"]
+    watched = RelationStore(db).get("delegation:law:001872")
+    assert {r["count"] for r in watched["removal_watch"]} == {1} and watched["edges"] == before["edges"] and watched["updated_at"] == before["updated_at"]
     on_day(monkeypatch, "2099-01-02", load("lsDelegated"))
     run(db, recheck=True, hold_removals=True, **only)
-    assert "held" not in RelationStore(db).get("delegation:law:001872")
+    assert "removal_watch" not in RelationStore(db).get("delegation:law:001872")
 
 
 def test_preview_does_not_record_a_pending_removal(patched, monkeypatch):
@@ -358,7 +358,7 @@ def test_preview_does_not_record_a_pending_removal(patched, monkeypatch):
     run(db, apply=True, **only)
     on_day(monkeypatch, "2099-01-01", partial_delegated())
     run(db, apply=False, recheck=True, hold_removals=True, **only)
-    assert "held" not in RelationStore(db).get("delegation:law:001872")
+    assert "removal_watch" not in RelationStore(db).get("delegation:law:001872")
 
 
 def test_recheck_writes_additions_while_a_removal_is_pending(patched, monkeypatch):
@@ -374,7 +374,7 @@ def test_recheck_writes_additions_while_a_removal_is_pending(patched, monkeypatc
     on_day(monkeypatch, "2099-01-01", load("lsDelegated"))
     summary = run(db, recheck=True, hold_removals=True, **only)
     after = store.get("delegation:law:001872")
-    assert gone in after["edges"] and missing in after["edges"] and [r["count"] for r in after["held"]] == [1]
+    assert gone in after["edges"] and missing in after["edges"] and [r["count"] for r in after["removal_watch"]] == [1]
     assert summary.counts["delegation"]["updated"] == 1 and len(summary.pending_targets) == 1
 
 
@@ -437,7 +437,7 @@ def test_pending_across_a_version_change_writes_the_new_version_mark():
     new = reldoc(BASE[1:], mst="2", day="2026-12-02")
     assert store.write(new, old, apply=True, hold_removals=True).verdict == "pending"
     saved = db["law_relation"].docs[0]
-    assert saved["source"]["mst"] == "2" and saved["counts"]["edges"] == len(BASE) and [r["count"] for r in saved["held"]] == [1]
+    assert saved["source"]["mst"] == "2" and saved["counts"]["edges"] == len(BASE) and [r["count"] for r in saved["removal_watch"]] == [1]
 
 
 def test_a_same_day_rerun_is_not_a_new_pending_removal(patched, monkeypatch):
@@ -463,7 +463,7 @@ def test_manual_run_applies_a_removal_at_once_and_drops_the_hold(patched, monkey
     full = RelationStore(db).get("delegation:law:001872")["counts"]["edges"]
     summary = run(db, recheck=True, **only)
     after = RelationStore(db).get("delegation:law:001872")
-    assert after["counts"]["edges"] < full and "held" not in after and summary.pending_targets == []
+    assert after["counts"]["edges"] < full and "removal_watch" not in after and summary.pending_targets == []
 
 
 def test_nothing_to_rebuild_reads_no_chart(patched):
@@ -511,7 +511,7 @@ def test_only_successful_checks_are_counted(patched, monkeypatch):
     run(db, **only)
 
     def counts():
-        return {r["count"] for r in RelationStore(db).get("delegation:law:001872")["held"]}
+        return {r["count"] for r in RelationStore(db).get("delegation:law:001872")["removal_watch"]}
 
     on_day(monkeypatch, "2099-01-01", partial_delegated())
     run(db, **only)
@@ -531,7 +531,7 @@ def test_only_successful_checks_are_counted(patched, monkeypatch):
     on_day(monkeypatch, "2099-01-20", partial_delegated())
     summary = run(db, **only)
     assert summary.removed_targets and summary.pending_targets == []
-    assert "held" not in RelationStore(db).get("delegation:law:001872")
+    assert "removal_watch" not in RelationStore(db).get("delegation:law:001872")
 
 
 def test_a_sharp_drop_leaves_the_stored_document_and_its_hold(patched):
@@ -677,3 +677,11 @@ def test_cli_sync_preview_reports_sizes(patched, monkeypatch, capsys):
     assert cli.main(["sync", "--owner", "001872", "--pause", "0"]) == 0
     out = capsys.readouterr().out
     assert "미리 보기" in out and "delegation" in out and "MB" in out and db["law_relation"].docs == []
+
+
+def test_a_new_full_revision_date_is_saved_but_an_empty_answer_is_not():
+    stored = {**reldoc(BASE), "owner": {"doc_id": "d", "full_revision_dates": ["2007-04-11"]}}
+    newer = {**stored, "owner": {"doc_id": "d", "full_revision_dates": ["2007-04-11", "2026-01-01"]}}
+    empty = {**stored, "owner": {"doc_id": "d", "full_revision_dates": []}}
+    assert sync_plan.decide_write(stored, newer, hold_removals=True).verdict == "write"
+    assert sync_plan.decide_write(stored, empty, hold_removals=True).verdict == "unchanged"

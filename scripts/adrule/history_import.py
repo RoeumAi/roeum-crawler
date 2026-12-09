@@ -17,8 +17,9 @@
   순서를 추정하지 않고 그 판본들과 바로 앞 판본을 보류한다.
 - `--annual` 은 판본 시행일 사이가 1년(늦은 고시를 감안해 397일)을 넘는 규칙을 통째로 실패로 둔다(검색이 중간 판본을 놓치면
   앞 판본의 종료일·다음 판본이 틀린다).
-- 저장은 연혁 표시를 마지막에 켠다. 중간에 실패하면 이번에 넣은 행을 되돌린다. 프로세스가 끊겨 남은 행(`history_pending`)은
-  공개되지 않으며 계획에 '중단된 저장'으로 알린다(백업의 _id 를 지우면 다음 실행이 다시 넣는다).
+- 저장은 연혁 표시를 마지막에 켠다. 중간에 실패하면 이번에 넣은 행을 되돌린다. 프로세스가 끊겨 `history_pending` 이 남은
+  판본은 다음 `--apply` 가 **그 실행이 넣은 행 전체**(일부가 이미 공개됐어도)를 백업하고 지운 뒤 다시 넣는다.
+- 다음 판본을 이번에 넣지 못하면(실패·보류) 앞 판본도 보류한다(없는 판본을 가리키지 않게). 그래서 최신 판본부터 넣는다.
 - 본문이 "별지(N)와 같다"는데 그 번호의 별지가 저장 행에 없는 판본은 넣지 않는다(별지 단위는 저장 경로가 빈 서식으로 보고 뺀다).
   설계상 거절이라 '보류'로 세고 종료 코드에는 넣지 않는다.
 - 이미 있는 연혁 행은 사슬 칸(`version`·`previous_version_id`)만 바뀔 수 있고, 현행 행은 바꾸지 않는다.
@@ -188,7 +189,7 @@ def history_meta(version: dict) -> dict:
 def stored_versions(db, adrule_id: str, doc_ids) -> dict[str, list[dict]]:
     """`adrule` 에 이미 있는 판본 {doc_id: 행 metadata}. 행정규칙ID 로도, 연혁의 doc_id 로도 찾는다(행정규칙ID 없이 저장된
     행이 있어도 같은 판본이 두 벌 되지 않게)."""
-    projection = {"doc_id": 1, **{f"metadata.{k}": 1 for k in ("is_active", "history", "history_pending")}}
+    projection = {"doc_id": 1, **{f"metadata.{k}": 1 for k in ("is_active", "history", "history_pending", "history_source", "history_run_id")}}
     found: dict = {}
     for flt in ({"metadata.adrule_id": str(adrule_id)}, {"doc_id": {"$in": sorted(doc_ids)}}):
         for row in db[TARGET].find(flt, projection):
@@ -207,8 +208,40 @@ def switched_off(stored: dict[str, list[dict]]) -> list[str]:
 
 
 def interrupted(stored: dict[str, list[dict]]) -> list[str]:
-    """앞선 저장이 중간에 끊겨 공개되지 않은 채 남은 판본."""
+    """앞선 저장이 중간에 끊긴 판본(`history_pending` 행이 있음. 일부 행은 이미 공개됐을 수 있다)."""
     return sorted(doc_id for doc_id, metas in stored.items() if any(m.get("history_pending") for m in metas))
+
+
+def recoverable(stored: dict[str, list[dict]]) -> dict[str, list[str]]:
+    """중단된 저장 가운데 되돌리고 다시 넣을 수 있는 것 {doc_id: 그때의 run_id}. 모든 행이 이 도구가 그 실행에서 넣은
+    것일 때만이다."""
+    found = {}
+    for doc_id in interrupted(stored):
+        metas = stored[doc_id]
+        runs = {m.get("history_run_id") for m in metas if m.get("history_pending")}
+        if all(m.get("history_source") == HISTORY_SOURCE and m.get("history_run_id") in runs
+               and m.get("is_active") is False for m in metas):
+            found[doc_id] = sorted(map(str, runs))
+    return found
+
+
+def remove_interrupted(collection, doc_id: str, runs: list[str], record) -> int:
+    """중단된 저장이 넣은 행을 백업하고 지운다(이 도구가 넣은 꺼진 행만)."""
+    flt = {"doc_id": doc_id, "metadata.history_source": HISTORY_SOURCE, "metadata.history_run_id": {"$in": runs},
+           "metadata.is_active": False}
+    for row in collection.find(flt):
+        record({"removed_interrupted": True, "row": row})
+    return collection.delete_many(flt).deleted_count
+
+
+def hold_predecessors(planned: list[dict], unavailable: set) -> list[tuple[dict, str]]:
+    """다음 판본을 넣지 못하는 앞 판본 [(판본, 사유)]. 최신부터 거슬러 이어 보류하고 `unavailable` 에 더한다."""
+    held = []
+    for v in sorted(planned, key=lambda v: v["effective"], reverse=True):
+        if v["doc_id"] not in unavailable and v["superseded_by"] in unavailable:
+            unavailable.add(v["doc_id"])
+            held.append((v, f"다음 판본 {v['superseded_by']} 을 넣지 못해 함께 보류"))
+    return held
 
 
 async def _scrape(version: dict, tmp: str, dept_code: str | None) -> tuple[str, list[dict]]:
@@ -289,7 +322,7 @@ def write_version(collection, batch: list[dict]) -> None:
 
 
 def import_rule(db, adrule_id: str, planned: list[dict], extract, *, run_id: str, apply: bool, backup,
-                out=print) -> dict:
+                out=print, broken: dict[str, list[str]] | None = None, blocked: set | None = None) -> dict:
     """한 행정규칙의 계획 판본을 `extract(version)` → (상태, 행) 으로 읽어, 온전한 것만 옛 판본 행으로 넣는다.
 
     계획이 비어도 저장된 연혁의 사슬은 다시 맞춘다(앞선 실행이 중간에 끊긴 경우)."""
@@ -312,12 +345,18 @@ def import_rule(db, adrule_id: str, planned: list[dict], extract, *, run_id: str
         out(f"  읽음 {version['doc_id']} 시행 {version['effective']}~{version['effective_to']} "
             f"{len(rows)}행 {sum(len(r.get('content') or '') for r in rows):,}자")
 
+    unavailable = set(blocked or ()) | {entry["doc_id"] for entry in failed + held}
+    for version, reason in hold_predecessors(planned, unavailable):
+        docs.pop(version["doc_id"], None)
+        held.append({"doc_id": version["doc_id"], "effective": version["effective"], "reason": reason})
+        out(f"  보류 {version['doc_id']} 시행 {version['effective']}: {reason}")
+
     def stored() -> list[dict]:
         return list(db[TARGET].find({"metadata.adrule_id": str(adrule_id), "metadata.history": True}, STORED_PROJECTION))
 
     inserts, relink = plan_rows(docs, stored(), run_id)
     report = {"docs": len(docs), "rows": len(inserts), "bytes": sum(row_bytes(r) for r in inserts),
-              "relink": len(relink), "failed": failed, "held": held, "inserted": 0}
+              "relink": len(relink), "failed": failed, "held": held, "inserted": 0, "removed": 0}
     if not apply:
         return report
 
@@ -326,15 +365,33 @@ def import_rule(db, adrule_id: str, planned: list[dict], extract, *, run_id: str
         backup.write(json_util.dumps({"collection": TARGET, **entry}, ensure_ascii=False) + "\n")
         backup.flush()
 
-    # 판본마다 지금 저장된 행을 기준으로 사슬을 계산해, 앞 판본이 실패해도 없는 행을 가리키지 않는다(계획 순서=시행일 순).
-    for doc_id, rows in docs.items():
+    for doc_id, runs in (broken or {}).items():
         try:
-            batch, _ = plan_rows({doc_id: rows}, stored(), run_id)
+            report["removed"] += remove_interrupted(db[TARGET], doc_id, runs, record)
+        except Exception as exc:  # noqa: BLE001 - 남은 행은 다음 실행이 다시 본다. 그 위에 다시 넣지 않는다
+            docs.pop(doc_id, None)
+            unavailable.add(doc_id)
+            failed.append({"doc_id": doc_id, "effective": effective.get(doc_id, ""), "reason": f"저장 실패: {exc}"})
+            out(f"  중단된 저장 되돌리기 실패 {doc_id}: {exc}")
+
+    # 최신 판본부터 넣는다: 앞 판본이 가리키는 다음 판본이 늘 먼저 있다. 판본마다 지금 저장된 행 기준으로 사슬을 계산하고,
+    # 뒤에 넣은 옛 판본에 맞춰 마지막에 한 번 더 잇는다.
+    for version in sorted((v for v in planned if v["doc_id"] in docs), key=lambda v: v["effective"], reverse=True):
+        doc_id = version["doc_id"]
+        if version["superseded_by"] in unavailable:
+            unavailable.add(doc_id)
+            reason = f"다음 판본 {version['superseded_by']} 을 넣지 못해 함께 보류"
+            held.append({"doc_id": doc_id, "effective": version["effective"], "reason": reason})
+            out(f"  보류 {doc_id} 시행 {version['effective']}: {reason}")
+            continue
+        try:
+            batch, _ = plan_rows({doc_id: docs[doc_id]}, stored(), run_id)
             for r in batch:
                 record({"_id": r["_id"], "doc_id": r["doc_id"], "chunk_id": r["chunk_id"]})
             write_version(db[TARGET], batch)
             report["inserted"] += len(batch)
-        except Exception as exc:  # noqa: BLE001 - 그 판본만 실패로 세고 다음 판본을 계속한다
+        except Exception as exc:  # noqa: BLE001 - 그 판본(과 앞 판본)만 빠지고 나머지는 계속한다
+            unavailable.add(doc_id)
             failed.append({"doc_id": doc_id, "effective": effective[doc_id], "reason": f"저장 실패: {exc}"})
             out(f"  저장 실패 {doc_id} 시행 {effective[doc_id]}: {exc}")
     report["relink"] = 0
@@ -384,7 +441,8 @@ def main(argv=None) -> int:
     backup = None
     if args.apply:
         backup = StdoutBackupWriter() if args.backup == STDOUT_BACKUP else open(args.backup, "x", encoding="utf-8")
-    total = {"rules": 0, "planned": 0, "switched_off": 0, "docs": 0, "rows": 0, "bytes": 0, "inserted": 0, "relink": 0}
+    total = {"rules": 0, "planned": 0, "switched_off": 0, "docs": 0, "rows": 0, "bytes": 0, "inserted": 0, "relink": 0,
+             "removed": 0}
     failed: list[dict] = []
     held: list[dict] = []
     today = datetime.now(KST).date().isoformat()
@@ -397,6 +455,9 @@ def main(argv=None) -> int:
                 try:
                     rows = [row for query in queries for row in search_versions(query)]
                     stored = stored_versions(db, adrule_id, [v["doc_id"] for v in _ordered_versions(rows, adrule_id)])
+                    broken = recoverable(stored)  # 되돌리고 다시 넣을 것은 없는 것으로 보고 계획한다
+                    stuck = [d for d in interrupted(stored) if d not in broken]
+                    stored = {d: metas for d, metas in stored.items() if d not in broken}
                     planned, daily_owned = split_daily_owned(
                         plan_history(rows, adrule_id, set(stored), args.since_year), today)
                     if not any(str(r.get("행정규칙ID")) == str(adrule_id) for r in rows):
@@ -410,8 +471,14 @@ def main(argv=None) -> int:
                 total["rules"] += 1
                 off = switched_off(stored)
                 blocked = blocked_versions(rows, adrule_id, stored)
-                held.extend({"doc_id": v["doc_id"], "effective": v["effective"], "reason": blocked[v["doc_id"]]}
-                            for v in planned if v["doc_id"] in blocked)
+                unavailable = {v["doc_id"] for v in planned if v["doc_id"] in blocked}
+                for version, reason in hold_predecessors(planned, unavailable):
+                    blocked[version["doc_id"]] = reason
+                for version in [v for v in planned if v["doc_id"] in blocked]:
+                    entry = {"doc_id": version["doc_id"], "effective": version["effective"],
+                             "reason": blocked[version["doc_id"]]}
+                    held.append(entry)
+                    print(f"  계획 보류 {entry['doc_id']} 시행 {entry['effective']}: {entry['reason']}")
                 planned = [v for v in planned if v["doc_id"] not in blocked]
                 total["planned"] += len(planned)
                 years = ", ".join(f"{v['effective']}({v['doc_id']})" for v in planned)
@@ -422,8 +489,10 @@ def main(argv=None) -> int:
                 if off:
                     total["switched_off"] += len(off)
                     print(f"  이미 있음(꺼진 판본 {len(off)}건, 건드리지 않음): {', '.join(off)}")
-                if interrupted(stored):
-                    print(f"  중단된 저장(공개 안 됨, 백업의 _id 를 지우면 다시 넣음): {', '.join(interrupted(stored))}")
+                if broken:
+                    print(f"  중단된 저장(--apply 가 그때 넣은 행을 지우고 다시 넣음): {', '.join(broken)}")
+                if stuck:
+                    print(f"  중단된 저장(이 도구가 넣은 것만이 아니라 건드리지 않음 — 확인 필요): {', '.join(stuck)}")
                 stale = {d: nxt for d, nxt in same_day_replaced(rows, adrule_id).items()
                          if d in stored and d not in blocked}
                 if stale:
@@ -431,7 +500,8 @@ def main(argv=None) -> int:
                 if not (args.apply or (args.extract and planned)):
                     continue
                 try:
-                    report = import_rule(db, adrule_id, planned, extract, run_id=run_id, apply=args.apply, backup=backup)
+                    report = import_rule(db, adrule_id, planned, extract, run_id=run_id, apply=args.apply, backup=backup,
+                                         broken=broken, blocked=set(blocked))
                 except Exception as exc:  # noqa: BLE001 - DB 오류는 그 규칙의 실패로 남기고 다음 실행이 사슬을 맞춘다
                     failed.append({"doc_id": adrule_id, "effective": "", "reason": f"{name} 저장 실패: {exc}"})
                     print(failed[-1]["reason"])

@@ -284,7 +284,21 @@ class AttachmentBodyToolTest(unittest.TestCase):
         async def rescrape(db, targets, out):
             return [{**t, "status": "failed", "error": "추출 실패"} for t in targets]
 
-        self.assertEqual(1, tool.run(self.args(apply=True), self.db(), self.fetch, rescrape, out=lambda *_: None))
+        db = self.db()
+        db["adrule"].docs[0]["metadata"]["source_url"] = "current"
+        every = lambda target, doc_id: MINWAGE_2015  # noqa: E731
+        self.assertEqual(1, tool.run(self.args(apply=True), db, every, rescrape, out=lambda *_: None))
+
+    def test_apply_does_not_write_the_unpublished_history_collection(self):
+        asked, lines = [], []
+
+        async def rescrape(db, targets, out):
+            asked.extend(t["collection"] for t in targets)
+            return []
+
+        self.assertEqual(0, tool.run(self.args(apply=True), self.db(), self.fetch, rescrape, out=lines.append))
+        self.assertEqual([], asked)
+        self.assertTrue(any("공개 경로가 아니라" in line for line in lines))
 
 
 if __name__ == "__main__":

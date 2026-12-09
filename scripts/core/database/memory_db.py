@@ -63,7 +63,9 @@ class MemoryCursor(list):
     def sort(self, key_or_list, direction: int = 1):
         keys = [(key_or_list, direction)] if isinstance(key_or_list, str) else list(key_or_list)
         for key, order in reversed(keys):
-            list.sort(self, key=lambda d: (_get(d, key) is not None, _get(d, key)), reverse=order < 0)
+            # 형이 섞인 칸은 Mongo 처럼 형끼리 묶는다(숫자와 문자열을 직접 견주지 않는다)
+            list.sort(self, key=lambda d: (_get(d, key) is not None, type(_get(d, key)).__name__, _get(d, key)),
+                      reverse=order < 0)
         return self
 
     def limit(self, count: int):
@@ -113,7 +115,7 @@ class MemoryCollection:
     def update_one(self, flt: dict, update: dict):
         found = next(iter(self._stored(flt)), None)
         if found is not None:
-            _apply(found, update)
+            _apply(found, copy.deepcopy(update))
         return _result(matched_count=int(found is not None), modified_count=int(found is not None), upserted_id=None)
 
     def update_many(self, flt: dict, update: dict):

@@ -10,7 +10,7 @@ law.go.kr 화면이 표를 그림으로 싣거나 "첨부를 보라"는 문구�
   과거 버전은 원래 행의 적용 종료일·다음 버전 값을 그대로 다시 싣고, import:adrule-history 와 같이 일부만 읽은 버전은
   꺼 둔다(settle_version). 저장 전에 실패한 문서는 옛 행을 그대로 둔다.
 - **`adrule_history` 는 더 이상 공개 경로가 아니다.** 고시 연혁은 `adrule` 의 옛 판본 행(`metadata.history=true`)으로 보이며,
-  이 도구가 `adrule_history` 에서 고친 과거 판본은 그 행에 반영되지 않는다.
+  `adrule_history` 대상은 미리 보기에 경고와 함께 보이기만 하고 `--apply` 가 다시 넣지 않는다.
 - 첨부 파싱에 추출 서버(DOCUMENT_EXTRACTION_URL)가 필요하므로 운영에서는 크롤러 ECS 태스크로 돌린다(docs/manual-tasks.md).
 
     python3 manual.py fix:adrule-attachment-body                      # 미리 보기(대상과 읽을 첨부)
@@ -158,6 +158,10 @@ def run(args, db, fetch=fetch_record, rescrape=_rescrape, out=print) -> int:
         out(f"상세 API 를 읽지 못해 판정하지 못한 문서 {len(planned.unreadable)}건 — 다시 실행해야 한다")
         for name, doc_id in planned.unreadable:
             out(f"  판정 실패 {name} {doc_id}")
+    unpublished = [t for t in targets if t["collection"] == HISTORY]
+    if unpublished:
+        out(f"경고: {HISTORY} {len(unpublished)}건은 공개 경로가 아니라 다시 넣지 않는다(고시 연혁은 adrule 의 옛 판본 행)")
+    targets = [t for t in targets if t["collection"] != HISTORY]
     if not args.apply:
         out("미리 보기만 했다. 다시 넣으려면 --apply")
         return 1 if planned.unreadable else 0

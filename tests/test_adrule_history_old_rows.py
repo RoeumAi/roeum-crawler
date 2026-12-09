@@ -210,6 +210,75 @@ class HeldAndBracketTest(unittest.TestCase):
         self.assertEqual((0, ["A"]), (len(report["failed"]), [h["doc_id"] for h in report["held"]]))
 
 
+class ChainHoldTest(unittest.TestCase):
+    VERSIONS = [version("A", "2022-01-01", superseded_by="B"), version("B", "2023-01-01", superseded_by="C"),
+                version("C", "2024-01-01", superseded_by="D")]
+
+    def run_import(self, extract, db=None, **kwargs):
+        db = db or MemoryDB()
+        report = hi.import_rule(db, "22271", self.VERSIONS, extract, run_id="r", apply=True, backup=io.StringIO(),
+                                out=lambda *_: None, **kwargs)
+        return db, report
+
+    def rows(self, v):
+        return saved_rows(v["doc_id"], v["effective"])
+
+    def test_earlier_versions_are_held_when_a_later_one_cannot_be_read(self):
+        db, report = self.run_import(lambda v: ("failed", []) if v["doc_id"] == "B" else ("success", self.rows(v)))
+        self.assertEqual(["C"], [r["doc_id"] for r in db["adrule"].find({})])
+        self.assertEqual((["B"], ["A"]), ([f["doc_id"] for f in report["failed"]],
+                                          [h["doc_id"] for h in report["held"]]))
+
+    def test_earlier_versions_are_held_when_a_later_write_fails(self):
+        real = hi.write_version
+
+        def write(collection, batch):
+            if batch[0]["doc_id"] == "C":
+                raise RuntimeError("write")
+            real(collection, batch)
+
+        with patch.object(hi, "write_version", write):
+            db, report = self.run_import(lambda v: ("success", self.rows(v)))
+        self.assertEqual([], db["adrule"].find({}))
+        self.assertEqual({"A", "B"}, {h["doc_id"] for h in report["held"]})
+
+    def test_chain_is_linked_although_newest_is_written_first(self):
+        db, report = self.run_import(lambda v: ("success", self.rows(v)))
+        by_doc = {r["doc_id"]: r for r in db["adrule"].find({})}
+        self.assertEqual(3, report["inserted"])
+        self.assertEqual([None, by_doc["A"]["_id"], by_doc["B"]["_id"]],
+                         [by_doc[d]["metadata"]["previous_version_id"] for d in "ABC"])
+
+
+class InterruptedTest(unittest.TestCase):
+    def half_published(self, source=hi.HISTORY_SOURCE):
+        db = MemoryDB()
+        rows = saved_rows("A", "2024-01-01", n=2, history_source=source, history_run_id="old")
+        for r in rows:
+            r["metadata"]["is_active"] = False
+        rows[1]["metadata"].update(history=False, history_pending=True)
+        db["adrule"].insert_many(rows)
+        return db
+
+    def test_half_published_version_is_removed_and_written_again(self):
+        db = self.half_published()
+        stored = hi.stored_versions(db, "22271", ["A"])
+        self.assertEqual({"A": ["old"]}, hi.recoverable(stored))
+        backup = io.StringIO()
+        report = hi.import_rule(db, "22271", [version("A", "2024-01-01")],
+                                lambda v: ("success", saved_rows("A", "2024-01-01", n=2)), run_id="new", apply=True,
+                                backup=backup, out=lambda *_: None, broken={"A": ["old"]})
+        metas = [r["metadata"] for r in db["adrule"].find({})]
+        self.assertEqual((2, 2), (report["removed"], report["inserted"]))
+        self.assertEqual([(True, "new", False)] * 2,
+                         [(m["history"], m["history_run_id"], "history_pending" in m) for m in metas])
+        self.assertIn("removed_interrupted", backup.getvalue())
+
+    def test_rows_of_another_source_are_not_removed(self):
+        stored = hi.stored_versions(self.half_published("elsewhere"), "22271", ["A"])
+        self.assertEqual({}, hi.recoverable(stored))
+
+
 class MemoryCopyTest(unittest.TestCase):
     def test_stored_rows_do_not_change_with_the_callers_dicts(self):
         db = MemoryDB()

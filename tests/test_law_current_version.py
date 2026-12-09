@@ -93,7 +93,8 @@ class LawSaveUsesVersionDocIdTest(unittest.TestCase):
                             "effective": "2027-01-08", "is_active": True}}
         with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \
              patch.object(law_scraper, "UnifiedDocumentRepository", return_value=repo), \
-             patch.object(law_scraper, "fetch_record", return_value={}) as fetch:
+             patch.object(law_scraper, "fetch_record", return_value={}) as fetch, \
+             patch.object(law_scraper, "stored_former_titles", return_value=[]):
             law_scraper.save_to_mongodb(doc)
         fetch.assert_called_once_with("law", "287805")  # 외부 API 는 공포본 번호로 조회한다
         saved = repo.upsert_with_change_detection.call_args.args[0]

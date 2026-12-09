@@ -390,6 +390,8 @@ async def check_skipped_annexes(config, items: list, scraper_started_at: float) 
 def annex_result(run_report) -> dict:
     """결과에 싣는 별표 건수와 별표 실패 대상. 대조도 별표 수집도 없었으면 칸을 만들지 않는다."""
     result = {"annex": dict(run_report.annex_counts)} if run_report.annex_counts else {}
+    if run_report.former_unknown:  # 별표 건수와 섞지 않는 별도 칸
+        result["former_unknown"] = dict(run_report.former_unknown)
     if run_report.annex_failures:
         result["annex_failed_targets"] = list(run_report.annex_failures)
     return result

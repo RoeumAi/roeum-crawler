@@ -139,6 +139,10 @@ def build_batch_result(
     annex_parts = [f"{label} {annex[key]:,}" for key, label in ANNEX_SUMMARY if annex.get(key)]
     if annex_parts:
         summary += f" · 별표 {' '.join(annex_parts)}"
+    former_unknown = sum(int(count) for result in scrapers.values()
+                         for count in (result.get("former_unknown") or {}).values())
+    if former_unknown:
+        summary += f" · 옛 이름 미확인 {former_unknown:,}"
     summary += f" · 시도 {attempts}회 · {duration_minutes}분"
 
     return {

@@ -13,6 +13,14 @@ from typing import Dict, List, Optional
 from datetime import datetime
 
 from scripts.core.annex_compare import same_annex_text
+from scripts.core.law_subtitle import strip_subtitle_noise
+
+
+def _compared(doc: Dict, field: str, subtitle_noise: bool = False) -> str:
+    """비교에 쓸 필드 값. `subtitle_noise`(법령 컬렉션만)면 부제는 끝의 수집 잡음을 뗀 값으로 견줘,
+    저장된 판본의 잡음 유무와 상관없이 새 버전이 생기지 않게 한다. 다른 컬렉션의 부제는 그대로 견준다."""
+    value = doc.get(field, '')
+    return strip_subtitle_noise(value) if subtitle_noise and field == 'sub_title' else value
 
 
 class ChangeDetector:
@@ -36,7 +44,7 @@ class ChangeDetector:
         return hashlib.sha256(content_str.encode('utf-8')).hexdigest()
     
     @staticmethod
-    def is_content_changed(old_doc: Dict, new_doc: Dict) -> bool:
+    def is_content_changed(old_doc: Dict, new_doc: Dict, subtitle_noise: bool = False) -> bool:
         """
         문서 내용이 변경되었는지 판단
         
@@ -55,8 +63,8 @@ class ChangeDetector:
         compare_fields = ['title', 'sub_title', 'content']
         
         for field in compare_fields:
-            old_value = old_doc.get(field, '').strip()
-            new_value = new_doc.get(field, '').strip()
+            old_value = _compared(old_doc, field, subtitle_noise).strip()
+            new_value = _compared(new_doc, field, subtitle_noise).strip()
             
             if old_value != new_value:
                 return True  # 하나라도 다르면 변경됨
@@ -64,7 +72,7 @@ class ChangeDetector:
         return False  # 모두 동일하면 변경 없음
     
     @staticmethod
-    def compare_documents(old_doc: Dict, new_doc: Dict) -> Dict:
+    def compare_documents(old_doc: Dict, new_doc: Dict, subtitle_noise: bool = False) -> Dict:
         """
         두 문서를 상세 비교
         
@@ -88,8 +96,8 @@ class ChangeDetector:
         }
         
         # 해시 계산
-        old_content = f"{old_doc.get('title', '')}{old_doc.get('sub_title', '')}{old_doc.get('content', '')}"
-        new_content = f"{new_doc.get('title', '')}{new_doc.get('sub_title', '')}{new_doc.get('content', '')}"
+        old_content = f"{old_doc.get('title', '')}{_compared(old_doc, 'sub_title', subtitle_noise)}{old_doc.get('content', '')}"
+        new_content = f"{new_doc.get('title', '')}{_compared(new_doc, 'sub_title', subtitle_noise)}{new_doc.get('content', '')}"
         
         comparison["old_hash"] = ChangeDetector.calculate_content_hash(old_content)
         comparison["new_hash"] = ChangeDetector.calculate_content_hash(new_content)
@@ -98,8 +106,8 @@ class ChangeDetector:
         compare_fields = ['title', 'sub_title', 'content']
         
         for field in compare_fields:
-            old_value = old_doc.get(field, '')
-            new_value = new_doc.get(field, '')
+            old_value = _compared(old_doc, field, subtitle_noise)
+            new_value = _compared(new_doc, field, subtitle_noise)
             
             if old_value != new_value:
                 comparison["changed"] = True
@@ -113,7 +121,7 @@ class ChangeDetector:
     
     @staticmethod
     def needs_new_version(old_doc: Optional[Dict], new_doc: Dict, 
-                         effective_date_changed: bool = False) -> bool:
+                         effective_date_changed: bool = False, subtitle_noise: bool = False) -> bool:
         """
         새 버전이 필요한지 판단
         
@@ -135,7 +143,7 @@ class ChangeDetector:
             return True
         
         # 내용 변경되면 새 버전
-        if ChangeDetector.is_content_changed(old_doc, new_doc):
+        if ChangeDetector.is_content_changed(old_doc, new_doc, subtitle_noise):
             return True
         
         # 모두 동일하면 기존 버전 유지

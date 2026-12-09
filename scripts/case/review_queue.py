@@ -6,11 +6,12 @@ verdict='review' 로 보관한다(예은 님이 직접 고른다). 이 도구는
   list                    검토 대기 목록을 md 표로 출력(조회만, 법제처 상세 API 를 읽는다)
   migrate [--apply]       규칙 판 1 기록을 2 로 옮긴다: B 규칙 1~2회 제외 기록 → 검토 대기(본문 없이 점수로 판단),
                           A 규칙 제외 기록 → 새 당사자 조건으로 상세 페이지를 다시 읽어 재판정(통과하면 case 에 저장)
-  admit ID [ID ...] [--apply]  고른 판례를 case 에 저장하고 기록을 'in' 로 바꾼다(기록이 없는 판례도 가능)
+  admit --ids ID [ID ...] [--apply]  고른 판례를 case 에 저장하고 기록을 'in' 로 바꾼다(기록이 없는 판례도 가능)
 
 기본은 미리 보기다. 운영 DB 에는 --apply 를 줄 때만 쓴다.
 """
 import contextlib
+import logging
 import re
 import tempfile
 import sys
@@ -18,7 +19,10 @@ from datetime import datetime
 
 from scripts.case.logic import keywords, screened_out, screening
 
+logger = logging.getLogger(__name__)
+
 REVIEW = "review"
+MANUAL_SOURCE = "manual_review"  # 수동 저장 건의 metadata.acquisition_source
 ADDED = "in"  # 판정 값은 in(저장)·review(검토 대기)·out(제외) — 위원회 범위 기록(lawgokr_scope_checks)과 같은 이름
 DETAIL_URL = "https://www.law.go.kr/LSW/precInfoP.do?mode=0&precSeq={}"
 
@@ -89,14 +93,17 @@ def migrate_to_review(plan: dict, db=None) -> int:
 def _hit(rec: dict, screens: list) -> dict:
     return {"url": rec.get("source_url") or DETAIL_URL.format(rec["doc_id"]),
             "acquisition_query": rec.get("acquisition_query") or "manual:scope-review",
-            "data_provider": rec.get("data_provider") or "대법원", "screens": screens, "require_body": True}
+            "data_provider": rec.get("data_provider") or "대법원", "screens": screens, "require_body": True,
+            "acquisition_source": MANUAL_SOURCE}
 
 
 def _in_case(doc_id: str, db=None) -> bool:
     if db is None:
         from scripts.core.database.mongo_client import get_mongo_db
         db = get_mongo_db()
-    return db["case"].find_one({"doc_id": str(doc_id)}) is not None
+    """활성이고 저장이 끝난 행이 있을 때만 '이미 있음'(옛 판본·저장 미완료 행은 다시 받는다)."""
+    return db["case"].find_one({"doc_id": str(doc_id), "metadata.is_active": True,
+                                "metadata.save_incomplete": {"$ne": True}}) is not None
 
 
 async def rejudge(records: list, scrape, db=None) -> dict:
@@ -123,10 +130,12 @@ async def add_cases(doc_ids: list, scrape, db=None) -> dict:
     """고른 판례를 거르기 없이 case 에 저장하고, 보관 기록이 있으면 'in' 로 바꾼다. case 에 이미 있으면 건너뛴다."""
     out = {"added": [], "skipped": [], "failed": []}
     for doc_id in doc_ids:
+        rec = _coll(db).find_one({"doc_id": str(doc_id)}) or {"doc_id": str(doc_id)}
         if _in_case(doc_id, db):
+            if rec.get("verdict") == REVIEW or rec.get("rule"):  # 보관 기록이 있으면 검토 대기에서 빠지게 한다
+                set_verdict(doc_id, ADDED, db)
             out["skipped"].append(doc_id)
             continue
-        rec = _coll(db).find_one({"doc_id": str(doc_id)}) or {"doc_id": str(doc_id)}
         res = await scrape(_hit(rec, []))
         if (res or {}).get("status") == "failed":
             out["failed"].append(doc_id)
@@ -146,8 +155,11 @@ def fetch_review_rows(records: list, service=None) -> list:
         try:
             body = service("prec", ID=rec["doc_id"])
             body = body.get("PrecService", body)
-        except Exception:  # noqa: BLE001 - 한 건 실패가 목록 전체를 막지 않게
-            body = {}
+        except Exception as exc:  # noqa: BLE001 - 한 건 실패가 목록 전체를 막지 않게
+            logger.warning("검토 대기 상세 조회 실패(%s): %s", rec["doc_id"], type(exc).__name__)
+            rows.append({"doc_id": rec["doc_id"], "case_no": "조회 실패", "name": "", "court": "", "date": "",
+                         "score": rec.get("score")})
+            continue
         date = re.sub(r"(\d{4})(\d{2})(\d{2})", r"\1-\2-\3", str(body.get("선고일자") or ""))
         rows.append({"doc_id": rec["doc_id"], "case_no": body.get("사건번호"), "name": body.get("사건명"),
                      "court": body.get("법원명"), "date": date, "score": rec.get("score")})

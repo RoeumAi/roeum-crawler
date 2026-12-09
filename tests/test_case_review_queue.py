@@ -54,7 +54,7 @@ class TableTest(unittest.TestCase):
                 raise RuntimeError("x")
             return {"PrecService": {"사건번호": "2012노170", "사건명": "n", "법원명": "c", "선고일자": "20120518"}}
         rows = rq.fetch_review_rows([rec("1", "B", 2), rec("2", "B", 1)], service=service)
-        self.assertEqual((rows[0]["case_no"], rows[0]["date"], rows[1]["case_no"]), ("2012노170", "2012-05-18", None))
+        self.assertEqual((rows[0]["case_no"], rows[0]["date"], rows[1]["case_no"]), ("2012노170", "2012-05-18", "조회 실패"))
 
 
 class AddTest(unittest.TestCase):
@@ -84,7 +84,8 @@ class AddTest(unittest.TestCase):
 
     def test_ids_already_in_case_are_skipped(self):
         db = FakeDB()
-        db["case"].docs.append({"doc_id": "5"})
+        db["case"].docs.append({"doc_id": "5", "metadata": {"is_active": True}})
+        db[screened_out.COLLECTION].docs.append(rec("5", "B", 2, verdict="review", rules_version=2))
         calls = []
 
         async def scrape(hit):
@@ -92,6 +93,26 @@ class AddTest(unittest.TestCase):
             return {"status": "success"}
         out = asyncio.run(rq.add_cases(["5"], scrape, db))
         self.assertEqual((out["skipped"], out["added"], calls), (["5"], [], []))
+        self.assertEqual(db[screened_out.COLLECTION].docs[0]["verdict"], "in")  # 건너뛰어도 검토 대기에서는 빠진다
+
+    def test_inactive_or_incomplete_rows_do_not_count_as_already_saved(self):
+        db = FakeDB()
+        db["case"].docs.extend([{"doc_id": "6", "metadata": {"is_active": False}},
+                                {"doc_id": "7", "metadata": {"is_active": True, "save_incomplete": True}}])
+
+        async def scrape(hit):
+            return {"status": "success"}
+        out = asyncio.run(rq.add_cases(["6", "7"], scrape, db))
+        self.assertEqual((out["added"], out["skipped"]), (["6", "7"], []))
+
+    def test_manual_saves_carry_their_own_source_marker(self):
+        seen = []
+
+        async def scrape(hit):
+            seen.append(hit)
+            return {"status": "success"}
+        asyncio.run(rq.add_cases(["8"], scrape, FakeDB()))
+        self.assertEqual(seen[0]["acquisition_source"], "manual_review")
 
 
 class RejudgeTest(unittest.TestCase):
@@ -123,6 +144,42 @@ class RejudgeTest(unittest.TestCase):
         self.assertTrue(seen[0]["require_body"])
 
 
+class ListFailureTest(unittest.TestCase):
+    def test_detail_failure_is_marked_in_the_table(self):
+        def service(target, **p):
+            raise RuntimeError("x")
+        rows = rq.fetch_review_rows([rec("1", "B", 2)], service=service)
+        self.assertIn("조회 실패", rq.review_table(rows))
+
+
+class ExitCodeTest(unittest.TestCase):
+    def test_failures_make_the_exit_code_1(self):
+        import contextlib
+        from unittest.mock import patch
+        from scripts.tools import scope_review
+
+        @contextlib.contextmanager
+        def fake_scraper():
+            yield None
+
+        async def add(ids, scrape):
+            return {"added": [], "skipped": [], "failed": ["1"]}
+        with patch.object(rq, "scraper", fake_scraper), patch.object(rq, "add_cases", add):
+            self.assertEqual(scope_review.main(["admit", "--ids", "1", "--collection", "case", "--apply"]), 1)
+
+
+class SourceMarkerTest(unittest.TestCase):
+    def test_marker_is_saved_in_metadata_only_for_manual_saves(self):
+        from tests.test_case_screening import page, run, URL
+        long = "<h4>【주문】</h4><p>기각</p><h4>【이유】</h4><p>" + "가" * 600 + "</p>"
+        hit = {"url": URL, "name": "x", "acquisition_query": "q", "data_provider": "대법원", "screens": [],
+               "acquisition_source": "manual_review"}
+        _, db = run(page(body=long), url=hit)
+        self.assertTrue(db["case"].docs and all(d["metadata"].get("acquisition_source") == "manual_review" for d in db["case"].docs))
+        _, db = run(page(body=long), url={k: v for k, v in hit.items() if k != "acquisition_source"})
+        self.assertTrue(all("acquisition_source" not in d["metadata"] for d in db["case"].docs))
+
+
 class RequireBodyTest(unittest.TestCase):
     def test_a_page_without_a_readable_body_fails_instead_of_saving_metadata(self):
         from tests.test_case_screening import page, run, URL
@@ -141,7 +198,7 @@ class ScopeReviewCliTest(unittest.TestCase):
 
     def test_admit_preview_writes_nothing(self):
         from scripts.tools import scope_review
-        self.assertEqual(scope_review.main(["admit", "167717", "--collection", "case"]), 0)
+        self.assertEqual(scope_review.main(["admit", "--ids", "167717", "--collection", "case"]), 0)
 
 
 if __name__ == "__main__":

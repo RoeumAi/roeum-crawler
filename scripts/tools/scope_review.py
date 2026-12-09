@@ -26,8 +26,11 @@ def _case_migrate(apply: bool) -> int:
         return 0
     print("검토 대기로 옮김:", rq.migrate_to_review(plan))
     with rq.scraper() as scrape:
-        print("재판정:", asyncio.run(rq.rejudge(plan["rejudge"], scrape)))
-    return 0
+        out = asyncio.run(rq.rejudge(plan["rejudge"], scrape))
+    print("재판정:", out)
+    if out["failed"]:
+        print("재판정 실패(다시 실행하면 이어서 한다):", ", ".join(out["failed"]), file=sys.stderr)
+    return 1 if out["failed"] else 0
 
 
 def _case_admit(ids: list, apply: bool) -> int:
@@ -41,8 +44,8 @@ def _case_admit(ids: list, apply: bool) -> int:
     if out["skipped"]:
         print("이미 case 에 있어 건너뜀:", ", ".join(out["skipped"]))
     if out["failed"]:
-        print("가져오기 실패(다시 시도):", ", ".join(out["failed"]))
-    return 0
+        print("가져오기 실패(다시 시도):", ", ".join(out["failed"]), file=sys.stderr)
+    return 1 if out["failed"] else 0
 
 
 ADAPTERS = {"case": {"list": lambda a: _case_list(), "migrate": lambda a: _case_migrate(a.apply),
@@ -53,11 +56,11 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="manual.py scope:review", description=__doc__.split("\n\n")[0])
     ap.add_argument("action", choices=("list", "migrate", "admit"))
     ap.add_argument("--collection", required=True, choices=sorted(ADAPTERS))
-    ap.add_argument("ids", nargs="*", help="admit 할 판례일련번호 등 문서 ID")
+    ap.add_argument("--ids", nargs="+", default=[], metavar="ID", help="admit 할 판례일련번호 등 문서 ID")
     ap.add_argument("--apply", action="store_true", help="운영 DB 에 실제로 쓴다(없으면 미리 보기)")
     args = ap.parse_args(argv)
     if args.action == "admit" and not args.ids:
-        ap.error("admit 은 문서 ID 가 필요합니다")
+        ap.error("admit 은 --ids 가 필요합니다")
     handler = ADAPTERS[args.collection].get(args.action)
     if handler is None:
         ap.error(f"{args.collection} 은 {args.action} 을 지원하지 않습니다")

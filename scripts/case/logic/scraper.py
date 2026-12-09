@@ -330,6 +330,8 @@ def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict) -> tuple[dic
         data_provider=keyword_hit.get("data_provider"))
     always, insert_only = prov.split_insert_only(source)
     meta = {**always, **prov.search_exclusion_meta(too_short)}
+    if keyword_hit.get("acquisition_source"):  # 수동 도구(scope:review)로 저장한 건의 출처 표식
+        meta["acquisition_source"] = keyword_hit["acquisition_source"]
     return meta, {"insert_only_meta": insert_only, "refresh_meta": meta}
 
 async def save_case_chunks_to_mongodb_async(

@@ -20,12 +20,13 @@ def _case_list() -> int:
 
 def _case_migrate(apply: bool) -> int:
     plan = rq.migration_plan(list(rq._coll().find({}, {"_id": 0})))
-    print(f"이전 대상: B 1~2회 → 검토 대기 {len(plan['to_review'])}건, A 재판정 {len(plan['rejudge_a'])}건, 그대로 {plan['unchanged']}건")
+    print(f"이전 대상: B 1~2회 → 검토 대기 {len(plan['to_review'])}건, 본문 재판정(A·혼합) {len(plan['rejudge'])}건, 그대로 {plan['unchanged']}건")
     if not apply:
         print("미리 보기입니다. 실제 반영은 --apply")
         return 0
     print("검토 대기로 옮김:", rq.migrate_to_review(plan))
-    print("A 재판정:", asyncio.run(rq.rejudge_a(plan["rejudge_a"], rq._scraper())))
+    with rq.scraper() as scrape:
+        print("재판정:", asyncio.run(rq.rejudge(plan["rejudge"], scrape)))
     return 0
 
 
@@ -34,7 +35,13 @@ def _case_admit(ids: list, apply: bool) -> int:
     if not apply:
         print("미리 보기입니다. 실제 저장은 --apply")
         return 0
-    print(asyncio.run(rq.add_cases(ids, rq._scraper())))
+    with rq.scraper() as scrape:
+        out = asyncio.run(rq.add_cases(ids, scrape))
+    print(out)
+    if out["skipped"]:
+        print("이미 case 에 있어 건너뜀:", ", ".join(out["skipped"]))
+    if out["failed"]:
+        print("가져오기 실패(다시 시도):", ", ".join(out["failed"]))
     return 0
 
 

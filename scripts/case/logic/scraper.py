@@ -198,6 +198,10 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
             # 빈 본문을 저장하면 doc_id가 생겨 다음 날부터 재수집되지 않는다 → 실패로 돌려 재시도.
             logger.warning(f"⚠️  {doc_id}: 청크 파싱 결과가 비었습니다!")
             return {"doc_id": doc_id, "status": "failed", "error": "No chunks parsed"}
+        elif keyword_hit and keyword_hit.get("require_body") and all(
+                (c.get("metadata") or {}).get("is_metadata_only") for c in chunks):
+            # 수동 재판정·추가(scope:review)는 본문을 못 읽은 채 저장하지 않는다 — 실패로 돌려 다시 시도한다.
+            return {"doc_id": doc_id, "status": "failed", "error": "No body parsed"}
         elif any(chunk.get('metadata', {}).get('is_metadata_only') for chunk in chunks):
             logger.warning(f"⚠️  {doc_id}: 메타데이터 청크만 생성됨 (실제 콘텐츠 파싱 실패)")
 

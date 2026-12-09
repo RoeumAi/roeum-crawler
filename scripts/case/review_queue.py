@@ -10,13 +10,13 @@ verdict='review' 로 보관한다(예은 님이 직접 고른다). 이 도구는
 
 기본은 미리 보기다. 운영 DB 에는 --apply 를 줄 때만 쓴다.
 """
-import argparse
-import asyncio
+import contextlib
 import re
+import tempfile
 import sys
 from datetime import datetime
 
-from scripts.case.logic import screened_out, screening
+from scripts.case.logic import keywords, screened_out, screening
 
 REVIEW = "review"
 ADDED = "in"  # 판정 값은 in(저장)·review(검토 대기)·out(제외) — 위원회 범위 기록(lawgokr_scope_checks)과 같은 이름
@@ -27,16 +27,34 @@ def is_review(rec: dict) -> bool:
     return rec.get("verdict") == REVIEW
 
 
+def screens_of(rec: dict) -> list:
+    """기록의 keyword 칸(', '로 이은 검색어)에서 거르기 대안을 되살린다. 규칙이 없는 검색어는 뺀다."""
+    out = []
+    for word in [w.strip() for w in str(rec.get("keyword") or "").split(",") if w.strip()]:
+        rule = keywords.screen_rule(word, keywords.SEARCH_BY_NAME) or keywords.screen_rule(word, keywords.SEARCH_BY_BODY)
+        if rule:
+            out.append({"rule": rule, "phrase": word})
+    return out
+
+
 def migration_plan(records: list) -> dict:
-    """규칙 판이 현재보다 낮은 기록을 나눈다(순수 함수). 이미 판정이 붙은 기록(verdict)은 건드리지 않는다."""
-    plan = {"to_review": [], "rejudge_a": [], "unchanged": 0}
+    """규칙 판이 현재보다 낮은 기록을 나눈다(순수 함수). 이미 판정이 붙은 기록(verdict)은 건드리지 않는다.
+
+    판 1 기록은 대안 중 최고 비율 판정 하나만 남아 있어서, A·B 검색어가 섞였거나 남은 판정이 다른 규칙이면
+    본문을 다시 읽어 재판정한다(rejudge). B 검색어만이고 점수가 1~2회면 점수만으로 검토 대기로 옮긴다.
+    """
+    plan = {"to_review": [], "rejudge": [], "unchanged": 0}
     for rec in records:
         if rec.get("verdict") or int(rec.get("rules_version") or 1) >= screening.RULES_VERSION:
             plan["unchanged"] += 1
-        elif rec.get("rule") == screening.RULE_B and screening.LABOR_WORDS_REVIEW_MIN <= int(rec.get("score") or 0) < screening.LABOR_WORDS_MIN_TOTAL:
+            continue
+        rules = {s["rule"] for s in screens_of(rec)} | {rec.get("rule")}
+        has_a, has_b = screening.RULE_A in rules, screening.RULE_B in rules
+        score = int(rec.get("score") or 0)
+        if has_a or (has_b and rec.get("rule") != screening.RULE_B):
+            plan["rejudge"].append(rec)
+        elif rec.get("rule") == screening.RULE_B and screening.LABOR_WORDS_REVIEW_MIN <= score < screening.LABOR_WORDS_MIN_TOTAL:
             plan["to_review"].append(rec)
-        elif rec.get("rule") == screening.RULE_A:
-            plan["rejudge_a"].append(rec)
         else:
             plan["unchanged"] += 1
     return plan
@@ -56,39 +74,45 @@ def _coll(db=None):
     return screened_out._coll(db)
 
 
-def set_verdict(doc_id: str, verdict: str, db=None, now=None) -> None:
+def set_verdict(doc_id: str, verdict: str, db=None, now=None, **extra) -> None:
     _coll(db).update_one({"doc_id": str(doc_id)},
-                         {"$set": {"verdict": verdict, "rules_version": screening.RULES_VERSION,
+                         {"$set": {**extra, "verdict": verdict, "rules_version": screening.RULES_VERSION,
                                    "verdict_at": (now or datetime.now(screened_out.KST)).isoformat(timespec="seconds")}})
 
 
 def migrate_to_review(plan: dict, db=None) -> int:
     for rec in plan["to_review"]:
-        set_verdict(rec["doc_id"], REVIEW, db)
+        set_verdict(rec["doc_id"], REVIEW, db, reason=screening.REASON_LABOR_WORDS_FEW)
     return len(plan["to_review"])
 
 
 def _hit(rec: dict, screens: list) -> dict:
     return {"url": rec.get("source_url") or DETAIL_URL.format(rec["doc_id"]),
-            "acquisition_query": rec.get("acquisition_query") or "manual:case-review-queue",
-            "data_provider": screened_out_provider(rec), "screens": screens}
+            "acquisition_query": rec.get("acquisition_query") or "manual:scope-review",
+            "data_provider": rec.get("data_provider") or "대법원", "screens": screens, "require_body": True}
 
 
-def screened_out_provider(rec: dict) -> str:
-    return rec.get("data_provider") or "대법원"
+def _in_case(doc_id: str, db=None) -> bool:
+    if db is None:
+        from scripts.core.database.mongo_client import get_mongo_db
+        db = get_mongo_db()
+    return db["case"].find_one({"doc_id": str(doc_id)}) is not None
 
 
-async def rejudge_a(records: list, scrape, db=None) -> dict:
-    """A 규칙 기록을 실제 수집 경로로 다시 판정한다. 통과하면 case 에 저장되고 기록은 'added', 제외면 기록이 새 판으로 덮인다."""
-    out = {"kept": [], "still_excluded": []}
+async def rejudge(records: list, scrape, db=None) -> dict:
+    """기록의 검색어 규칙(A·B·phrase)을 실제 수집 경로로 다시 판정한다. 본문을 못 읽으면 실패로 모은다(저장 안 함).
+
+    통과하면 case 에 저장되고 기록은 'in', 아니면 기록이 새 판(review|out)으로 덮인다.
+    """
+    out = {"kept": [], "review": [], "out": [], "failed": []}
     for rec in records:
-        hit = _hit(rec, [{"rule": screening.RULE_A, "phrase": rec.get("keyword") or ""}])
-        res = await scrape(hit)
+        res = await scrape(_hit(rec, screens_of(rec) or [{"rule": rec.get("rule"), "phrase": rec.get("keyword") or ""}]))
         if (res or {}).get("status") == "failed":
+            out["failed"].append(rec["doc_id"])
             continue
         now = _coll(db).find_one({"doc_id": rec["doc_id"]}) or {}
         if int(now.get("rules_version") or 1) >= screening.RULES_VERSION:
-            out["still_excluded"].append(rec["doc_id"])
+            out["review" if now.get("verdict") == REVIEW else "out"].append(rec["doc_id"])
         else:
             set_verdict(rec["doc_id"], ADDED, db)
             out["kept"].append(rec["doc_id"])
@@ -96,9 +120,12 @@ async def rejudge_a(records: list, scrape, db=None) -> dict:
 
 
 async def add_cases(doc_ids: list, scrape, db=None) -> dict:
-    """고른 판례를 거르기 없이 case 에 저장하고, 보관 기록이 있으면 'in' 로 바꾼다."""
-    out = {"added": [], "failed": []}
+    """고른 판례를 거르기 없이 case 에 저장하고, 보관 기록이 있으면 'in' 로 바꾼다. case 에 이미 있으면 건너뛴다."""
+    out = {"added": [], "skipped": [], "failed": []}
     for doc_id in doc_ids:
+        if _in_case(doc_id, db):
+            out["skipped"].append(doc_id)
+            continue
         rec = _coll(db).find_one({"doc_id": str(doc_id)}) or {"doc_id": str(doc_id)}
         res = await scrape(_hit(rec, []))
         if (res or {}).get("status") == "failed":
@@ -127,10 +154,12 @@ def fetch_review_rows(records: list, service=None) -> list:
     return rows
 
 
-def _scraper():
+@contextlib.contextmanager
+def scraper():
+    """수동 수집 함수. 임시 폴더 하나를 공유하고 끝나면 지운다."""
     from scripts.case.logic.scraper import scrape_and_save
-    import tempfile
 
-    async def run(hit):
-        return await scrape_and_save(hit, tempfile.mkdtemp(prefix="case-review-"), "case_review", save_jsonl=False)
-    return run
+    with tempfile.TemporaryDirectory(prefix="case-review-") as tmp:
+        async def run(hit):
+            return await scrape_and_save(hit, tmp, "case_review", save_jsonl=False)
+        yield run

@@ -1,5 +1,4 @@
 """`law_relation` 컬렉션 읽기·쓰기. 문서 하나를 `replace_one`(upsert)으로 통째로 바꿔 반쯤 쓴 상태가 없다."""
-from datetime import date, timedelta
 from typing import Dict, Iterable, List, Optional
 
 from scripts.core.relations.doc import COLLECTION, INDEX_KEYS, INDEX_NAME
@@ -45,12 +44,6 @@ class RelationStore:
         elif decision.verdict == "unchanged" and existing.get("held"):
             self.collection.replace_one({"_id": doc["_id"]}, {k: v for k, v in existing.items() if k != "held"})
         return decision
-
-    def keep_streak(self, existing: Optional[dict], today: str) -> None:
-        """계산하지 못한 날은 거른 날로 치지 않는다: 어제까지 이어진 삭제 확인은 횟수를 둔 채 날짜만 오늘로 옮긴다."""
-        held = (existing or {}).get("held")
-        if held and held.get("last") == (date.fromisoformat(today) - timedelta(days=1)).isoformat():
-            self.collection.replace_one({"_id": existing["_id"]}, {**existing, "held": {**held, "last": today}})
 
     def stale_owners(self, live_owner_keys: Iterable[str], kinds=("delegation", "hierarchy")) -> List[str]:
         """주인(현행 법령)이 없어진 관계 문서 `_id` 목록. 일일 단계는 지우지 않고 `relation:prune` 만 쓴다."""

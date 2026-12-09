@@ -223,7 +223,8 @@ def reldoc(names, *, mst="1", day="2026-12-01", depends_on=None):
 
 def kept(names, lost_names, count, last="2026-12-01", since="2026-12-01"):
     out = reldoc(names)
-    out["held"] = {"hash": reldoc(lost_names)["edges_hash"], "count": count, "since": since, "last": last}
+    out["held"] = [{"edge": sync_plan._record_key({"n": n}), "count": count, "since": since, "last": last}
+                   for n in lost_names]
     return out
 
 
@@ -243,8 +244,8 @@ SWAPPED = LESS + [f"x{i}" for i in range(5)]
     (kept(BASE, BASE[:5], 1), reldoc(LESS + ["x"], day="2026-12-02"), "pending", 2),        # 추가가 있어도 빠진 묶음이 같으면 센다
     (kept(BASE, BASE[:5], 2, "2026-12-02"), reldoc(LESS, day="2026-12-03"), "removed", None),
     (kept(BASE, BASE[:5], 2, "2026-12-02"), reldoc(LESS, day="2026-12-02"), "pending", 2),  # 같은 날 재실행은 안 센다
-    (kept(BASE, BASE[:5], 2, "2026-12-02"), reldoc(LESS, day="2026-12-05"), "pending", 1),  # 날이 비면 처음부터
-    (kept(BASE, BASE[:5], 2), reldoc(BASE[1:], day="2026-12-02"), "pending", 1),            # 빠진 묶음이 다름
+    (kept(BASE, BASE[:5], 2, "2026-12-02"), reldoc(LESS, day="2026-12-05"), "removed", None),  # 날짜가 비어도 회차로 센다
+    (kept(BASE, BASE[:5], 2), reldoc(BASE[1:], day="2026-12-02"), "removed", None),         # 넷은 돌아오고 하나만 3회차
     (reldoc(BASE), reldoc(BASE[:9]), "held", None),                               # 급감
     (kept(BASE, BASE[9:], 2), reldoc(BASE[:9], day="2026-12-02"), "held", None),  # 급감은 반복해도 자동 반영 안 함
     (reldoc(BASE), reldoc(BASE[1:], mst="2", day="2026-12-02"), "pending", 1),    # 판본이 바뀌어도 보류
@@ -252,8 +253,16 @@ SWAPPED = LESS + [f"x{i}" for i in range(5)]
     (reldoc(BASE), reldoc(BASE[:9], mst="2"), "held", None),
 ])
 def test_decide_write(existing, new, verdict, count):
-    decision = sync_plan.decide_write(existing, new)
-    assert (decision.verdict, (decision.held or {}).get("count")) == (verdict, count)
+    decision = sync_plan.decide_write(existing, new, hold_removals=True)
+    assert (decision.verdict, max((r["count"] for r in decision.held or []), default=None)) == (verdict, count)
+
+
+def test_each_edge_is_counted_on_its_own():
+    existing = kept(BASE, ["e0"], 2)
+    decision = sync_plan.decide_write(existing, reldoc(BASE[2:], day="2026-12-02"), hold_removals=True)
+    assert (decision.verdict, decision.removed) == ("pending", 1)  # e0 은 3회차라 빠지고 e1 은 1회차
+    assert [(r["edge"], r["count"]) for r in decision.held] == [(sync_plan._record_key({"n": "e1"}), 1)]
+    assert sorted(e["n"] for e in decision.merged["edges"]) == sorted(BASE[1:])
 
 
 BRIEF = {"from": {"article": "116", "paragraph": None}, "to": {"key": "law:2:60"}, "via": ["thdCmp"], "line": ""}
@@ -269,21 +278,22 @@ DETAILED = {"from": {"article": "116", "paragraph": "1"}, "to": {"key": "law:2:6
 def test_decide_write_treats_filled_in_detail_as_the_same_edge(before, after, verdict):
     def document(edges):
         return doc.build_doc("delegation", {"key": "law:1", "doc_id": "1"}, {"mst": "1"}, edges, now="2026-12-01")
-    assert sync_plan.decide_write(document(before), document(after)).verdict == verdict
+    assert sync_plan.decide_write(document(before), document(after), hold_removals=True).verdict == verdict
 
 
 def test_pending_keeps_lost_edges_and_takes_additions():
-    decision = sync_plan.decide_write(reldoc(BASE), reldoc(SWAPPED, day="2026-12-02"))
+    decision = sync_plan.decide_write(reldoc(BASE), reldoc(SWAPPED, day="2026-12-02"), hold_removals=True)
     assert sorted(e["n"] for e in decision.merged["edges"]) == sorted(BASE + SWAPPED[len(LESS):])
     assert decision.merged["counts"]["edges"] == 25
-    assert decision.held == {"hash": reldoc(BASE[:5])["edges_hash"], "count": 1, "since": "2026-12-02",
-                             "last": "2026-12-02"}
+    assert sorted(r["edge"] for r in decision.held) == sorted(sync_plan._record_key({"n": n}) for n in BASE[:5])
+    assert {(r["count"], r["since"], r["last"]) for r in decision.held} == {(1, "2026-12-02", "2026-12-02")}
 
 
 def test_pending_does_not_duplicate_a_thinner_form_of_a_lost_edge():
     def document(edges):
         return doc.build_doc("delegation", {"key": "law:1", "doc_id": "1"}, {"mst": "1"}, edges, now="2026-12-01")
-    assert sync_plan.decide_write(document([DETAILED]), document([BRIEF])).merged["edges"] == [DETAILED]
+    decision = sync_plan.decide_write(document([DETAILED]), document([BRIEF]), hold_removals=True)
+    assert decision.merged["edges"] == [DETAILED]
 
 
 def test_dicts_inside_lists_may_be_filled_in():
@@ -292,7 +302,7 @@ def test_dicts_inside_lists_may_be_filled_in():
 
 
 def test_decide_write_force_writes_a_decrease():
-    assert sync_plan.decide_write(reldoc(BASE), reldoc(BASE[:2]), force=True).verdict == "write"
+    assert sync_plan.decide_write(reldoc(BASE), reldoc(BASE[:2]), hold_removals=True, force=True).verdict == "write"
 
 
 def partial_delegated():
@@ -336,7 +346,7 @@ def test_recheck_forgets_the_pending_removal_when_the_edges_come_back(patched, m
     on_day(monkeypatch, "2099-01-01", partial_delegated())
     run(db, recheck=True, hold_removals=True, **only)
     held = RelationStore(db).get("delegation:law:001872")
-    assert held["held"]["count"] == 1 and held["edges"] == before["edges"] and held["updated_at"] == before["updated_at"]
+    assert {r["count"] for r in held["held"]} == {1} and held["edges"] == before["edges"] and held["updated_at"] == before["updated_at"]
     on_day(monkeypatch, "2099-01-02", load("lsDelegated"))
     run(db, recheck=True, hold_removals=True, **only)
     assert "held" not in RelationStore(db).get("delegation:law:001872")
@@ -364,7 +374,7 @@ def test_recheck_writes_additions_while_a_removal_is_pending(patched, monkeypatc
     on_day(monkeypatch, "2099-01-01", load("lsDelegated"))
     summary = run(db, recheck=True, hold_removals=True, **only)
     after = store.get("delegation:law:001872")
-    assert gone in after["edges"] and missing in after["edges"] and after["held"]["count"] == 1
+    assert gone in after["edges"] and missing in after["edges"] and [r["count"] for r in after["held"]] == [1]
     assert summary.counts["delegation"]["updated"] == 1 and len(summary.pending_targets) == 1
 
 
@@ -413,7 +423,8 @@ def test_a_changed_field_keeps_only_the_new_copy_while_another_removal_is_pendin
     third = {**DETAILED, "from": {"article": "118", "paragraph": "1"}}
     changed = {**DETAILED, "line": "고친 원문"}
     decision = sync_plan.decide_write(document([DETAILED, other, third], "2026-12-01"),
-                                      document([changed, third], "2026-12-02"))
+                                      document([changed, third], "2026-12-02"),
+                                      hold_removals=True)
     assert decision.verdict == "pending"
     assert sorted(decision.merged["edges"], key=str) == sorted([changed, other, third], key=str)
 
@@ -426,7 +437,7 @@ def test_pending_across_a_version_change_writes_the_new_version_mark():
     new = reldoc(BASE[1:], mst="2", day="2026-12-02")
     assert store.write(new, old, apply=True, hold_removals=True).verdict == "pending"
     saved = db["law_relation"].docs[0]
-    assert saved["source"]["mst"] == "2" and saved["counts"]["edges"] == len(BASE) and saved["held"]["count"] == 1
+    assert saved["source"]["mst"] == "2" and saved["counts"]["edges"] == len(BASE) and [r["count"] for r in saved["held"]] == [1]
 
 
 def test_a_same_day_rerun_is_not_a_new_pending_removal(patched, monkeypatch):
@@ -499,30 +510,38 @@ def test_chart_shape_error_is_not_fetched_again(patched, monkeypatch):
     assert len(calls) == 1 and len(summary.failed_targets) == 2
 
 
-def test_a_day_that_cannot_be_computed_does_not_reset_the_removal_streak(patched, monkeypatch):
+def test_only_successful_checks_are_counted(patched, monkeypatch):
     db = make_db()
     only = dict(apply=True, owner_ids=["001872"], kinds=["delegation"], recheck=True, hold_removals=True)
     run(db, **only)
-    full = RelationStore(db).get("delegation:law:001872")["counts"]["edges"]
+
+    def counts():
+        return {r["count"] for r in RelationStore(db).get("delegation:law:001872")["held"]}
+
     on_day(monkeypatch, "2099-01-01", partial_delegated())
     run(db, **only)
-    on_day(monkeypatch, "2099-01-02", partial_delegated())
+    stored = json.dumps(db["law_relation"].docs, sort_keys=True)
     ok = fetch.fetch_hierarchy
+    on_day(monkeypatch, "2099-01-02", partial_delegated())
     monkeypatch.setattr(fetch, "fetch_hierarchy", lambda mst, get=None: (_ for _ in ()).throw(ConnectionError()))
     assert run(db, **only).failed_targets
-    assert RelationStore(db).get("delegation:law:001872")["held"]["count"] == 1
+    run(db, deadline=1, clock=lambda: 2, **only)                          # 시간 초과
+    run(db, maintenance=lambda: True, **only)                             # 점검
+    assert json.dumps(db["law_relation"].docs, sort_keys=True) == stored
     monkeypatch.setattr(fetch, "fetch_hierarchy", ok)
-    on_day(monkeypatch, "2099-01-03", partial_delegated())
-    run(db, **only)
-    assert RelationStore(db).get("delegation:law:001872")["held"]["count"] == 2
-    on_day(monkeypatch, "2099-01-04", partial_delegated())
-    assert run(db, **only).removed_targets
-    assert RelationStore(db).get("delegation:law:001872")["counts"]["edges"] < full
+    for _ in range(2):  # 여러 날이 비어도 이어 세고, 같은 날 재실행은 1번
+        on_day(monkeypatch, "2099-01-10", partial_delegated())
+        run(db, **only)
+        assert counts() == {2}
+    on_day(monkeypatch, "2099-01-20", partial_delegated())
+    summary = run(db, **only)
+    assert summary.removed_targets and summary.pending_targets == []
+    assert "held" not in RelationStore(db).get("delegation:law:001872")
 
 
 def test_a_sharp_drop_leaves_the_stored_document_and_its_hold(patched):
     db = FakeDB()
-    old = {**reldoc(BASE), "held": {"hash": "x", "count": 2, "since": "2026-11-30", "last": "2026-12-01"}}
+    old = kept(BASE, BASE[:1], 2)
     db["law_relation"].docs.append(old)
     decision = RelationStore(db).write(reldoc(BASE[:1], day="2026-12-02"), old, apply=True, hold_removals=True)
     assert decision.verdict == "held" and db["law_relation"].docs == [old]

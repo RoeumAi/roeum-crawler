@@ -138,7 +138,7 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
              recheck: bool = False, resume: bool = False, hold_removals: bool = False) -> Summary:
     """`recheck` 는 판본이 그대로여도 다시 계산한다. 쓸지는 `sync_plan.decide_write` 가 정한다(`force` 와 다름).
 
-    `hold_removals` 는 빠진 간선을 3일 확인한 뒤에 뺀다. **일일 단계만** 켜고, 수동 실행은 바로 반영한다(급감 보류는 둘 다).
+    `hold_removals` 는 빠진 간선을 3번의 검사 회차에서 확인한 뒤에 뺀다. **일일 단계만** 켜고, 수동 실행은 바로 반영한다(급감 보류는 둘 다).
 
     `resume` 은 지난 실행이 마친 주인 다음부터 돈다. 시간 상한에 걸려도 늘 같은 뒤쪽 주인만 빠지지 않게 일일 단계가 쓴다.
 
@@ -189,7 +189,7 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
         base = strip_abbreviation(owner.name)[: -len("시행령")].strip()
         return by_id.get(db_names.resolve(base) or "")
 
-    # 다시 계산할지를 먼저 정한다. 이름은 계산할 주인의 것만 읽는다.
+    # 다시 계산할지를 먼저 정한다. 계산할 것이 하나라도 있으면 범위 안 위임 주인의 상위 법 이름을 모두 읽는다.
     states: Dict[tuple, tuple] = {}  # (법령ID, 종류) → (depends_on, 저장 문서, 다시 계산할지)
     for owner in owners:
         if owner_ids and owner.law_id not in owner_ids:
@@ -201,7 +201,7 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
             existing = store.get(doc.doc_id(kind, owner.key))
             todo = force or recheck or needs_rebuild(existing, owner.mst, depends_on, owner.doc_id)
             states[owner.law_id, kind] = (depends_on, existing, todo)
-    delegating = [o for o in owners if states.get((o.law_id, "delegation"), (None, None, False))[2]]
+    delegating = [o for o in owners if (o.law_id, "delegation") in states]  # 범위가 같으면 이름도 같게
     names_loaded: List[bool] = []
     unnamed: set = set()  # 체계도를 받지 못한 상위 법 MST — 그 법을 쓰는 주인만 건너뛴다
 
@@ -224,11 +224,6 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
         names_loaded.append(True)
         return True
 
-    def fail(target: str, existing: Optional[dict]) -> None:
-        summary.failed_targets.append(target)
-        if apply and hold_removals:
-            store.keep_streak(existing, doc.now_iso()[:10])
-
     if resume:
         owners = _after(owners, store.cursor())
     done = None
@@ -250,14 +245,14 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                     break
                 law = parent_law(owner)
                 if law and law.mst in unnamed:
-                    fail(target, existing)
+                    summary.failed_targets.append(target)
                     continue
             try:
                 new_doc = _build(database, kind, owner, depends_on, resolver, parent_law(owner), call, chart, summary)
                 decision = store.write(new_doc, existing, apply=apply, force=force, hold_removals=hold_removals)
             except Exception as exc:  # noqa: BLE001 - 그 주인만 건너뛰고 옛 문서를 유지한다
                 logger.warning("관계 계산 실패 %s: %s: %s", target, type(exc).__name__, exc)
-                fail(target, existing)
+                summary.failed_targets.append(target)
                 continue
             verdict = decision.verdict
             written = decision.merged if verdict == "pending" else new_doc  # 실제로 남는(남길) 간선
@@ -268,13 +263,17 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 logger.warning("간선이 급감해 저장 보류: %s", change)
                 summary.held_targets.append(target)
                 continue
+            if decision.removed:
+                logger.warning("이어 빠진 간선 %d개 삭제 반영: %s", decision.removed, change)
+                summary.removed_targets.append(target)
             if verdict == "pending":
                 summary.pending_targets.append(target)
-                if decision.held["count"] == 1 and decision.held != existing.get("held"):  # 같은 날 재실행은 새 보류가 아니다
+                known = {record["edge"] for record in existing.get("held") or []}
+                if any(record["edge"] not in known for record in decision.held):  # 같은 날 재실행은 새 보류가 아니다
                     logger.warning("저장된 간선 일부가 빠져 삭제를 보류: %s", change)
                     summary.new_pending_targets.append(target)
                 else:
-                    logger.info("간선 삭제 확인 중(%d회): %s", decision.held["count"], change)
+                    logger.info("간선 삭제 확인 중(%d개): %s", len(decision.held), change)
                 if written["edges_hash"] == existing.get("edges_hash") and same_version(existing, written):
                     summary.counts[kind]["unchanged"] += 1
                     continue
@@ -282,10 +281,7 @@ def run_sync(database, *, apply: bool, kinds: Optional[List[str]] = None, scope:
                 summary.counts[kind]["unchanged"] += 1
                 continue
             summary.counts[kind]["updated"] += 1
-            if verdict == "removed":
-                logger.warning("같은 간선이 이어 빠져 삭제 반영: %s", change)
-                summary.removed_targets.append(target)
-            elif same_version(existing, written):
+            if not decision.removed and same_version(existing, written):
                 logger.info("판본은 같은데 간선이 달라 다시 씀: %s", change)
                 summary.changed_same_version.append(change)
         if summary.stopped_early:

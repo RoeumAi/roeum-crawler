@@ -1,11 +1,10 @@
-
-from scripts.core.relations.sync import Summary
 import json
 
 import pytest
 
 from scripts.core import config
 from scripts.core.relations import daily
+from scripts.core.relations.sync import Summary
 from scripts.notify import daily_summary
 
 

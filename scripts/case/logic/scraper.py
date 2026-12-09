@@ -207,10 +207,10 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
 
         verdict = screen_keyword_hit(keyword_hit, chunks)
         if verdict and verdict.excluded:
-            # 걸러진 판례는 case 에 저장하지 않고 가벼운 기록만 남겨 다음 날 새 건으로 다시 받지 않게 한다.
+            # 걸러진(제외·검토 대기) 판례는 case 에 저장하지 않고 가벼운 기록만 남겨 다음 날 새 건으로 다시 받지 않게 한다.
             if save_to_db and not screened_out.save(doc_id, url, keyword_hit, verdict):
                 return {"doc_id": doc_id, "status": "failed", "error": "screened-out record save failed"}
-            logger.info(f"🚫 {doc_id}: 거르기 제외({verdict.reason}, 점수 {verdict.score}/{verdict.threshold})")
+            logger.info(f"🚫 {doc_id}: 거르기 {'검토 대기' if verdict.review else '제외'}({verdict.reason}, 점수 {verdict.score}/{verdict.threshold})")
             return {"doc_id": doc_id, "status": "success", "action": "no_change"}
 
         if save_to_db:
@@ -312,7 +312,11 @@ def screen_keyword_hit(keyword_hit: dict | None, chunks: list) -> "screening.Ver
         return None  # 본문을 못 읽은 건은 기존 재시도 경로로 저장한다(영구 제외로 남기지 않는다)
     text = case_full_text(chunks)
     verdicts = [screening.screen(s["rule"], text, s.get("phrase") or "") for s in screens]
-    return next((v for v in verdicts if not v.excluded), max(verdicts, key=lambda v: v.score / max(v.threshold, 1)))
+    for status in (screening.KEEP, screening.REVIEW):  # 저장 > 검토 대기 > 제외 순으로 좋은 판정을 쓴다
+        found = next((v for v in verdicts if v.status == status), None)
+        if found:
+            return found
+    return max(verdicts, key=lambda v: v.score / max(v.threshold, 1))
 
 def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict) -> tuple[dict, dict]:
     """키워드 보강분의 (모든 행 metadata, save_section_chunks 추가 인자): 출처 칸과 500자 미만 검색 제외."""

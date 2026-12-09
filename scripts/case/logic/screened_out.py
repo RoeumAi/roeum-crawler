@@ -42,3 +42,13 @@ def save(doc_id: str, url: str, keyword_hit: dict, verdict, db=None, now=None) -
     except Exception as exc:  # noqa: BLE001
         logger.error("거르기 제외 기록 저장 실패(%s): %s", doc_id, exc)
         return False
+
+
+def manual_verdict(doc_id: str, db=None):
+    """사람이 남긴 결정('in'|'out'). 없거나 읽지 못하면 None(자동 판정을 따른다)."""
+    try:
+        rec = _coll(db).find_one({"doc_id": str(doc_id)}, {"manual_verdict": 1})
+        return (rec or {}).get("manual_verdict")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("사람 결정 읽기 실패(%s): %s", doc_id, type(exc).__name__)
+        return None

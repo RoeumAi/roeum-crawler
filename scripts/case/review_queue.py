@@ -6,7 +6,9 @@ verdict='review' 로 보관한다(예은 님이 직접 고른다). 이 도구는
   list                    검토 대기 목록을 md 표로 출력(조회만, 법제처 상세 API 를 읽는다)
   migrate [--apply]       규칙 판 1 기록을 2 로 옮긴다: B 규칙 1~2회 제외 기록 → 검토 대기(본문 없이 점수로 판단),
                           A 규칙 제외 기록 → 새 당사자 조건으로 상세 페이지를 다시 읽어 재판정(통과하면 case 에 저장)
-  admit --ids ID [ID ...] [--apply]  고른 판례를 case 에 저장하고 기록을 'in' 로 바꾼다(기록이 없는 판례도 가능)
+  admit --ids ID [ID ...] [--apply]  고른 판례를 case 에 저장하고 사람 결정 manual_verdict='in' 을 남긴다(기록이 없는 판례도 가능)
+  reject --ids ID [ID ...] [--apply] 검토 대기 중인 판례를 '넣지 않음'(manual_verdict='out')으로 닫는다
+  사람 결정은 규칙 판(RULES_VERSION)·재수집과 무관하게 자동 판정보다 우선한다.
 
 기본은 미리 보기다. 운영 DB 에는 --apply 를 줄 때만 쓴다.
 """
@@ -51,7 +53,7 @@ def migration_plan(records: list) -> dict:
     """
     plan = {"to_review": [], "rejudge": [], "unchanged": 0}
     for rec in records:
-        if rec.get("verdict") or int(rec.get("rules_version") or 1) >= screening.RULES_VERSION:
+        if rec.get("manual_verdict") or rec.get("verdict") or int(rec.get("rules_version") or 1) >= screening.RULES_VERSION:
             plan["unchanged"] += 1
             continue
         rules = {s["rule"] for s in screens_of(rec)} | {rec.get("rule")}
@@ -84,6 +86,24 @@ def set_verdict(doc_id: str, verdict: str, db=None, now=None, **extra) -> None:
     _coll(db).update_one({"doc_id": str(doc_id)},
                          {"$set": {**extra, "verdict": verdict, "rules_version": screening.RULES_VERSION,
                                    "verdict_at": (now or datetime.now(screened_out.KST)).isoformat(timespec="seconds")}})
+
+
+def set_manual(doc_id: str, verdict: str, db=None, now=None) -> bool:
+    """사람의 결정(manual_verdict 'in'|'out')을 판 번호와 무관한 칸에 남긴다. 기록이 없으면 만든다. 실패하면 False(삼키지 않고 호출자가 모은다)."""
+    try:
+        _coll(db).update_one({"doc_id": str(doc_id)},
+                             {"$set": {"doc_id": str(doc_id), "manual_verdict": verdict, "verdict": verdict,
+                                       "manual_at": (now or datetime.now(screened_out.KST)).isoformat(timespec="seconds")}},
+                             upsert=True)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.error("사람 결정 기록 실패(%s): %s", doc_id, type(exc).__name__)
+        return False
+
+
+def effective_verdict(rec: dict) -> str | None:
+    """사람의 결정이 있으면 그것이, 없으면 자동 판정(verdict)이 우선이다."""
+    return rec.get("manual_verdict") or rec.get("verdict")
 
 
 def migrate_to_review(plan: dict, db=None) -> int:
@@ -145,22 +165,30 @@ async def rejudge(records: list, scrape, db=None, provider=provider_from_api) ->
 
 
 async def add_cases(doc_ids: list, scrape, db=None, provider=provider_from_api) -> dict:
-    """고른 판례를 거르기 없이 case 에 저장하고, 보관 기록이 있으면 'in' 로 바꾼다. case 에 이미 있으면 건너뛴다."""
-    out = {"added": [], "skipped": [], "failed": []}
+    """고른 판례를 거르기 없이 case 에 저장하고 사람의 결정(manual_verdict='in')을 남긴다. case 에 이미 있으면 건너뛰되 결정은 남긴다."""
+    out = {"added": [], "skipped": [], "failed": [], "record_failed": []}
     for doc_id in doc_ids:
         rec = _coll(db).find_one({"doc_id": str(doc_id)}) or {"doc_id": str(doc_id)}
         if _in_case(doc_id, db):
-            if rec.get("verdict") == REVIEW or rec.get("rule"):  # 보관 기록이 있으면 검토 대기에서 빠지게 한다
-                set_verdict(doc_id, ADDED, db)
-            out["skipped"].append(doc_id)
+            (out["skipped"] if set_manual(doc_id, ADDED, db) else out["record_failed"]).append(doc_id)
             continue
         res = await scrape(_hit(rec, [], provider(doc_id), manual=True))
         if (res or {}).get("status") == "failed":
             out["failed"].append(doc_id)
             continue
-        if rec.get("keyword") is not None or rec.get("verdict") or rec.get("rule"):
-            set_verdict(doc_id, ADDED, db)
-        out["added"].append(doc_id)
+        (out["added"] if set_manual(doc_id, ADDED, db) else out["record_failed"]).append(doc_id)
+    return out
+
+
+def reject_cases(doc_ids: list, db=None) -> dict:
+    """검토 대기 중인 판례만 '넣지 않음'(manual_verdict='out')으로 닫는다. 그 밖의 ID 는 건너뛰고 알린다."""
+    out = {"rejected": [], "skipped": [], "record_failed": []}
+    for doc_id in doc_ids:
+        rec = _coll(db).find_one({"doc_id": str(doc_id)}) or {}
+        if effective_verdict(rec) != REVIEW:
+            out["skipped"].append(doc_id)
+        else:
+            (out["rejected"] if set_manual(doc_id, "out", db) else out["record_failed"]).append(doc_id)
     return out
 
 

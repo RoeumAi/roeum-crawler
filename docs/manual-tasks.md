@@ -62,7 +62,7 @@ python3 manual.py <작업> [인자...]    # 실행
 |---|---|---|
 | `pdf-ingest` | 기본=쓰기 | PDF 디렉터리(`--pdf-dir` 또는 환경변수 `PDF_DB_DIR`, 하위 `판례`·`행정해석`·`결정례`)의 PDF를 chat_generation으로 파싱해 넣는다. `--type 판례 --dry-run`으로 먼저 확인 |
 | `pdf-reparse` | 기본=미리보기 | 이미 넣은 PDF 문서를 지금 파서로 다시 파싱(아래 "PDF 다시 파싱") |
-| `scope:review` | 기본=미리보기 | 수집 범위 '검토 대기' 보관함 공용 도구(판정 값 in·review·out). 판례는 `--collection case`(`case_screened_out`): `list` 목록 md 표, `migrate` 규칙 판 1 기록 → 2(B 1~2회 제외 → 검토 대기, A 제외 → 새 당사자 조건 재판정), `admit --ids 167717 …` 예은 님이 고른 판례를 case 에 저장(기록은 in). 쓰기는 `--apply` |
+| `scope:review` | 기본=미리보기 | 수집 범위 '검토 대기' 보관함 공용 도구(판정 값 in·review·out). 판례는 `--collection case`(`case_screened_out`): `list` 목록 md 표, `migrate` 규칙 판 1 기록 → 2(B 1~2회 제외 → 검토 대기, A 제외 → 새 당사자 조건 재판정), `admit --ids 167717 …` 예은 님이 고른 판례를 case 에 저장(사람 결정 `manual_verdict='in'`, 규칙 판·재수집에도 유지), `reject --ids …` 검토 대기 판례를 '넣지 않음'(`manual_verdict='out'`)으로 닫기. 쓰기는 `--apply` |
 | `move:adrule-history` | 기본=미리보기 | 고시 연혁 `adrule_history` 를 `adrule` 옛 판본 행으로 옮긴다(아래 "고시 연혁 옮기기") |
 | `import:adrule-history` | 기본=미리보기 | 행정규칙 과거 버전을 `adrule` 옛 판본 행으로 넣는다(아래 "행정규칙 과거 버전") |
 | `import:law-history` | 기본=미리보기 | 핵심 법령 18건의 과거 시행본(행위시법)을 `law` 옛 판본 행으로 넣는다(아래 "법령 과거 시행본", 설계 `docs/law-history-backfill.md`) |

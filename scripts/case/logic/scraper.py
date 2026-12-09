@@ -210,6 +210,10 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
             save_to_file({"doc_id": doc_id, "title": doc_title, "subtitle": doc_subtitle, "source_url": url}, doc_filename)
 
         verdict = screen_keyword_hit(keyword_hit, chunks)
+        if verdict and verdict.excluded and save_to_db and screened_out.manual_verdict(doc_id) == "in":
+            # 사람이 넣기로 한 판례(scope:review admit)는 재수집·규칙 판 변경에도 자동 거르기로 다시 빠지지 않는다.
+            logger.info(f"✋ {doc_id}: 사람 결정(in)이 있어 자동 거르기를 건너뜁니다")
+            verdict = None
         if verdict and verdict.excluded:
             # 걸러진(제외·검토 대기) 판례는 case 에 저장하지 않고 가벼운 기록만 남겨 다음 날 새 건으로 다시 받지 않게 한다.
             if save_to_db and not screened_out.save(doc_id, url, keyword_hit, verdict):

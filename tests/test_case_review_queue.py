@@ -71,10 +71,13 @@ class AddTest(unittest.TestCase):
             seen.append(hit)
             return {"status": "success", "action": "insert"}
         out = asyncio.run(rq.add_cases(["167717", "999"], scrape, db, provider=NO_PROVIDER))
-        self.assertEqual(out, {"added": ["167717", "999"], "skipped": [], "failed": []})
+        self.assertEqual(out, {"added": ["167717", "999"], "skipped": [], "failed": [], "record_failed": []})
         self.assertTrue(all(h["screens"] == [] and h["require_body"] for h in seen))
         self.assertEqual(db[screened_out.COLLECTION].docs[0]["verdict"], "in")
-        self.assertEqual(len(db[screened_out.COLLECTION].docs), 1)  # 기록 없던 999 는 기록을 새로 만들지 않는다
+        by = {d["doc_id"]: d for d in db[screened_out.COLLECTION].docs}
+        self.assertEqual(by["167717"]["manual_verdict"], "in")
+        self.assertEqual(by["999"]["manual_verdict"], "in")  # 기록 없던 판례도 사람 결정은 남긴다
+        self.assertTrue(by["999"]["manual_at"].endswith("+09:00"))
 
     def test_failed_scrape_leaves_the_record_and_is_reported(self):
         db = FakeDB()
@@ -85,6 +88,7 @@ class AddTest(unittest.TestCase):
         out = asyncio.run(rq.add_cases(["1"], scrape, db, provider=NO_PROVIDER))
         self.assertEqual((out["added"], out["failed"]), ([], ["1"]))
         self.assertEqual(db[screened_out.COLLECTION].docs[0]["verdict"], "review")
+        self.assertNotIn("manual_verdict", db[screened_out.COLLECTION].docs[0])
 
     def test_ids_already_in_case_are_skipped(self):
         db = FakeDB()
@@ -97,7 +101,7 @@ class AddTest(unittest.TestCase):
             return {"status": "success"}
         out = asyncio.run(rq.add_cases(["5"], scrape, db, provider=NO_PROVIDER))
         self.assertEqual((out["skipped"], out["added"], calls), (["5"], [], []))
-        self.assertEqual(db[screened_out.COLLECTION].docs[0]["verdict"], "in")  # 건너뛰어도 검토 대기에서는 빠진다
+        self.assertEqual(db[screened_out.COLLECTION].docs[0]["manual_verdict"], "in")  # 건너뛰어도 검토 대기에서는 빠진다
 
     def test_inactive_or_incomplete_rows_do_not_count_as_already_saved(self):
         db = FakeDB()
@@ -141,6 +145,44 @@ class AddTest(unittest.TestCase):
         db["case"].docs.append({"doc_id": "9", "metadata": {}})
         out = asyncio.run(rq.add_cases(["9"], None, db, provider=NO_PROVIDER))
         self.assertEqual(out["skipped"], ["9"])
+
+
+class ManualDecisionTest(unittest.TestCase):
+    def test_manual_decision_wins_over_the_automatic_verdict_and_survives_a_new_rules_version(self):
+        self.assertEqual(rq.effective_verdict({"verdict": "out", "manual_verdict": "in"}), "in")
+        self.assertEqual(rq.effective_verdict({"verdict": "review"}), "review")
+        old = rec("1", "B", 2, manual_verdict="in")  # 판 1 기록이어도 사람 결정이 있으면 이전 대상이 아니다
+        self.assertEqual(rq.migration_plan([old]), {"to_review": [], "rejudge": [], "unchanged": 1})
+
+    def test_reject_closes_only_records_still_in_review(self):
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.extend([rec("1", "B", 2, verdict="review", rules_version=2),
+                                                 rec("2", "B", 0, verdict="out", rules_version=2),
+                                                 rec("3", "B", 2, verdict="review", rules_version=2, manual_verdict="in")])
+        out = rq.reject_cases(["1", "2", "3", "4"], db)
+        self.assertEqual((out["rejected"], out["skipped"]), (["1"], ["2", "3", "4"]))
+        d = db[screened_out.COLLECTION].docs
+        self.assertEqual((d[0]["manual_verdict"], d[1].get("manual_verdict"), d[2]["manual_verdict"]), ("out", None, "in"))
+
+    def test_record_write_failure_is_reported_and_makes_the_exit_code_1(self):
+        from unittest.mock import patch
+        from scripts.tools import scope_review
+        db = FakeDB()
+        db[screened_out.COLLECTION].fail_update = lambda doc: True
+        self.assertEqual(rq.reject_cases(["1"], db)["skipped"], ["1"])  # 기록 없음 → 대상 아님
+        db[screened_out.COLLECTION].docs.append(rec("1", "B", 2, verdict="review", rules_version=2))
+        self.assertEqual(rq.reject_cases(["1"], db)["record_failed"], ["1"])
+        with patch.object(rq, "reject_cases", lambda ids: {"rejected": [], "skipped": [], "record_failed": ["1"]}):
+            self.assertEqual(scope_review.main(["reject", "--ids", "1", "--collection", "case", "--apply"]), 1)
+
+    def test_automatic_screening_does_not_drop_a_case_the_person_admitted(self):
+        from tests.test_case_screening import page, run, URL, body
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.append(rec("900", "B", 2, manual_verdict="in", verdict="in"))
+        hit = {"url": URL, "name": "x", "acquisition_query": "q", "data_provider": "대법원",
+               "screens": [{"rule": "B", "phrase": "영업비밀"}]}
+        result, db = run(page(body=body("피고인 갑", extra="가" * 600)), db=db, url=hit)
+        self.assertTrue(db["case"].docs)  # 노동 단어 0회라 자동 판정은 제외지만 사람 결정이 우선
 
 
 class RejudgeTest(unittest.TestCase):
@@ -191,7 +233,7 @@ class ExitCodeTest(unittest.TestCase):
             yield None
 
         async def add(ids, scrape):
-            return {"added": [], "skipped": [], "failed": ["1"]}
+            return {"added": [], "skipped": [], "failed": ["1"], "record_failed": []}
         with patch.object(rq, "scraper", fake_scraper), patch.object(rq, "add_cases", add):
             self.assertEqual(scope_review.main(["admit", "--ids", "1", "--collection", "case", "--apply"]), 1)
 

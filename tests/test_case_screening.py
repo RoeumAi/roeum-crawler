@@ -39,7 +39,7 @@ class PartyRuleTest(unittest.TestCase):
             self.assertFalse(screening.screen("A", f"【원고】 갑 【피고】 {party} 【주문】 기각").excluded, party)
 
     def test_other_ministries_and_pension_offices_stay_excluded(self):
-        for party in ("총무처장관", "공무원연금관리공단", "노동부장관", "보건복지부장관"):
+        for party in ("지방고용노동청장", "서울지방고용노동청", "총무처장관", "공무원연금관리공단", "노동부장관", "보건복지부장관"):
             self.assertTrue(screening.screen("A", f"【원고】 갑 【피고】 {party} 【주문】 기각").excluded, party)
 
     def test_without_an_order_only_the_first_1000_chars_count(self):

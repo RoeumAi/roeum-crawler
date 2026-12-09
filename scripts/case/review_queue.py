@@ -14,9 +14,11 @@ import contextlib
 import logging
 import re
 import tempfile
+import time
 import sys
 from datetime import datetime
 
+from scripts.case.logic.list_scraper import KEYWORD_PAUSE_SECONDS
 from scripts.case.logic import keywords, screened_out, screening
 
 logger = logging.getLogger(__name__)
@@ -90,30 +92,46 @@ def migrate_to_review(plan: dict, db=None) -> int:
     return len(plan["to_review"])
 
 
-def _hit(rec: dict, screens: list) -> dict:
-    return {"url": rec.get("source_url") or DETAIL_URL.format(rec["doc_id"]),
-            "acquisition_query": rec.get("acquisition_query") or "manual:scope-review",
-            "data_provider": rec.get("data_provider") or "대법원", "screens": screens, "require_body": True,
-            "acquisition_source": MANUAL_SOURCE}
+def _hit(rec: dict, screens: list, provider: str = "", manual: bool = False) -> dict:
+    """provider: 상세 API 데이터출처명(없으면 비움). manual: 사람이 고른 admit 만 True(출처 표식을 붙인다)."""
+    hit = {"url": rec.get("source_url") or DETAIL_URL.format(rec["doc_id"]),
+           "acquisition_query": rec.get("acquisition_query") or "manual:scope-review",
+           "data_provider": provider or rec.get("data_provider") or "", "screens": screens, "require_body": True}
+    if manual:
+        hit["acquisition_source"] = MANUAL_SOURCE
+    return hit
+
+
+def provider_from_api(doc_id: str, service=None) -> str:
+    """법제처 상세 API 의 데이터출처명. 못 읽으면 빈 값."""
+    if service is None:
+        from scripts.core.lawgokr_openapi import service as service
+    try:
+        body = service("prec", ID=str(doc_id))
+        return str((body.get("PrecService", body)).get("데이터출처명") or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("데이터출처명 조회 실패(%s): %s", doc_id, type(exc).__name__)
+        return ""
 
 
 def _in_case(doc_id: str, db=None) -> bool:
+    """활성(is_active 칸이 없는 옛 행 포함)이고 저장이 끝난 행이 있을 때만 '이미 있음'(옛 판본·저장 미완료 행은 다시 받는다)."""
     if db is None:
         from scripts.core.database.mongo_client import get_mongo_db
         db = get_mongo_db()
-    """활성이고 저장이 끝난 행이 있을 때만 '이미 있음'(옛 판본·저장 미완료 행은 다시 받는다)."""
-    return db["case"].find_one({"doc_id": str(doc_id), "metadata.is_active": True,
+    return db["case"].find_one({"doc_id": str(doc_id), "metadata.is_active": {"$ne": False},
                                 "metadata.save_incomplete": {"$ne": True}}) is not None
 
 
-async def rejudge(records: list, scrape, db=None) -> dict:
+async def rejudge(records: list, scrape, db=None, provider=provider_from_api) -> dict:
     """기록의 검색어 규칙(A·B·phrase)을 실제 수집 경로로 다시 판정한다. 본문을 못 읽으면 실패로 모은다(저장 안 함).
 
     통과하면 case 에 저장되고 기록은 'in', 아니면 기록이 새 판(review|out)으로 덮인다.
     """
     out = {"kept": [], "review": [], "out": [], "failed": []}
     for rec in records:
-        res = await scrape(_hit(rec, screens_of(rec) or [{"rule": rec.get("rule"), "phrase": rec.get("keyword") or ""}]))
+        res = await scrape(_hit(rec, screens_of(rec) or [{"rule": rec.get("rule"), "phrase": rec.get("keyword") or ""}],
+                                provider(rec["doc_id"])))
         if (res or {}).get("status") == "failed":
             out["failed"].append(rec["doc_id"])
             continue
@@ -126,7 +144,7 @@ async def rejudge(records: list, scrape, db=None) -> dict:
     return out
 
 
-async def add_cases(doc_ids: list, scrape, db=None) -> dict:
+async def add_cases(doc_ids: list, scrape, db=None, provider=provider_from_api) -> dict:
     """고른 판례를 거르기 없이 case 에 저장하고, 보관 기록이 있으면 'in' 로 바꾼다. case 에 이미 있으면 건너뛴다."""
     out = {"added": [], "skipped": [], "failed": []}
     for doc_id in doc_ids:
@@ -136,7 +154,7 @@ async def add_cases(doc_ids: list, scrape, db=None) -> dict:
                 set_verdict(doc_id, ADDED, db)
             out["skipped"].append(doc_id)
             continue
-        res = await scrape(_hit(rec, []))
+        res = await scrape(_hit(rec, [], provider(doc_id), manual=True))
         if (res or {}).get("status") == "failed":
             out["failed"].append(doc_id)
             continue
@@ -146,12 +164,14 @@ async def add_cases(doc_ids: list, scrape, db=None) -> dict:
     return out
 
 
-def fetch_review_rows(records: list, service=None) -> list:
+def fetch_review_rows(records: list, service=None, pause_seconds: float = KEYWORD_PAUSE_SECONDS, sleep=time.sleep) -> list:
     """법제처 판례 상세 API 로 사건번호·사건명·법원·선고일을 채운다."""
     if service is None:
         from scripts.core.lawgokr_openapi import service as service
     rows = []
-    for rec in records:
+    for index, rec in enumerate(records):
+        if index and pause_seconds:
+            sleep(pause_seconds)  # 목록 검색과 같은 요청 간격
         try:
             body = service("prec", ID=rec["doc_id"])
             body = body.get("PrecService", body)

@@ -21,9 +21,10 @@ RULE_PHRASE = "phrase"
 
 RULES_VERSION = 2
 
-PARTY_ORGS = ("근로복지공단", "노동청", "노동사무소")
+PARTY_ORGS = ("근로복지공단", "노동사무소")
 # 1980년대 산재 사건의 피고는 '노동부 태백지방사무소장'처럼 적혀 있다(노동청·노동사무소 글자가 없다).
-PARTY_ORG_PATTERN = re.compile(r"노동부\s*\S{0,6}지방\s*사무소")
+# 노동청은 옛 노동청만 — 지방고용노동청(현행)은 근로복지공단 소송 당사자가 아니다.
+PARTY_ORG_PATTERN = re.compile(r"(?<!고용)노동청|노동부\s*\S{0,6}지방\s*사무소")
 FALLBACK_HEAD_CHARS = 1000
 LABOR_WORDS = ("근로자", "근로계약", "취업규칙", "입사", "퇴사", "퇴직", "재직", "인사팀", "인사부", "인사담당")
 LABOR_WORDS_MIN_TOTAL = 3

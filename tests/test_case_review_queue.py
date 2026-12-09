@@ -1,10 +1,14 @@
 """판례 검토 대기 보관함 도구(roeum-work#82): 이전 계획·목록 표·저장."""
 import asyncio
+import re
 import unittest
 
 from scripts.case import review_queue as rq
 from scripts.case.logic import screened_out
 from tests.fakes import FakeDB
+
+
+NO_PROVIDER = lambda _id: ""
 
 
 def rec(doc_id, rule, score, **kw):
@@ -53,7 +57,7 @@ class TableTest(unittest.TestCase):
             if p["ID"] == "2":
                 raise RuntimeError("x")
             return {"PrecService": {"사건번호": "2012노170", "사건명": "n", "법원명": "c", "선고일자": "20120518"}}
-        rows = rq.fetch_review_rows([rec("1", "B", 2), rec("2", "B", 1)], service=service)
+        rows = rq.fetch_review_rows([rec("1", "B", 2), rec("2", "B", 1)], service=service, pause_seconds=0)
         self.assertEqual((rows[0]["case_no"], rows[0]["date"], rows[1]["case_no"]), ("2012노170", "2012-05-18", "조회 실패"))
 
 
@@ -66,7 +70,7 @@ class AddTest(unittest.TestCase):
         async def scrape(hit):
             seen.append(hit)
             return {"status": "success", "action": "insert"}
-        out = asyncio.run(rq.add_cases(["167717", "999"], scrape, db))
+        out = asyncio.run(rq.add_cases(["167717", "999"], scrape, db, provider=NO_PROVIDER))
         self.assertEqual(out, {"added": ["167717", "999"], "skipped": [], "failed": []})
         self.assertTrue(all(h["screens"] == [] and h["require_body"] for h in seen))
         self.assertEqual(db[screened_out.COLLECTION].docs[0]["verdict"], "in")
@@ -78,7 +82,7 @@ class AddTest(unittest.TestCase):
 
         async def scrape(hit):
             return {"status": "failed"}
-        out = asyncio.run(rq.add_cases(["1"], scrape, db))
+        out = asyncio.run(rq.add_cases(["1"], scrape, db, provider=NO_PROVIDER))
         self.assertEqual((out["added"], out["failed"]), ([], ["1"]))
         self.assertEqual(db[screened_out.COLLECTION].docs[0]["verdict"], "review")
 
@@ -91,7 +95,7 @@ class AddTest(unittest.TestCase):
         async def scrape(hit):
             calls.append(hit)
             return {"status": "success"}
-        out = asyncio.run(rq.add_cases(["5"], scrape, db))
+        out = asyncio.run(rq.add_cases(["5"], scrape, db, provider=NO_PROVIDER))
         self.assertEqual((out["skipped"], out["added"], calls), (["5"], [], []))
         self.assertEqual(db[screened_out.COLLECTION].docs[0]["verdict"], "in")  # 건너뛰어도 검토 대기에서는 빠진다
 
@@ -102,7 +106,7 @@ class AddTest(unittest.TestCase):
 
         async def scrape(hit):
             return {"status": "success"}
-        out = asyncio.run(rq.add_cases(["6", "7"], scrape, db))
+        out = asyncio.run(rq.add_cases(["6", "7"], scrape, db, provider=NO_PROVIDER))
         self.assertEqual((out["added"], out["skipped"]), (["6", "7"], []))
 
     def test_manual_saves_carry_their_own_source_marker(self):
@@ -111,8 +115,32 @@ class AddTest(unittest.TestCase):
         async def scrape(hit):
             seen.append(hit)
             return {"status": "success"}
-        asyncio.run(rq.add_cases(["8"], scrape, FakeDB()))
-        self.assertEqual(seen[0]["acquisition_source"], "manual_review")
+        asyncio.run(rq.add_cases(["8"], scrape, FakeDB(), provider=lambda _id: "대법원"))
+        self.assertEqual((seen[0]["acquisition_source"], seen[0]["data_provider"]), ("manual_review", "대법원"))
+
+    def test_rejudge_hits_have_no_manual_marker_and_empty_provider_stays_empty(self):
+        seen = []
+
+        async def scrape(hit):
+            seen.append(hit)
+            return {"status": "failed"}
+        asyncio.run(rq.rejudge([rec("1", "A", 0, keyword="요양")], scrape, FakeDB(), provider=NO_PROVIDER))
+        self.assertNotIn("acquisition_source", seen[0])
+        self.assertEqual(seen[0]["data_provider"], "")
+
+    def test_provider_comes_from_the_detail_api_or_stays_empty(self):
+        self.assertEqual(rq.provider_from_api("1", service=lambda t, **p: {"PrecService": {"데이터출처명": "대법원"}}), "대법원")
+        self.assertEqual(rq.provider_from_api("1", service=lambda t, **p: {"PrecService": {}}), "")
+
+        def boom(t, **p):
+            raise RuntimeError("x")
+        self.assertEqual(rq.provider_from_api("1", service=boom), "")
+
+    def test_old_case_rows_without_is_active_count_as_already_saved(self):
+        db = FakeDB()
+        db["case"].docs.append({"doc_id": "9", "metadata": {}})
+        out = asyncio.run(rq.add_cases(["9"], None, db, provider=NO_PROVIDER))
+        self.assertEqual(out["skipped"], ["9"])
 
 
 class RejudgeTest(unittest.TestCase):
@@ -128,7 +156,7 @@ class RejudgeTest(unittest.TestCase):
             if i == "3":
                 coll[2].update(rules_version=2, verdict="review")
             return {"status": "failed" if i == "4" else "success"}
-        out = asyncio.run(rq.rejudge([dict(r) for r in coll], scrape, db))
+        out = asyncio.run(rq.rejudge([dict(r) for r in coll], scrape, db, provider=NO_PROVIDER))
         self.assertEqual(out, {"kept": ["1"], "review": ["3"], "out": ["2"], "failed": ["4"]})
         self.assertEqual(coll[0]["verdict"], "in")
         self.assertNotIn("verdict", coll[3])
@@ -139,7 +167,7 @@ class RejudgeTest(unittest.TestCase):
         async def scrape(hit):
             seen.append(hit)
             return {"status": "failed"}
-        asyncio.run(rq.rejudge([rec("1", "B", 0, keyword="요양, 영업비밀")], scrape, FakeDB()))
+        asyncio.run(rq.rejudge([rec("1", "B", 0, keyword="요양, 영업비밀")], scrape, FakeDB(), provider=NO_PROVIDER))
         self.assertEqual([s["rule"] for s in seen[0]["screens"]], ["A", "B"])
         self.assertTrue(seen[0]["require_body"])
 
@@ -148,7 +176,7 @@ class ListFailureTest(unittest.TestCase):
     def test_detail_failure_is_marked_in_the_table(self):
         def service(target, **p):
             raise RuntimeError("x")
-        rows = rq.fetch_review_rows([rec("1", "B", 2)], service=service)
+        rows = rq.fetch_review_rows([rec("1", "B", 2)], service=service, pause_seconds=0)
         self.assertIn("조회 실패", rq.review_table(rows))
 
 

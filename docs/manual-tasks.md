@@ -53,7 +53,7 @@ python3 manual.py <작업> [인자...]    # 실행
 | 작업 | 하는 일 | 예 |
 |---|---|---|
 | `scrape:law` · `scrape:adrule` · `scrape:case` · `scrape:judgment` | 상세 URL 하나를 수집해 저장 | 미리 보기 `python3 manual.py scrape:law "<URL>" -d 1492000 -o test --no-db` → 저장 `… --yes` |
-| `case:review-queue` | 기본=미리보기 | 판례 '검토 대기' 보관함(`case_screened_out` verdict='review'). `--list` 목록 md 표, `--migrate` 규칙 판 1 기록 → 2(B 1~2회 제외 → 검토 대기, A 제외 → 새 당사자 조건 재판정), `--add 167717 …` 예은 님이 고른 판례를 case 에 저장(기록은 'added'). 쓰기는 `--apply` |
+| `scope:review` | 기본=미리보기 | 수집 범위 '검토 대기' 보관함 공용 도구(판정 값 in·review·out). 판례는 `--collection case`(`case_screened_out`): `list` 목록 md 표, `migrate` 규칙 판 1 기록 → 2(B 1~2회 제외 → 검토 대기, A 제외 → 새 당사자 조건 재판정), `admit 167717 …` 예은 님이 고른 판례를 case 에 저장(기록은 in). 쓰기는 `--apply` |
 | `cherry-pick:law` | `TARGET_LAWS`(파일 안 목록)의 법령을 찾아 수집 | `python3 manual.py cherry-pick:law "근로기준법" --yes` |
 
 여러 건을 한꺼번에 다시 받을 때는 수동 도구 대신 일일 실행과 같은 경로를 쓴다: `python3 crawl.py --mode update --scraper <이름>` (DB에 있는 문서는 건너뜀, 실패는 결과에 남음).

@@ -15,7 +15,7 @@ def rec(doc_id, rule, score, **kw):
 class MigrationPlanTest(unittest.TestCase):
     def test_splits_old_records_by_rule_and_score(self):
         records = [rec("1", "B", 0), rec("2", "B", 1), rec("3", "B", 2), rec("4", "A", 0), rec("5", "phrase:직장내괴롭힘", 1),
-                   rec("6", "B", 2, verdict="added", rules_version=2), rec("7", "B", 2, rules_version=2)]
+                   rec("6", "B", 2, verdict="in", rules_version=2), rec("7", "B", 2, rules_version=2)]
         plan = rq.migration_plan(records)
         self.assertEqual([r["doc_id"] for r in plan["to_review"]], ["2", "3"])
         self.assertEqual([r["doc_id"] for r in plan["rejudge_a"]], ["4"])
@@ -58,7 +58,7 @@ class AddTest(unittest.TestCase):
         out = asyncio.run(rq.add_cases(["167717", "999"], scrape, db))
         self.assertEqual(out, {"added": ["167717", "999"], "failed": []})
         self.assertTrue(all(h["screens"] == [] for h in seen))
-        self.assertEqual(db[screened_out.COLLECTION].docs[0]["verdict"], "added")
+        self.assertEqual(db[screened_out.COLLECTION].docs[0]["verdict"], "in")
         self.assertEqual(len(db[screened_out.COLLECTION].docs), 1)  # 기록 없던 999 는 기록을 새로 만들지 않는다
 
     def test_failed_scrape_leaves_the_record(self):
@@ -79,12 +79,24 @@ class RejudgeATest(unittest.TestCase):
 
         async def scrape(hit):
             if hit["url"].endswith("=2"):  # 제외 → 실제 경로가 기록을 새 판으로 덮는다
-                db[screened_out.COLLECTION].docs[1].update(rules_version=2, verdict="excluded")
+                db[screened_out.COLLECTION].docs[1].update(rules_version=2, verdict="out")
             return {"status": "success"}
         out = asyncio.run(rq.rejudge_a([rec("1", "A", 0), rec("2", "A", 0)], scrape, db))
         self.assertEqual(out, {"kept": ["1"], "still_excluded": ["2"]})
-        self.assertEqual(db[screened_out.COLLECTION].docs[0]["verdict"], "added")
+        self.assertEqual(db[screened_out.COLLECTION].docs[0]["verdict"], "in")
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScopeReviewCliTest(unittest.TestCase):
+    def test_collection_is_required_and_admit_needs_ids(self):
+        from scripts.tools import scope_review
+        for argv in (["list"], ["admit", "--collection", "case"], ["list", "--collection", "nope"]):
+            with self.assertRaises(SystemExit):
+                scope_review.main(argv)
+
+    def test_admit_preview_writes_nothing(self):
+        from scripts.tools import scope_review
+        self.assertEqual(scope_review.main(["admit", "167717", "--collection", "case"]), 0)

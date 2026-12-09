@@ -63,9 +63,9 @@ class Verdict:
         return self.status == REVIEW
 
     def record(self) -> dict:
-        """제외·검토 대기 기록(case_screened_out)에 남기는 판정 칸. verdict 는 'excluded' | 'review'."""
+        """제외·검토 대기 기록(case_screened_out)에 남기는 판정 칸. verdict 는 'out' | 'review'."""
         return {"rule": self.rule, "score": self.score, "threshold": self.threshold, "reason": self.reason,
-                "verdict": "review" if self.review else "excluded", "rules_version": RULES_VERSION}
+                "verdict": "review" if self.review else "out", "rules_version": RULES_VERSION}
 
 
 def strip_tags(text: str) -> str:

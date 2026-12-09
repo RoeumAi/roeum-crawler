@@ -59,7 +59,7 @@ class BodyWordsRuleTest(unittest.TestCase):
     def test_review_record_says_review_and_carries_the_rules_version(self):
         rec = screening.screen("B", "근로자").record()
         self.assertEqual((rec["verdict"], rec["rules_version"]), ("review", 2))
-        self.assertEqual(screening.screen("B", "없음").record()["verdict"], "excluded")
+        self.assertEqual(screening.screen("B", "없음").record()["verdict"], "out")
 
     def test_each_listed_word_counts(self):
         self.assertEqual(screening.count_labor_words(" ".join(screening.LABOR_WORDS)), len(screening.LABOR_WORDS))
@@ -88,7 +88,7 @@ class VerdictRecordTest(unittest.TestCase):
     def test_record_carries_rule_score_threshold_and_reason(self):
         out = screening.screen("B", "없음").record()
         self.assertEqual(out, {"rule": "B", "score": 0, "threshold": 3, "reason": screening.REASON_LABOR_WORDS,
-                               "verdict": "excluded", "rules_version": 2})
+                               "verdict": "out", "rules_version": 2})
         self.assertIsNone(screening.screen("B", "근로자 입사 퇴직").record()["reason"])
 
     def test_unknown_rule_is_an_error(self):

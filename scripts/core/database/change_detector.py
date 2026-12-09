@@ -13,6 +13,13 @@ from typing import Dict, List, Optional
 from datetime import datetime
 
 from scripts.core.annex_compare import same_annex_text
+from scripts.core.law_subtitle import strip_subtitle_noise
+
+
+def _compared(doc: Dict, field: str) -> str:
+    """비교에 쓸 필드 값. 부제는 끝의 수집 잡음을 뗀 값으로 견줘, 저장된 판본의 잡음 유무와 상관없이 새 버전이 생기지 않게 한다."""
+    value = doc.get(field, '')
+    return strip_subtitle_noise(value) if field == 'sub_title' else value
 
 
 class ChangeDetector:
@@ -55,8 +62,8 @@ class ChangeDetector:
         compare_fields = ['title', 'sub_title', 'content']
         
         for field in compare_fields:
-            old_value = old_doc.get(field, '').strip()
-            new_value = new_doc.get(field, '').strip()
+            old_value = _compared(old_doc, field).strip()
+            new_value = _compared(new_doc, field).strip()
             
             if old_value != new_value:
                 return True  # 하나라도 다르면 변경됨
@@ -88,8 +95,8 @@ class ChangeDetector:
         }
         
         # 해시 계산
-        old_content = f"{old_doc.get('title', '')}{old_doc.get('sub_title', '')}{old_doc.get('content', '')}"
-        new_content = f"{new_doc.get('title', '')}{new_doc.get('sub_title', '')}{new_doc.get('content', '')}"
+        old_content = f"{old_doc.get('title', '')}{_compared(old_doc, 'sub_title')}{old_doc.get('content', '')}"
+        new_content = f"{new_doc.get('title', '')}{_compared(new_doc, 'sub_title')}{new_doc.get('content', '')}"
         
         comparison["old_hash"] = ChangeDetector.calculate_content_hash(old_content)
         comparison["new_hash"] = ChangeDetector.calculate_content_hash(new_content)
@@ -98,8 +105,8 @@ class ChangeDetector:
         compare_fields = ['title', 'sub_title', 'content']
         
         for field in compare_fields:
-            old_value = old_doc.get(field, '')
-            new_value = new_doc.get(field, '')
+            old_value = _compared(old_doc, field)
+            new_value = _compared(new_doc, field)
             
             if old_value != new_value:
                 comparison["changed"] = True

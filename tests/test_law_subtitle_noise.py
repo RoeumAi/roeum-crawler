@@ -3,6 +3,7 @@ import re
 import types
 import unittest
 
+from scripts.core.database.change_detector import ChangeDetector
 from scripts.core.law_subtitle import parse_subtitle_meta, strip_subtitle_noise
 from scripts.law.logic.scraper import parse_law_html
 from scripts.migrations import law_subtitle_noise as tool
@@ -30,9 +31,13 @@ class StripNoiseTest(unittest.TestCase):
 
 
 class ParseMetaTest(unittest.TestCase):
-    def test_reads_date_and_kind(self):
+    def test_reads_date_kind_and_number(self):
         self.assertEqual(parse_subtitle_meta("대통령령 제36905호, 2026. 12. 7., 타법폐지"),
-                         {"promulgation_date": "2026-12-07", "revision_kind": "타법폐지"})
+                         {"promulgation_date": "2026-12-07", "revision_kind": "타법폐지", "promulgation_number": "36905"})
+
+    def test_number_missing_keeps_other_fields(self):
+        self.assertEqual(parse_subtitle_meta("법률, 2026. 1. 2., 일부개정"),
+                         {"promulgation_date": "2026-01-02", "revision_kind": "일부개정"})
 
     def test_noise_is_removed_before_reading_kind(self):
         self.assertEqual(parse_subtitle_meta("고용노동부령 제9호, 2026. 3. 4., 타법개정입법예고안")["revision_kind"], "타법개정")
@@ -43,6 +48,22 @@ class ParseMetaTest(unittest.TestCase):
             self.assertEqual(parse_subtitle_meta(sub), {}, sub)
 
 
+class ChangeDetectionTest(unittest.TestCase):
+    OLD = {"title": "A", "sub_title": "법률 제1호, 2026. 1. 2., 일부개정현재시행법령확인", "content": "본문"}
+    NEW = {"title": "A", "sub_title": "법률 제1호, 2026. 1. 2., 일부개정", "content": "본문"}
+
+    def test_noise_in_stored_subtitle_is_not_a_change(self):
+        self.assertFalse(ChangeDetector.is_content_changed(self.OLD, self.NEW))
+        comparison = ChangeDetector.compare_documents(self.OLD, self.NEW)
+        self.assertFalse(comparison["changed"])
+        self.assertEqual(comparison["old_hash"], comparison["new_hash"])
+
+    def test_real_subtitle_change_is_still_a_change(self):
+        new = {**self.NEW, "sub_title": "법률 제2호, 2026. 3. 4., 일부개정"}
+        self.assertTrue(ChangeDetector.is_content_changed(self.OLD, new))
+        self.assertIn("sub_title", ChangeDetector.compare_documents(self.OLD, new)["changed_fields"])
+
+
 class ParseLawHtmlTest(unittest.TestCase):
     def test_noise_removed_and_meta_written(self):
         doc = parse_law_html(BODY.format(sub="[시행 2026. 1. 5.] 고용노동부령 제1호, 2026. 1. 2., 일부개정현재시행법령확인"), URL)
@@ -50,11 +71,13 @@ class ParseLawHtmlTest(unittest.TestCase):
         self.assertEqual(doc["metadata"]["effective"], "2026-01-05")
         self.assertEqual(doc["metadata"]["promulgation_date"], "2026-01-02")
         self.assertEqual(doc["metadata"]["revision_kind"], "일부개정")
+        self.assertEqual(doc["metadata"]["promulgation_number"], "1")
 
     def test_unreadable_subtitle_adds_no_meta_keys(self):
         doc = parse_law_html(BODY.format(sub="고용노동부령 제1호"), URL)
         self.assertNotIn("promulgation_date", doc["metadata"])
         self.assertNotIn("revision_kind", doc["metadata"])
+        self.assertNotIn("promulgation_number", doc["metadata"])
 
     def test_empty_subtitle_is_kept_empty(self):
         doc = parse_law_html(BODY.format(sub=""), URL)
@@ -64,18 +87,18 @@ class ParseLawHtmlTest(unittest.TestCase):
 class FakeCollection:
     def __init__(self, rows):
         self.rows = rows
-        self.writes = []
+
+    def _get(self, row, key):
+        value = row
+        for part in key.split("."):
+            value = value.get(part) if isinstance(value, dict) else None
+        return value
 
     def _match(self, row, flt):
         for key, cond in flt.items():
-            value = row
-            for part in key.split("."):
-                value = value.get(part) if isinstance(value, dict) else None
-            if isinstance(cond, dict) and "$regex" in cond:
-                if not re.search(cond["$regex"], value or ""):
-                    return False
-            elif isinstance(cond, dict) and "$exists" in cond:
-                if (value is not None) != cond["$exists"]:
+            value = self._get(row, key)
+            if isinstance(cond, dict) and "$in" in cond:
+                if value not in cond["$in"]:
                     return False
             elif value != cond:
                 return False
@@ -85,7 +108,6 @@ class FakeCollection:
         return [r for r in self.rows if self._match(r, flt)]
 
     def update_many(self, flt, update):
-        self.writes.append((flt, update))
         n = 0
         for row in self.rows:
             if self._match(row, flt):
@@ -101,11 +123,17 @@ class FakeCollection:
 
 def rows():
     noisy = "대통령령 제2호, 2026. 2. 3., 타법개정현재시행법령확인"
+    clean = "법률 제5호, 2026. 5. 6., 일부개정"
     return [
-        {"doc_id": "1", "title": "A법", "sub_title": noisy, "metadata": {"law_id": "L1", "effective": "2026-02-04"}},
-        {"doc_id": "1", "title": "A법", "sub_title": noisy, "metadata": {"law_id": "L1", "effective": "2026-02-04",
-                                                                         "promulgation_date": "2026-02-03", "revision_kind": "타법개정"}},
-        {"doc_id": "2", "title": "B법", "sub_title": "법률 제5호, 2026. 5. 6., 일부개정", "metadata": {}},
+        {"doc_id": "1", "title": "A법", "sub_title": noisy, "metadata": {"effective": "2026-02-04"}},
+        {"doc_id": "1", "title": "A법", "sub_title": noisy, "metadata": {"promulgation_date": "2026-02-03", "revision_kind": "타법개정"}},
+        {"doc_id": "2", "title": "B법", "sub_title": clean, "metadata": {"promulgation_date": None}},      # (b) null
+        {"doc_id": "3", "title": "C법", "sub_title": clean, "metadata": {"promulgation_date": ""}},        # (b) 빈 값
+        {"doc_id": "4", "title": "D법", "sub_title": clean, "metadata": {"promulgation_date": "2026-05-06",
+                                                                       "revision_kind": "일부개정", "promulgation_number": "5"}},
+        {"doc_id": "5", "title": "E법", "sub_title": "고용노동부령 제1호", "metadata": {}},                   # 못 읽음
+        {"doc_id": "6", "title": "F법", "sub_title": "현재시행법령확인", "metadata": {}},                     # 정리하면 빈 부제
+        {"doc_id": "7", "title": "G법", "sub_title": "", "metadata": {}},                                    # 부제 없음
     ]
 
 
@@ -113,29 +141,41 @@ class MigrationTest(unittest.TestCase):
     def args(self, apply=False, report=""):
         return types.SimpleNamespace(apply=apply, samples=5, report=report)
 
-    def test_dry_run_reads_only(self):
+    def test_dry_run_counts_both_sets_and_writes_nothing(self):
         coll = FakeCollection(rows())
         stat = tool.run(self.args(), {"law": coll}, out=lambda *_: None)
-        self.assertEqual(stat, {"docs": 1, "rows": 2, "written": 0})
-        self.assertEqual(coll.writes, [])
+        self.assertEqual((stat["a_docs"], stat["a_rows"], stat["a_skipped_empty_rows"]), (1, 2, 1))
+        self.assertEqual((stat["b_rows"], stat["b_readable_rows"], stat["b_unreadable_rows"]), (5, 3, 2))
+        self.assertEqual(stat["written"], 0)
         self.assertTrue(coll.rows[0]["sub_title"].endswith("현재시행법령확인"))
+        self.assertNotIn("revision_kind", coll.rows[0]["metadata"])
 
-    def test_apply_cleans_and_fills_only_missing_meta_then_is_idempotent(self):
+    def test_apply_fills_blank_fields_then_cleans_and_is_idempotent(self):
         coll = FakeCollection(rows())
-        stat = tool.run(self.args(apply=True), {"law": coll}, out=lambda *_: None)
-        self.assertEqual(stat["written"], 2)
+        tool.run(self.args(apply=True), {"law": coll}, out=lambda *_: None)
         self.assertEqual({r["sub_title"] for r in coll.rows[:2]}, {"대통령령 제2호, 2026. 2. 3., 타법개정"})
-        self.assertEqual(coll.rows[0]["metadata"]["revision_kind"], "타법개정")
         self.assertEqual(coll.rows[0]["metadata"]["promulgation_date"], "2026-02-03")
-        self.assertEqual(coll.rows[2]["sub_title"], "법률 제5호, 2026. 5. 6., 일부개정")  # 잡음 없는 판본은 그대로
-        self.assertNotIn("revision_kind", coll.rows[2]["metadata"])
+        self.assertEqual(coll.rows[0]["metadata"]["revision_kind"], "타법개정")
+        self.assertEqual(coll.rows[1]["metadata"]["promulgation_number"], "2")  # 날짜가 있어도 빈 번호 칸은 채운다
+        self.assertEqual(coll.rows[2]["metadata"]["promulgation_date"], "2026-05-06")  # null 채움
+        self.assertEqual(coll.rows[3]["metadata"]["revision_kind"], "일부개정")         # 빈 값 채움
+        self.assertEqual(coll.rows[4]["metadata"]["promulgation_number"], "5")          # 있는 값은 그대로
+        self.assertEqual(coll.rows[5]["metadata"], {})                                   # 못 읽는 부제는 그대로
+        self.assertEqual(coll.rows[6]["sub_title"], "현재시행법령확인")                   # 빈 부제가 될 행은 건너뜀
         again = tool.run(self.args(apply=True), {"law": coll}, out=lambda *_: None)
-        self.assertEqual(again, {"docs": 0, "rows": 0, "written": 0})
+        self.assertEqual(again["written"], 0)
 
-    def test_report_lists_before_and_after(self):
-        text = tool.render_report(tool.plan(FakeCollection(rows()).find(tool.noisy_filter())), applied=False)
+    def test_dry_run_count_matches_what_apply_writes(self):
+        coll = FakeCollection(rows())
+        preview = tool.run(self.args(), {"law": coll}, out=lambda *_: None)
+        expected = preview["a_rows"] + sum(preview[f"fill_{k}_rows"] for k in tool.KEYS)
+        self.assertEqual(tool.run(self.args(apply=True), {"law": coll}, out=lambda *_: None)["written"], expected)
+
+    def test_report_has_both_sets(self):
+        text = tool.render_report(tool.plan(FakeCollection(rows()).find({})), applied=False)
         self.assertIn("dry-run", text)
-        self.assertIn("타법개정현재시행법령확인", text)
+        self.assertIn("(a)", text)
+        self.assertIn("(b)", text)
         self.assertIn("| A법 | 1 |", text)
 
 

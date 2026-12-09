@@ -63,7 +63,7 @@ TASKS = [
     Task("move:adrule-history", "scripts.migrations.adrule_history_to_adrule", "자료 넣기", DRY_RUN_DEFAULT,
          "고시 연혁(adrule_history)을 adrule 옛 판본 행으로 옮기기(--apply --backup 으로 저장, 기본 미리 보기)"),
     Task("import:adrule-history", "scripts.adrule.history_import", "자료 넣기", DRY_RUN_DEFAULT,
-         "행정규칙 과거 버전(예: 지난 해 최저임금 고시)을 adrule_history 에 넣기(--apply 로 저장)"),
+         "행정규칙 과거 버전(산재·임금 연도 고시 등)을 adrule 옛 판본 행으로 넣기(--apply --backup 으로 저장, 기본 계획만)"),
 
     # 법령 관계 정보(law_relation) — 모두 기본=미리보기, --apply 로만 운영 DB 에 쓴다. 일일 실행 시간(00:00~00:30)을 피한다.
     Task("relation:sync", "scripts.core.relations.cli", "법령 관계 정보", DRY_RUN_DEFAULT,

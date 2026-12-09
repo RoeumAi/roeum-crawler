@@ -63,7 +63,7 @@ python3 manual.py <작업> [인자...]    # 실행
 | `pdf-ingest` | 기본=쓰기 | PDF 디렉터리(`--pdf-dir` 또는 환경변수 `PDF_DB_DIR`, 하위 `판례`·`행정해석`·`결정례`)의 PDF를 chat_generation으로 파싱해 넣는다. `--type 판례 --dry-run`으로 먼저 확인 |
 | `pdf-reparse` | 기본=미리보기 | 이미 넣은 PDF 문서를 지금 파서로 다시 파싱(아래 "PDF 다시 파싱") |
 | `move:adrule-history` | 기본=미리보기 | 고시 연혁 `adrule_history` 를 `adrule` 옛 판본 행으로 옮긴다(아래 "고시 연혁 옮기기") |
-| `import:adrule-history` | 기본=미리보기 | 행정규칙 과거 버전을 `adrule_history`에 넣는다(아래 "행정규칙 과거 버전") |
+| `import:adrule-history` | 기본=미리보기 | 행정규칙 과거 버전을 `adrule` 옛 판본 행으로 넣는다(아래 "행정규칙 과거 버전") |
 | `import:law-history` | 기본=미리보기 | 핵심 법령 18건의 과거 시행본(행위시법)을 `law` 옛 판본 행으로 넣는다(아래 "법령 과거 시행본", 설계 `docs/law-history-backfill.md`) |
 | `fix:adrule-attachment-body` | 기본=미리보기 | 화면 글만 저장된 행정규칙을 첨부 원문으로 다시 넣는다(아래 "본문이 첨부에 있는 행정규칙") |
 
@@ -71,21 +71,42 @@ python3 manual.py <작업> [인자...]    # 실행
 
 #### 행정규칙 과거 버전 (`import:adrule-history`)
 
-해마다 새로 고시되는 행정규칙(최저임금 고시 등)의 지난 버전을 근거로 인용할 수 있게 넣는다. 일일 크롤링은 현행·시행예정만 `adrule`에 두기 때문이다.
+해마다 새로 고시되는 행정규칙(산재보험료율·보상기준 금액·최저임금 고시 등)의 지난 버전을 근거로 인용할 수 있게 넣는다. 일일 크롤링은 현행·시행예정만 켜 두기 때문이다.
 
-- 저장 위치는 `adrule_history`다. `adrule`에 넣으면 매일 현행 판정이 같은 행정규칙ID의 옛 버전을 끈다. 이 컬렉션은 임베딩·RAG 대상이 아니다(임베딩 필드를 쓰지 않는다).
-- law.go.kr 연혁 검색(`nw=2`)에서 같은 행정규칙ID의 확정 고시만 고른다. "…안 고시"(결정 전 공고)와 이미 `adrule`·`adrule_history`에 있는 버전은 넣지 않는다.
-- 각 행에 `effective_to`(다음 버전 시행일 전날)·`superseded_by`(다음 버전 doc_id)·`history: true`를 남긴다. 고시일·고시번호·소관부처는 상세 API 기본정보로 채운다.
+- 저장 위치는 `adrule` 의 **옛 판본 행**(`metadata.is_active=false`·`history=true`, 임베딩 칸 없음)이다. 현행 판정·시행예정 비교는 켜진 행만 읽는다. 서버가 이 행을 고시 연혁으로 읽어 **공개**하므로, 본문은 메모리에 먼저 받아 온전히 읽은 판본만 넣는다.
+- 넣지 않고 실패로 세는 판본: 저장 실패·일부 추출(`save_incomplete`·`pdf_extraction_status=partial`)·행정규칙ID 확인 실패·본문과 연혁의 시행일 불일치, 본문이 "별지(N)와 같다"인데 그 번호의 별지가 저장 행에 없는 경우(별표로는 대신하지 않는다. 별지 단위는 저장 경로가 빈 서식으로 보고 뺀다 — 산재보험료율 고시가 해당). 다음 실행에서 다시 시도한다.
+- law.go.kr 연혁 검색(`nw=2`)에서 같은 행정규칙ID의 확정 고시만 고른다. "…안 고시"(결정 전 공고), 적용 종료일이 오늘 이후인 판본(현행·시행예정은 일일 수집 몫), 자기 시행일에 뒤 발령본으로 바뀐 버전, 이미 `adrule` 에 있는 버전은 넣지 않는다.
+- **기존 행은 지우거나 교체하지 않는다.** `adrule` 에 이미 있는 판본(행정규칙ID 나 doc_id 로 찾는다)은 다시 넣지 않는다.
+- 일일 수집이 꺼 둔 판본은 '이미 있음(꺼진 판본 N건)'으로 알리기만 한다(서버 연혁에는 `history` 표시가 있는 행만 보인다).
+- 같은 시행일의 앞 발령본이 이미 연혁에 있으면 뒤 발령본은 보류한다. 같은 시행일 판본 가운데 발령일자가 빠진 것이 있으면 순서를 추정하지 않고 그 판본들과 바로 앞 판본을 보류한다. 같은 시행일의 뒤 발령본이 있는 저장 판본(켜진 행·꺼진 행)은 '정리 대상'으로 알리기만 한다.
+- **보류**(별지 표 누락·위 경우)는 설계상 거절이라 종료 코드에 넣지 않는다. 실패(조회·읽기·저장)는 종료 코드 1.
+- `--annual` 은 판본 시행일 사이가 397일(1년 + 한 달)을 넘는 규칙을 **통째로 실패**로 두고 넣지 않는다(검색이 중간 판본을 놓치면 앞 판본의 종료일·다음 판본이 틀린다). 지금 목록 6종은 모두 통과하므로 종료 코드 0 이 정상이고, 실패가 나오면 새 빈틈이나 조회 오류다.
+- 각 행에 `effective_to`(다음 버전 시행일 전날)·`superseded_by`(다음 버전 doc_id)·`history: true`를 남긴다. 같은 행정규칙ID의 연혁 행은 시행일 순으로 `version`·`previous_version_id` 를 잇고(`move:adrule-history` 와 같은 함수), 이미 있던 연혁 행은 이 두 값(과 `current_version`)만 바뀔 수 있다. 현행 행은 바꾸지 않는다. 연혁 표시는 판본의 행을 모두 넣은 뒤에 켜고, 넣다 실패하면 이번에 넣은 행을 되돌린다. 새 판본의 적용 기간이 저장된 연혁 판본과 겹치면 새 판본을 '불일치' 보류한다(저장 행은 고치지 않는다). 중단 저장이 남은 판본(되돌릴 수 없거나 이번에 다시 쓰지 못한 것)은 종료 코드 1이다. 프로세스가 끊겨 `history_pending` 이 남은 판본은(일부 행이 이미 공개됐을 수 있다) 다음 `--apply` 가 **그 판본을 다시 쓰기 직전에** 그 실행이 넣은 행 전체를 백업(`removed_interrupted` 줄)하고 지운다. 이번에 다시 쓰지 않으면(읽기 실패·보류·대상 밖) 남겨 두고 '보류'로 알린다 — 원인을 고쳐 다시 돌린다. 모든 행이 이 도구가 넣은 것이 아니면 건드리지 않고 알린다. 다음 판본을 이번에 넣지 못하거나(실패·보류) `adrule` 에도 이번 삽입에도 없으면 앞 판본도 보류하고 계획·결과에 사유를 적으며, 최신 판본부터 넣는다. 같은 명령을 다시 돌리면 사슬을 맞춘다(넣을 판본이 없어도 맞춘다).
+- `--annual` 은 산재·임금 연도 고시 6종(`history_import.ANNUAL_NOTICES`)을 2015년 이후 적용분까지 다룬다. 한 규칙만 넣을 때는 `--adrule-id`·`--query`.
+- **연혁에 보이지 않는 꺼진 판본 2건**(출산전후휴가 급여등 상한액 55577. 일일 수집이 꺼 둔 행이라 이 도구는 건드리지 않는다. 연혁 표시 방식은 따로 설계한다): `2100000271634`(시행 2026-01-01), `2100000285290`(시행 2026-09-18).
+- **원문 확인 뒤 따로 넣을 대상 9종**(2026-12-09 연혁 검색에서 판본 사이가 비어 `--annual` 에서 뺐다). law.go.kr 원문으로 판본이 빠지지 않았는지 확인한 규칙만 `--adrule-id <ID> --query '<검색어>' --since-year 2015` 로 넣는다(이 경로는 빈틈 검사를 하지 않는다).
+
+  | 사유 | 행정규칙ID | 이름 | 검색어 |
+  |---|---|---|---|
+  | 해마다 바뀌지 않는 것으로 보임(2년 넘는 간격) | 22274 | 직업재활급여 상한금액 | 직업재활급여 |
+  | 〃 | 22268 | 간병급여 지급기준 | 간병급여 |
+  | 〃 | 2002140 | 간병료 지급기준 | 간병료 |
+  | 〃 | 38067 | 임금채권보장법 사업주 부담금비율 | 임금채권 |
+  | 2016년판이 검색에 없음 | 22258 | 건설공사의 노무비율 | 노무비율 |
+  | 〃 | 2036035 | 건설업 월평균보수 | 건설업 월평균보수 |
+  | 〃 | 2035216 | 근로자의 기준보수 | 기준보수 |
+  | 2024년판이 없음(2023-07 → 2025-01) | 85986 | 노무제공자 직종별 산재보험료율 | 노무제공자 직종별 산재보험료율 |
+  | 〃 | 85988 | 노무제공자 최저 휴업급여 보장액 | 최저 휴업급여 |
+- 기본은 계획만, `--extract` 는 본문까지 읽어 행 수·크기를 보고(쓰기 없음), `--apply --backup <새 파일 | ->` 로 저장한다. 되돌리기(별도 승인): 백업(확장 JSON, `_id` 형 유지)의 `_id` 가 있고 `relink` 표시가 없는 줄의 `_id` 를 지운다(`removed_interrupted` 줄은 반쪽 저장이라 되살리지 않는다). 기존 연혁 행의 사슬이 바뀐 실행이었으면(`relink: true` 줄) 그 행은 `before` 값으로 `$set` 한다. 줄은 `bson.json_util.loads` 로 읽는다(`_id` 가 `{"$oid": …}` 형식).
+- **저장 행 때문에 보류가 이어질 때(수동 정리, 운영 삭제라 별도 승인)**: "같은 시행일의 X 가 이미 연혁에 있음"(뒤 발령본과 그보다 옛 판본이 줄줄이 보류)·"불일치: 저장된 판본 X 와 적용 기간이 겹침"은 이 도구가 저장 행을 고치지 않아 스스로 풀리지 않는다. ① law.go.kr 에서 어느 값이 맞는지 확인한다 ② `adrule` 의 `{doc_id: X, "metadata.history": true}` 행을 `bson.json_util.dumps` 로 파일에 백업한 뒤 지운다 ③ `import:adrule-history` 미리 보기에서 X(필요하면)와 보류가 풀린 판본을 확인하고 `--apply` 한다.
 - 본문은 일일 크롤링과 같은 경로(상세 페이지 + 첨부 원본 추출)라 추출 서버가 필요하다. 운영에서는 크롤러 ECS 태스크로 돌린다.
 
 ```bash
-python3 manual.py import:adrule-history --adrule-id 2002374 --query "최저임금 고시"            # 계획만
+python3 manual.py import:adrule-history --annual                    # 계획만
 aws ecs run-task --cluster my-roum-cluster --task-definition roeum-crawler --launch-type FARGATE \
   --network-configuration '<예약과 같은 서브넷·보안그룹>' \
-  --overrides '{"containerOverrides":[{"name":"crawler","command":["python3","manual.py","import:adrule-history","--adrule-id","2002374","--query","최저임금 고시","--apply"]}]}'
+  --overrides '{"containerOverrides":[{"name":"crawler","command":["python3","manual.py","import:adrule-history","--annual","--apply","--backup","-"]}]}'
 ```
-
-추출에 실패했거나 본문 일부를 못 읽은 버전(옛 HWP 첨부 등)은 그 행을 꺼 두고(`is_active: false`) 실패로 센다. 내보내기는 활성 행만 읽으므로 공개되지 않고, 다음 실행에서 다시 시도한다(이미 온전히 넣은 버전만 건너뛴다).
 
 #### 법령 과거 시행본 (`import:law-history`)
 
@@ -105,11 +126,11 @@ python3 manual.py import:law-history --cache-dir /tmp/law-history-cache --apply 
 
 `adrule_history` 의 고시 과거 버전을 법령 옛 판본(`import:law-history`)과 같은 원칙으로 `adrule` 컬렉션의 **옛 판본 행**(`metadata.is_active=false`·`history=true`)으로 옮긴다. 법제처를 다시 부르지 않고 DB 안에서 행을 옮기므로 추출 서버가 필요 없다.
 
-- 옮길 행: `adrule_history` 의 켜진 행을 문서(`doc_id`) 단위로 고른다. 켜진 행이 없거나(추출 실패로 꺼 둔 버전) 일부만 읽은 행(`save_incomplete`·`pdf_extraction_status=partial`)이 있거나 `adrule` 에 같은 `doc_id` 가 이미 있는 문서는 건너뛰고 미리 보기에 이유를 낸다.
+- 옮길 행: `adrule_history` 의 켜진 행을 문서(`doc_id`) 단위로 고른다. 켜진 행이 없거나(추출 실패로 꺼 둔 버전) 일부만 읽은 행(`save_incomplete`·`pdf_extraction_status=partial`)이 있거나 `adrule` 에 같은 `doc_id` 가 이미 있는 문서는 건너뛰고 미리 보기에 이유를 낸다. 화면의 첨부 안내 문구("자세한 내용은 … 버튼을 이용")만 저장된 판본은 "본문 없음 보류"로 옮기지 않는다 — 이어서 그 행정규칙을 `import:adrule-history` 로 돌려 첨부 원문을 읽어 넣는다. 그때까지 앞 판본의 `superseded_by` 는 아직 연혁에 없는 판본을 가리킨다.
 - `_id`·`doc_id`(행정규칙일련번호)·`chunk_id`·본문·`content_hash`·`source_version_id`·`effective_to`·`superseded_by` 는 그대로다. 같은 `_id` 를 쓰므로 다시 실행하면 빠진 행만 채운다. 임베딩 칸(`embedding`·`embedding_hash`·`embed_recipe`·`embedding_updated_at`·`is_searchable`)은 비운다. `metadata.moved_from="adrule_history"`·`history_run_id` 를 더한다.
-- 사슬: 같은 행정규칙ID 안에서 시행일 순으로 같은 칸(chunk_id 에서 doc_id 를 뺀 것)의 앞 행 `_id` 를 `previous_version_id`, 순서를 `version`·`current_version`(1부터)로 매긴다. **현행 `adrule` 행은 바꾸지 않는다**(법령과 같은 안전 조건). 시간 순서는 `effective` 로 읽는다. 앞 판본이 나중에 옮겨지거나(추출을 고친 뒤) 더 옛 연혁이 더해지면, 이미 옮겨 둔 행(`moved_from=adrule_history`)의 `version`·`previous_version_id` 만 다시 잇는다(바꾸기 전 값은 백업에 남긴다).
+- 사슬: 같은 행정규칙ID 안에서 시행일 순으로 같은 칸(chunk_id 에서 doc_id 를 뺀 것)의 앞 행 `_id` 를 `previous_version_id`, 순서를 `version`·`current_version`(1부터)로 매긴다. **현행 `adrule` 행은 바꾸지 않는다**(법령과 같은 안전 조건). 시간 순서는 `effective` 로 읽는다. 앞 판본이 나중에 옮겨지거나(추출을 고친 뒤) 더 옛 연혁이 더해지면, 저장된 연혁 행(옮긴 것·`import:adrule-history` 가 넣은 것)의 `version`·`previous_version_id` 만 다시 잇는다(바꾸기 전 값은 백업에 남긴다).
 - 일일 흐름 보호: 현행 판정(`refresh_current_status_flow`)·시행예정 비교(`upcoming_diff_sync`)는 `is_active=true` 행만 읽고, 승격은 `is_active != false` 행만 켜므로 옮긴 행을 건드리지 않는다(시험: `tests/test_adrule_history_to_adrule.py`). 일일 수집의 "이미 수집" 판단(`get_crawled_effective_dates`)은 꺼진 행도 존재로 본다.
-- `adrule_history` 는 지우지 않는다(서버·내보내기·MCP 가 아직 읽는다). 되돌리기(별도 승인): 백업에서 `relink` 표시가 없는 줄의 `_id` 는 이번에 넣은 행이라 `adrule` 에서 `metadata.moved_from=adrule_history` 인 것만 지운다. `relink: true` 줄은 이미 있던 행이라 **지우지 않고** `before` 의 `version`·`current_version`·`previous_version_id` 로 되돌린다.
+- 이 도구는 `adrule_history` 를 지우지 않는다(서버는 `adrule` 의 연혁 행을 읽는다). 되돌리기(별도 승인): 백업에서 `relink` 표시가 없는 줄의 `_id` 는 이번에 넣은 행이라 `adrule` 에서 `metadata.moved_from=adrule_history` 인 것만 지운다. `relink: true` 줄은 이미 있던 행이라 **지우지 않고** `before` 의 `version`·`current_version`·`previous_version_id` 로 되돌린다. 백업 줄은 `bson.json_util.loads` 로 읽는다 — `_id` 가 문자열이 아니라 `{"$oid": …}` 형식이라 `json.loads` 로 읽은 값을 그대로 조건에 넣으면 아무 행도 안 잡힌다.
 - `--apply` 는 `--backup <새 파일 | ->` 이 필수다(`-` 는 ECS 일회성 실행용 `BACKUP_JSONL` 로그 줄).
 
 ```bash
@@ -125,8 +146,8 @@ law.go.kr 화면이 표를 그림으로 싣거나("1. 최저임금액 [그림]")
 원문 첨부를 못 읽으면 문서를 실패로 센다. 첨부 안내 문구뿐인데 원문 첨부가 없어도 실패다. 그림만 있고 원문 첨부가 없으면(장식 그림 등) 화면 글을 저장한다.
 비정형 화면인데 상세 API 조회가 실패하면 판정할 수 없어 실패로 돌린다(다음 실행에서 다시 시도). 판정·고르기 규칙은 `scripts/adrule/logic/attachment_body.py`.
 
-일일 수집은 시행일이 같으면 다시 저장하지 않으므로, 이미 화면 글로 저장된 문서(`adrule`·`adrule_history`)는 이 도구로 한 번 다시 넣는다.
-저장은 일일 수집과 같은 경로이고, 성공한 문서는 이번에 쓰지 않은 옛 행을 끈다. 과거 버전은 원래 행의 적용 종료일·다음 버전을 그대로 싣는다.
+일일 수집은 시행일이 같으면 다시 저장하지 않으므로, 이미 화면 글로 저장된 현행 문서(`adrule`)는 이 도구로 한 번 다시 넣는다. `adrule_history` 문서는 공개 경로가 아니라 대상에서 빼고 수만 알린다.
+저장은 일일 수집과 같은 경로이고, 성공한 문서는 이번에 쓰지 않은 옛 행을 끈다.
 추출 서버가 필요하므로 운영에서는 ECS 태스크로 돌린다(위 `import:adrule-history`와 같은 `run-task`, 명령만 바꾼다).
 
 ```bash

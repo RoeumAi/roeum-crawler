@@ -69,6 +69,14 @@ class SplitTest(unittest.TestCase):
         self.assertEqual({"B", "C", "D", "E"}, set(reasons))
 
 
+class PointerOnlyTest(unittest.TestCase):
+    def test_version_with_only_the_attachment_notice_is_not_moved(self):
+        pointer = {**hrow("P", "2024-01-01"), "content": "자세한 내용은 상단 메뉴의 첨부파일 버튼을 이용하십시오."}
+        docs, reasons = move.split_documents([pointer, hrow("A", "2023-01-01")])
+        self.assertEqual(["A"], list(docs))
+        self.assertIn("본문 없음 보류", reasons["P"])
+
+
 class ChainTest(unittest.TestCase):
     def planned(self):
         docs, _ = move.split_documents([hrow("B", "2025-01-01"), hrow("B", "2025-01-01", n="2"), hrow("A", "2024-01-01"),

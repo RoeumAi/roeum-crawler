@@ -22,12 +22,13 @@ import sys
 from datetime import datetime
 
 from scripts.case.logic.list_scraper import KEYWORD_PAUSE_SECONDS
+from scripts.core import provenance as prov
 from scripts.case.logic import keywords, screened_out, screening
 
 logger = logging.getLogger(__name__)
 
 REVIEW = "review"
-MANUAL_SOURCE = "manual_review"  # 수동 저장 건의 metadata.acquisition_source
+MANUAL_SOURCE = prov.MANUAL_REVIEW_SOURCE
 ADDED = "in"  # 판정 값은 in(저장)·review(검토 대기)·out(제외) — 위원회 범위 기록(lawgokr_scope_checks)과 같은 이름
 DETAIL_URL = "https://www.law.go.kr/LSW/precInfoP.do?mode=0&precSeq={}"
 
@@ -86,10 +87,10 @@ def _coll(db=None):
 def set_verdict(doc_id: str, verdict: str, db=None, now=None, **extra) -> bool:
     """자동 판정 기록 갱신. 실패하면 False(한 건 실패가 일괄 작업을 멈추지 않게 호출자가 모은다)."""
     try:
-        _coll(db).update_one({"doc_id": str(doc_id)},
-                             {"$set": {**extra, "verdict": verdict, "rules_version": screening.RULES_VERSION,
-                                       "verdict_at": (now or datetime.now(screened_out.KST)).isoformat(timespec="seconds")}})
-        return True
+        res = _coll(db).update_one({"doc_id": str(doc_id)},
+                                   {"$set": {**extra, "verdict": verdict, "rules_version": screening.RULES_VERSION,
+                                             "verdict_at": (now or datetime.now(screened_out.KST)).isoformat(timespec="seconds")}})
+        return res.matched_count == 1
     except Exception as exc:  # noqa: BLE001
         logger.error("판정 기록 갱신 실패(%s): %s", doc_id, type(exc).__name__)
         return False
@@ -178,7 +179,9 @@ async def rejudge(records: list, scrape, db=None, provider=provider_from_api, pa
         if int(now.get("rules_version") or 1) >= screening.RULES_VERSION:
             out["review" if now.get("verdict") == REVIEW else "out"].append(rec["doc_id"])
         else:
-            (out["kept"] if set_verdict(rec["doc_id"], ADDED, db) else out["record_failed"]).append(rec["doc_id"])
+            screen = (res or {}).get("screen") or {}
+            extra = {"reason": None, **{k: screen[k] for k in ("rule", "score", "threshold") if k in screen}}
+            (out["kept"] if set_verdict(rec["doc_id"], ADDED, db, **extra) else out["record_failed"]).append(rec["doc_id"])
     return out
 
 

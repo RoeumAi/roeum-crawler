@@ -60,9 +60,10 @@ def _match(filter_, doc):
 
 
 class _Result:
-    def __init__(self, upserted_id=None, modified_count=0):
+    def __init__(self, upserted_id=None, modified_count=0, matched_count=0):
         self.upserted_id = upserted_id
         self.modified_count = modified_count
+        self.matched_count = matched_count
 
 
 class FakeCollection:
@@ -103,7 +104,7 @@ class FakeCollection:
         for doc in self.docs:
             if _match(filter_, doc):
                 self._apply(doc, update, False)
-                return _Result(modified_count=1)
+                return _Result(modified_count=1, matched_count=1)
         if upsert:
             doc = {k: v for k, v in filter_.items() if not k.startswith("$") and not isinstance(v, dict)}
             self._apply(doc, update, True)

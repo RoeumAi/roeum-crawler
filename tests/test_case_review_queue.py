@@ -2,6 +2,7 @@
 import asyncio
 import re
 import unittest
+from unittest.mock import patch
 
 from scripts.case import review_queue as rq
 from scripts.case.logic import screened_out
@@ -9,7 +10,17 @@ from tests.fakes import FakeDB
 
 
 NO_PROVIDER = lambda _id: ""
-rq.KEYWORD_PAUSE_SECONDS = 0  # 시험은 요청 간격을 두지 않는다
+
+
+_pause_patch = patch.object(rq, "KEYWORD_PAUSE_SECONDS", 0)  # 시험은 요청 간격을 두지 않는다
+
+
+def setUpModule():
+    _pause_patch.start()
+
+
+def tearDownModule():
+    _pause_patch.stop()
 
 
 def rec(doc_id, rule, score, **kw):
@@ -207,6 +218,42 @@ class PacingAndWriteFailureTest(unittest.TestCase):
         out = rq.migrate_to_review(rq.migration_plan(db[screened_out.COLLECTION].docs), db)
         self.assertEqual(out, {"moved": 1, "record_failed": ["1"]})
         self.assertEqual(db[screened_out.COLLECTION].docs[1]["verdict"], "review")
+
+
+class Round5Test(unittest.TestCase):
+    def test_load_ids_leaves_out_records_a_person_put_into_case(self):
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.extend([rec("1", "B", 2, verdict="review"), rec("2", "B", 2, verdict="in"),
+                                                 rec("3", "B", 0, verdict="out", manual_verdict="in"),
+                                                 rec("4", "B", 2, verdict="out", manual_verdict="out")])
+        self.assertEqual(screened_out.load_ids(db), {"1", "4"})
+
+    def test_rejudge_pass_clears_the_reason_and_stores_the_new_score(self):
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.append(rec("1", "A", 0, reason="not_workers_comp_party", threshold=1))
+
+        async def scrape(hit):
+            return {"status": "success", "screen": {"rule": "A", "score": 1, "threshold": 1, "reason": None}}
+        asyncio.run(rq.rejudge([dict(db[screened_out.COLLECTION].docs[0])], scrape, db, provider=NO_PROVIDER))
+        d = db[screened_out.COLLECTION].docs[0]
+        self.assertEqual((d["verdict"], d["reason"], d["score"]), ("in", None, 1))
+
+    def test_set_verdict_is_false_when_no_record_matched(self):
+        self.assertFalse(rq.set_verdict("404", "review", FakeDB()))
+
+    def test_manual_out_also_skips_the_law_reference_path_and_a_read_failure_fails_the_document(self):
+        from tests.test_case_screening import page, run, URL, body
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.append(rec("900", "B", 2, manual_verdict="out", verdict="out"))
+        result, db = run(page(body=body("피고 갑", extra="가" * 600)), db=db, url=URL)  # 참조 법령 경로(키워드 정보 없음)
+        self.assertEqual((db["case"].docs, result["action"]), ([], "no_change"))
+        with patch.object(screened_out, "manual_verdict", side_effect=RuntimeError("down")):
+            result, db = run(page(body=body("피고 갑", extra="가" * 600)), url=URL)
+        self.assertEqual((result["status"], db["case"].docs), ("failed", []))
+
+    def test_the_manual_source_marker_is_one_shared_constant(self):
+        from scripts.core import provenance
+        self.assertEqual(rq.MANUAL_SOURCE, provenance.MANUAL_REVIEW_SOURCE)
 
 
 class ListSavedTest(unittest.TestCase):

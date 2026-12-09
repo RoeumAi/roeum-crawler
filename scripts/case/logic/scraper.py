@@ -209,10 +209,16 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
             doc_filename = os.path.join(output_dir, f'{output_name}_document.jsonl')
             save_to_file({"doc_id": doc_id, "title": doc_title, "subtitle": doc_subtitle, "source_url": url}, doc_filename)
 
-        manual = screened_out.manual_verdict(doc_id) if save_to_db and keyword_hit else None
-        if manual == "out" and keyword_hit.get("acquisition_source") != "manual_review":
-            # 사람이 '넣지 않음'으로 닫은 판례(scope:review reject)는 재수집·기준 변경에도 저장·재판정하지 않는다
-            # (다시 넣으려면 scope:review admit — 그 수동 저장만 이 건너뜀을 통과한다).
+        manual = None
+        if save_to_db:
+            try:
+                manual = screened_out.manual_verdict(doc_id)
+            except Exception as exc:  # noqa: BLE001 - 사람 결정을 못 읽으면 저장·판정하지 않고 실패로 돌려 다시 시도한다
+                logger.error(f"{doc_id}: 사람 결정 읽기 실패: {type(exc).__name__}")
+                return {"doc_id": doc_id, "status": "failed", "error": "manual verdict read failed"}
+        if manual == "out" and (keyword_hit or {}).get("acquisition_source") != prov.MANUAL_REVIEW_SOURCE:
+            # 사람이 '넣지 않음'으로 닫은 판례(scope:review reject)는 재수집·기준 변경에도, 참조 법령 경로에서도
+            # 저장·재판정하지 않는다(다시 넣으려면 scope:review admit — 그 수동 저장만 이 건너뜀을 통과한다).
             logger.info(f"✋ {doc_id}: 사람 결정(out)이 있어 저장·재판정하지 않습니다")
             return {"doc_id": doc_id, "status": "success", "action": "no_change"}
         verdict = screen_keyword_hit(keyword_hit, chunks)
@@ -253,7 +259,10 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
 
         # 본문 없이 메타데이터 줄만 다시 저장한 날(재확인)은 업데이트로 세지 않는다.
         metadata_only = bool(chunks) and all((c.get("metadata") or {}).get("is_metadata_only") for c in chunks)
-        return {"doc_id": doc_id, "status": "success", "action": "no_change" if metadata_only else "insert"}
+        result = {"doc_id": doc_id, "status": "success", "action": "no_change" if metadata_only else "insert"}
+        if verdict:
+            result["screen"] = verdict.record()  # 수동 재판정(scope:review migrate)이 통과 기록에 점수를 남기는 데 쓴다
+        return result
 
     except Exception as e:
         logger.error(f"스크레이핑 중 에러 발생: {e}", exc_info=True)

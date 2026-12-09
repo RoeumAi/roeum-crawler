@@ -173,33 +173,15 @@ class RetireRowsOutsideTest(unittest.TestCase):
 
 
 class AttachmentBodyToolTest(unittest.TestCase):
-    def test_partial_history_version_is_turned_off_after_rescrape(self):
-        db = self.db()
-
-        async def scrape(url, *_args, target=None, **_kw):
-            db["adrule_history"].docs.append({"doc_id": "2200000010021", "chunk_id": "new",
-                                              "metadata": {"is_active": True, "pdf_extraction_status": "partial"}})
-            return {"status": "success"}
-
-        target = tool.plan(db, self.args(), self.fetch).targets[0]
-        with patch("scripts.adrule.logic.scraper.scrape_and_save", side_effect=scrape):
-            import asyncio
-            results = asyncio.run(tool._rescrape(db, [target], out=lambda *_: None))
-        self.assertEqual("incomplete", results[0]["status"])
-        self.assertFalse([d for d in db["adrule_history"].docs
-                          if d["doc_id"] == "2200000010021" and d["metadata"].get("is_active")])
-
     def db(self):
         db = FakeDB()
-        db["adrule_history"].docs += [
+        db["adrule"].docs += [
             {"doc_id": "2200000010021", "title": "(2015년도) 최저임금 고시",
-             "metadata": {"is_active": True, "adrule_id": "2002374", "source_url": "u2015", "history": True,
-                          "is_upcoming": False, "effective_to": "2015-12-31", "superseded_by": "2200000038564",
-                          "dept_code": "1492000"}},
+             "metadata": {"is_active": True, "adrule_id": "2002374", "source_url": "u2015", "dept_code": "1492000"}},
             {"doc_id": "2100000227560", "title": "2024년 적용 최저임금 고시",
              "metadata": {"is_active": True, "adrule_id": "2002374", "source_file_keys": ["1"]}},
+            {"doc_id": "plain", "title": "평문 고시", "metadata": {"is_active": True}},
         ]
-        db["adrule"].docs += [{"doc_id": "plain", "title": "평문 고시", "metadata": {"is_active": True}}]
         return db
 
     def fetch(self, target, doc_id):
@@ -210,65 +192,41 @@ class AttachmentBodyToolTest(unittest.TestCase):
 
     def test_plan_picks_screen_saved_docs_whose_body_is_in_attachments(self):
         targets = tool.plan(self.db(), self.args(), self.fetch).targets
-        self.assertEqual([("adrule_history", "2200000010021")], [(t["collection"], t["doc_id"]) for t in targets])
+        self.assertEqual(["2200000010021"], [t["doc_id"] for t in targets])
         self.assertEqual(["(2015년도) 최저임금 고시.hwp"], [name for _, name in targets[0]["files"]])
 
-    def test_history_version_turned_off_by_partial_repair_is_planned_again(self):
-        db = self.db()
-        for row in db["adrule_history"].docs:
-            if row["doc_id"] == "2200000010021":
-                row["metadata"]["is_active"] = False
-        db["adrule_history"].docs.append({"doc_id": "2200000010021", "chunk_id": "new",
-                                          "metadata": {"is_active": False, "source_file_keys": ["9"],
-                                                       "pdf_extraction_status": "partial"}})
-        targets = tool.plan(db, self.args(), self.fetch).targets
-        self.assertEqual(["2200000010021"], [t["doc_id"] for t in targets])
-        self.assertEqual("u2015", targets[0]["url"])
+    def test_old_history_collection_is_only_warned_about(self):
+        db, lines, asked = self.db(), [], []
+        db["adrule_history"].docs.append({"doc_id": "old", "metadata": {"is_active": True}})
 
-    def test_failed_rescrape_keeps_old_history_rows(self):
-        db = self.db()
+        def fetch(target, doc_id):
+            asked.append(doc_id)
+            return self.fetch(target, doc_id)
 
-        async def scrape(*_args, **_kw):
+        self.assertEqual(0, tool.run(self.args(), db, fetch, AsyncMock(), out=lines.append))
+        self.assertNotIn("old", asked)
+        self.assertTrue(any("adrule_history 1건은 공개 경로가 아니라" in line for line in lines))
+
+    def test_rescrape_replaces_rows_of_the_current_collection(self):
+        saved = []
+
+        async def scrape(*_args, target=None, **_kw):
+            saved.append((target.collection, target.replace_rows))
             return {"status": "failed", "error": "추출 서버 멈춤"}
 
+        db = self.db()
         target = tool.plan(db, self.args(), self.fetch).targets[0]
         with patch("scripts.adrule.logic.scraper.scrape_and_save", side_effect=scrape):
             import asyncio
             results = asyncio.run(tool._rescrape(db, [target], out=lambda *_: None))
-        self.assertEqual("failed", results[0]["status"])
-        self.assertTrue(db["adrule_history"].docs[0]["metadata"]["is_active"])
-
-    def test_partial_write_failure_turns_off_new_rows_and_is_retried(self):
-        db = self.db()
-
-        async def scrape(*_args, **_kw):
-            db["adrule_history"].docs.append({"doc_id": "2200000010021", "chunk_id": "new",
-                                              "metadata": {"is_active": True, "source_file_keys": ["9"],
-                                                           "save_incomplete": True}})
-            return {"status": "failed", "error": "별표 저장 실패"}
-
-        target = tool.plan(db, self.args(), self.fetch).targets[0]
-        with patch("scripts.adrule.logic.scraper.scrape_and_save", side_effect=scrape):
-            import asyncio
-            asyncio.run(tool._rescrape(db, [target], out=lambda *_: None))
-        active = [d.get("chunk_id") for d in db["adrule_history"].docs
-                  if d["doc_id"] == "2200000010021" and d["metadata"]["is_active"]]
-        self.assertNotIn("new", active)
-        self.assertEqual(["2200000010021"], [t["doc_id"] for t in tool.plan(db, self.args(), self.fetch).targets])
-
-    def test_history_target_keeps_period_and_replaces_rows(self):
-        target = tool.plan(self.db(), self.args(), self.fetch).targets[0]
-        save = tool.save_target(target)
-        self.assertEqual("adrule_history", save.collection)
-        self.assertTrue(save.replace_rows)
-        self.assertEqual({"history": True, "is_upcoming": False, "effective_to": "2015-12-31",
-                          "superseded_by": "2200000038564"}, dict(save.extra_meta))
+        self.assertEqual(([("adrule", True)], "failed"), (saved, results[0]["status"]))
+        self.assertTrue(db["adrule"].docs[0]["metadata"]["is_active"])
 
     def test_unreadable_detail_api_is_reported_as_failure(self):
         fetch = lambda target, doc_id: None  # noqa: E731 - API 장애
         planned = tool.plan(self.db(), self.args(), fetch)
         self.assertEqual([], planned.targets)
-        self.assertIn(("adrule_history", "2200000010021"), planned.unreadable)
+        self.assertIn("2200000010021", planned.unreadable)
         self.assertEqual(1, tool.run(self.args(), self.db(), fetch, AsyncMock(), out=lambda *_: None))
 
     def test_image_without_notice_attachment_is_not_planned(self):
@@ -284,21 +242,7 @@ class AttachmentBodyToolTest(unittest.TestCase):
         async def rescrape(db, targets, out):
             return [{**t, "status": "failed", "error": "추출 실패"} for t in targets]
 
-        db = self.db()
-        db["adrule"].docs[0]["metadata"]["source_url"] = "current"
-        every = lambda target, doc_id: MINWAGE_2015  # noqa: E731
-        self.assertEqual(1, tool.run(self.args(apply=True), db, every, rescrape, out=lambda *_: None))
-
-    def test_apply_does_not_write_the_unpublished_history_collection(self):
-        asked, lines = [], []
-
-        async def rescrape(db, targets, out):
-            asked.extend(t["collection"] for t in targets)
-            return []
-
-        self.assertEqual(0, tool.run(self.args(apply=True), self.db(), self.fetch, rescrape, out=lines.append))
-        self.assertEqual([], asked)
-        self.assertTrue(any("공개 경로가 아니라" in line for line in lines))
+        self.assertEqual(1, tool.run(self.args(apply=True), self.db(), self.fetch, rescrape, out=lambda *_: None))
 
 
 if __name__ == "__main__":

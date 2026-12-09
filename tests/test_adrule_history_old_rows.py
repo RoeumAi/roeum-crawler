@@ -279,6 +279,28 @@ class InterruptedTest(unittest.TestCase):
         self.assertEqual({}, hi.recoverable(stored))
 
 
+class MissingSuccessorTest(unittest.TestCase):
+    def test_successor_must_be_stored_or_inserted_now(self):
+        planned = [version("A", "2023-01-01", superseded_by="B"), version("B", "2024-01-01", superseded_by="C")]
+        self.assertEqual({"C"}, hi.missing_successors(planned, {}))
+        self.assertEqual(set(), hi.missing_successors(planned, {"C": [{"is_active": False}]}))  # 꺼진 행도 저장된 것
+        self.assertEqual({"C"}, hi.missing_successors(planned, {"C": [{"history_pending": True}]}))
+
+    def test_interrupted_rows_stay_when_the_version_cannot_be_read_again(self):
+        db = InterruptedTest().half_published()
+
+        def kept():
+            return sorted((r["_id"], r["metadata"]["history_run_id"], r["metadata"].get("history"))
+                          for r in db["adrule"].find({}))
+
+        before = kept()
+        report = hi.import_rule(db, "22271", [version("A", "2024-01-01")], lambda _v: ("failed", []), run_id="new",
+                                apply=True, backup=io.StringIO(), out=lambda *_: None, broken={"A": ["old"]})
+        self.assertEqual(0, report["removed"])
+        self.assertEqual(before, kept())
+        self.assertIn("중단된 저장을 그대로 둠", report["held"][-1]["reason"])
+
+
 class MemoryCopyTest(unittest.TestCase):
     def test_stored_rows_do_not_change_with_the_callers_dicts(self):
         db = MemoryDB()

@@ -3,6 +3,7 @@ import hashlib
 import json
 from datetime import datetime
 from typing import Dict, Iterable, List, Optional
+from zoneinfo import ZoneInfo
 
 COLLECTION = "law_relation"
 INDEX_NAME = "idx_kind_to_keys_decided"
@@ -30,6 +31,17 @@ def collect_to_keys(edges: Iterable[dict]) -> List[str]:
     return sorted(keys)
 
 
+def edge_ident(edge: Dict) -> Optional[tuple]:
+    """간선이 무엇을 잇는지. 같으면 원문·`via` 같은 칸만 달라진 같은 간선이다. 알 수 없는 모양이면 None."""
+    if edge.get("node"):
+        return ("node", edge["node"], edge.get("parent"))
+    source, to = edge.get("from"), edge.get("to")
+    if not isinstance(source, dict) or not isinstance(to, dict):
+        return None
+    return (edge.get("type"), source.get("article"), source.get("paragraph"), source.get("item"),
+            to.get("key") or to.get("serial") or to.get("name"), to.get("serial"))
+
+
 def edges_hash(edges: Iterable[dict]) -> str:
     """정렬한 간선의 해시. 간선 순서와 무관하다."""
     lines = sorted(json.dumps(edge, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for edge in edges)
@@ -37,7 +49,15 @@ def edges_hash(edges: Iterable[dict]) -> str:
 
 
 def now_iso() -> str:
-    return datetime.now().isoformat()
+    """한국 시각 ISO 글(`+09:00` 표시). 삭제 확인의 '같은 날'을 이 날짜로 판단한다."""
+    return datetime.now(ZoneInfo("Asia/Seoul")).isoformat()
+
+
+def with_extra_edges(document: Dict, extra: List[dict]) -> Dict:
+    """문서에 간선을 더한 사본. 간선에서 나오는 칸(`edges`·`to_keys`·`counts.edges`·`edges_hash`)만 다시 만든다."""
+    edges = sorted([*document["edges"], *extra], key=lambda e: json.dumps(e, ensure_ascii=False, sort_keys=True))
+    return {**document, "edges": edges, "to_keys": collect_to_keys(edges),
+            "counts": {**document["counts"], "edges": len(edges)}, "edges_hash": edges_hash(edges)}
 
 
 def build_doc(kind: str, owner: Dict, source: Dict, edges: List[dict], *, unresolved: int = 0,

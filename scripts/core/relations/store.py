@@ -2,22 +2,48 @@
 from typing import Dict, Iterable, List, Optional
 
 from scripts.core.relations.doc import COLLECTION, INDEX_KEYS, INDEX_NAME
-from scripts.core.relations.sync_plan import decide_write
+from scripts.core.relations.sync_plan import Decision, decide_write, same_version
+
+
+STATE_COLLECTION = "law_relation_state"  # 일일 단계가 어디까지 계산했는지(관계 문서와 섞지 않는다)
+CURSOR_ID = "daily"
 
 
 class RelationStore:
     def __init__(self, db):
         self.collection = db[COLLECTION]
+        self.state = db[STATE_COLLECTION]
+
+    def cursor(self) -> Optional[str]:
+        """마지막으로 계산을 마친 주인의 법령ID."""
+        return (self.state.find_one({"_id": CURSOR_ID}) or {}).get("last_owner")
+
+    def save_cursor(self, law_id: str) -> None:
+        self.state.replace_one({"_id": CURSOR_ID}, {"_id": CURSOR_ID, "last_owner": law_id}, upsert=True)
 
     def get(self, doc_id: str) -> Optional[dict]:
         return self.collection.find_one({"_id": doc_id})
 
-    def write(self, doc: dict, *, apply: bool, force: bool = False) -> str:
-        """"write" | "unchanged" | "held". apply 가 거짓이면 판정만 하고 쓰지 않는다."""
-        verdict = decide_write(self.get(doc["_id"]), doc, force=force)
-        if verdict == "write" and apply:
+    def write(self, doc: dict, existing: Optional[dict], *, apply: bool, hold_removals: bool,
+              force: bool = False) -> Decision:
+        """`existing`(이미 읽은 저장 문서)과 견줘 판정하고 반영한다. apply 가 거짓이면 판정만 한다.
+
+        새 문서를 쓰면 `removal_watch` 기록은 함께 사라진다. "pending" 은 간선이나 판본이 달라졌으면 `merged` 를 쓰고, 같으면 간선·updated_at 은
+        두고 `removal_watch` 만 갱신한다. "unchanged" 는 남은 `removal_watch` 를 지우고, "held"(급감)는 아무것도 건드리지 않는다."""
+        decision = decide_write(existing, doc, force=force, hold_removals=hold_removals)
+        if not apply:
+            return decision
+        if decision.verdict in ("write", "removed"):
             self.collection.replace_one({"_id": doc["_id"]}, doc, upsert=True)
-        return verdict
+        elif decision.verdict == "pending":
+            changed = (decision.merged["edges_hash"] != existing.get("edges_hash")
+                       or not same_version(existing, decision.merged))
+            kept = {**(decision.merged if changed else existing), "removal_watch": decision.removal_watch}
+            if kept != existing:
+                self.collection.replace_one({"_id": doc["_id"]}, kept)
+        elif decision.verdict == "unchanged" and existing.get("removal_watch"):
+            self.collection.replace_one({"_id": doc["_id"]}, {k: v for k, v in existing.items() if k != "removal_watch"})
+        return decision
 
     def stale_owners(self, live_owner_keys: Iterable[str], kinds=("delegation", "hierarchy")) -> List[str]:
         """주인(현행 법령)이 없어진 관계 문서 `_id` 목록. 일일 단계는 지우지 않고 `relation:prune` 만 쓴다."""

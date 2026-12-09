@@ -2,6 +2,9 @@
 
 설정(`config.RELATION_SYNC.enabled`)이 꺼져 있으면 아무것도 하지 않는다. 어떤 실패도 일일 실행의 종료코드를 바꾸지 않는다
 (수집 실패로 세지 않고 일일 요약 줄만 WARN 으로 만든다, 설계 8절). 결과는 `--out` JSON 으로 남겨 일일 요약이 읽는다.
+
+판본(MST)이 같아도 법제처 연결 자료는 달라질 수 있어(2026-12-08 핵심 18건 위임 간선이 같은 날 3,331 → 3,437) 매번 다시
+계산한다(`recheck`). 해시가 같으면 쓰지 않고, 간선은 3번의 검사 회차에 이어 빠질 때만 뺀다(보류는 이 일일 단계만, `sync_plan.decide_write`).
 """
 import argparse
 import json
@@ -20,8 +23,12 @@ def run(out_path: str = "") -> dict:
         from scripts.core.database.mongo_client import get_mongo_db
         from scripts.core.lawgokr_maintenance import probe_maintenance
         from scripts.core.relations.sync import run_sync
-        summary = run_sync(get_mongo_db(), apply=True, scope=RELATION_SYNC.scope,
+        if RELATION_SYNC.scope != "core":  # 전체 범위는 체계도 이름 읽기만으로 시간 상한을 넘겨 매일 아무것도 못 한다
+            logger.error("일일 관계 동기화는 scope=core 만 된다(설정: %s)", RELATION_SYNC.scope)
+            raise ValueError("relation daily scope")
+        summary = run_sync(get_mongo_db(), apply=True, scope=RELATION_SYNC.scope, recheck=True,
                            pause_seconds=RELATION_SYNC.pause_seconds, maintenance=probe_maintenance,
+                           resume=True, hold_removals=True,
                            deadline=time.monotonic() + RELATION_SYNC.time_budget_seconds)
         result = summary.as_dict()
     except Exception as exc:  # noqa: BLE001 - 단계 전체 실패도 일일 실행을 막지 않는다

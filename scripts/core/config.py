@@ -266,10 +266,9 @@ def get_scraper_list() -> list:
 
 @dataclass(frozen=True)
 class RelationSyncConfig:
-    """일일 실행 끝의 관계 동기화 단계. 기본 꺼짐: 운영 `law_relation` 컬렉션·색인을 만들고 첫 채우기를 검수한 뒤
-    별도 PR 에서 켠다(설계 10절 이행 순서)."""
-    enabled: bool = False
-    scope: str = "core"             # "core": 핵심 18건 | "all": 현행 법령 전체
+    """일일 실행 끝의 관계 동기화 단계. 운영 첫 채우기(핵심 18건)를 검수하고 2026-12-08 에 켰다(설계 10절 이행 순서)."""
+    enabled: bool = True
+    scope: str = "core"             # 일일 단계는 "core"(핵심 18건)만 된다. 전체("all")는 수동 relation:sync 로
     pause_seconds: float = 1.0      # Open API 호출 사이 간격
     time_budget_seconds: int = 20 * 60
 

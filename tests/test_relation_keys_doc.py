@@ -134,13 +134,13 @@ def test_decide_write_unchanged_changed_and_hold():
     src = {"mst": "9", "depends_on": {}}
     edges = [_edge(str(i), f"law:2:{i}") for i in range(10)]
     old = doc.build_doc("delegation", owner, src, edges, now="t")
-    assert decide_write(None, old) == "write"
-    assert decide_write(old, doc.build_doc("delegation", owner, src, list(reversed(edges)), now="t2")) == "unchanged"
+    assert decide_write(None, old, hold_removals=False).verdict == "write"
+    assert decide_write(old, doc.build_doc("delegation", owner, src, list(reversed(edges)), now="t2"), hold_removals=False).verdict == "unchanged"
     more = doc.build_doc("delegation", owner, src, edges + [_edge("11", "law:2:11")])
-    assert decide_write(old, more) == "write"
+    assert decide_write(old, more, hold_removals=False).verdict == "write"
     shrunk = doc.build_doc("delegation", owner, src, edges[:4])
-    assert decide_write(old, shrunk) == "held"
-    assert decide_write(old, shrunk, force=True) == "write"
+    assert decide_write(old, shrunk, hold_removals=False).verdict == "held"
+    assert decide_write(old, shrunk, force=True, hold_removals=False).verdict == "write"
 
 
 def test_needs_rebuild_rules():
@@ -160,7 +160,7 @@ def test_same_mst_new_effective_version_rebuilds_and_rewrites():
     assert not needs_rebuild(old, "9", {}, "9-20260101")
     assert needs_rebuild(old, "9", {}, "9-20261001")                 # MST 는 같고 시행일만 달라진 분할 시행
     moved = doc.build_doc("delegation", {**owner, "doc_id": "9-20261001"}, {"mst": "9", "depends_on": {}}, edges)
-    assert decide_write(old, moved) == "write"                       # 간선이 같아도 주인 판본 표시는 갱신
+    assert decide_write(old, moved, hold_removals=False).verdict == "write"                       # 간선이 같아도 주인 판본 표시는 갱신
 
 
 def test_normalize_name_treats_only_ascii_digits_as_digits():

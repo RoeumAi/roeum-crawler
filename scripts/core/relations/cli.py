@@ -22,7 +22,7 @@ def cmd_sync(args) -> int:
         return 2
     summary = run_sync(_db(), apply=args.apply, kinds=kinds, scope=args.scope,
                        owner_ids=[o for o in args.owner.split(",") if o] if args.owner else None,
-                       force=args.force, pause_seconds=args.pause)
+                       force=args.force, recheck=args.recheck, pause_seconds=args.pause)
     mode = "저장" if args.apply else "미리 보기(쓰기 없음)"
     print(f"[{mode}] {summary.as_dict()}")
     total = 0
@@ -86,6 +86,7 @@ def main(argv=None) -> int:
     sync.add_argument("--kind", default="", help="delegation,hierarchy")
     sync.add_argument("--owner", default="", help="법령ID(쉼표). 비우면 범위 전체")
     sync.add_argument("--scope", choices=("core", "all"), default="core")
+    sync.add_argument("--recheck", action="store_true", help="판본이 같아도 다시 계산한다(급감 막이는 유지)")
     sync.add_argument("--force", action="store_true", help="판정·간선 급감 막이를 무시하고 다시 쓴다")
     sync.add_argument("--pause", type=float, default=1.0, help="Open API 호출 간격(초)")
     sync.set_defaults(func=cmd_sync)

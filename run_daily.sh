@@ -142,7 +142,7 @@ done
 "$PYTHON" -u scripts/core/flows/refresh_current_status_flow.py 2>&1 | log
 REFRESH_EXIT_CODE=${PIPESTATUS[0]}
 
-# 법령 관계 정보 동기화(설정 relation_sync 기본 꺼짐 — 꺼져 있으면 아무 일도 하지 않는다). 실패해도 종료코드에 영향 없음.
+# 법령 관계 정보 동기화(config.RELATION_SYNC: 켜짐·핵심 18건, 매번 다시 계산해 달라진 것만 저장). 실패해도 종료코드에 영향 없음.
 RELATION_JSON="$RESULT_DIR/relation.json"
 "$PYTHON" -u -m scripts.core.relations.daily --out "$RELATION_JSON" 2>&1 | log || true
 

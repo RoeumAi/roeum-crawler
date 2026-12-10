@@ -1,14 +1,15 @@
 """수집 범위 '검토 대기' 공용 도구 — `python3 manual.py scope:review list|migrate|admit|reject --collection <이름>`.
 
 판정 값은 in(저장)·review(검토 대기)·out(제외)이다. 컬렉션마다 어댑터를 ADAPTERS 에 등록한다
-(판례 `case` = case_screened_out). 위원회 결정문(lawgokr_scope_checks) 어댑터는 그쪽 PR 이 같은 모양으로 더한다:
-어댑터는 action(list·migrate·admit)별 함수를 가진다. 기본은 미리 보기, 쓰기는 --apply.
+(판례 `case` = case_screened_out, 인권위 `nhrck_decision`·개인정보위 `ppc_decision` = lawgokr_scope_checks).
+어댑터는 action(list·migrate·admit·reject)별 함수를 가진다(위원회 어댑터는 list·admit·reject, 함수는 scripts.core.committee_review). 기본은 미리 보기, 쓰기는 --apply.
 """
 import argparse
 import asyncio
 import sys
 
 from scripts.case import review_queue as rq
+from scripts.core.committee_review import NHRCK_ADAPTER, PPC_ADAPTER
 
 
 def _case_list() -> int:
@@ -74,14 +75,15 @@ def _case_reject(ids: list, apply: bool) -> int:
 
 ADAPTERS = {"case": {"list": lambda a: _case_list(), "migrate": lambda a: _case_migrate(a.apply),
                      "admit": lambda a: _case_admit(a.ids, a.apply),
-                     "reject": lambda a: _case_reject(a.ids, a.apply)}}
+                     "reject": lambda a: _case_reject(a.ids, a.apply)},
+            "nhrck_decision": NHRCK_ADAPTER, "ppc_decision": PPC_ADAPTER}
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="manual.py scope:review", description=__doc__.split("\n\n")[0])
     ap.add_argument("action", choices=("list", "migrate", "admit", "reject"))
     ap.add_argument("--collection", required=True, choices=sorted(ADAPTERS))
-    ap.add_argument("--ids", nargs="+", default=[], metavar="ID", help="admit 할 판례일련번호 등 문서 ID")
+    ap.add_argument("--ids", nargs="+", default=[], metavar="ID", help="admit·reject 할 문서 ID(판례는 일련번호, 위원회 결정문은 nhrck_2782·ppc_10899)")
     ap.add_argument("--apply", action="store_true", help="운영 DB 에 실제로 쓴다(없으면 미리 보기)")
     args = ap.parse_args(argv)
     if args.action in ("admit", "reject") and not args.ids:

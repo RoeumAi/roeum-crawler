@@ -654,6 +654,17 @@ class ReviewToolTest(unittest.TestCase):
         self.assertEqual((out["added"], len(out["failed"])), ([], 1))
         self.assertEqual(self.db["nhrck_decision"].docs, [])
 
+    def test_scope_review_registers_both_committee_collections_with_the_shared_flags(self):
+        from scripts.tools import scope_review
+        for name in ("nhrck_decision", "ppc_decision"):
+            self.assertEqual(set(scope_review.ADAPTERS[name]), {"list", "admit", "reject"})
+        calls = []
+        with patch.object(self.tool, "add_docs", side_effect=lambda ids, apply, only=None, **k: calls.append((ids, apply, only)) or
+                          {"added": [], "preview": [], "failed": []}):
+            self.assertEqual(scope_review.main(["admit", "--collection", "ppc_decision", "--ids", "ppc_9"]), 0)
+            self.assertEqual(scope_review.main(["admit", "--collection", "ppc_decision", "--ids", "ppc_9", "--apply"]), 0)
+        self.assertEqual(calls, [(["ppc_9"], False, "ppc"), (["ppc_9"], True, "ppc")])
+
     def test_add_rejects_ids_that_are_not_scoped_targets(self):
         with self.assertRaises(ValueError):
             self.tool.split_doc_id("nlrc_12")

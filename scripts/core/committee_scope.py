@@ -7,8 +7,7 @@
 - review 애매 → 저장하지 않고 `lawgokr_scope_checks` 에 verdict='review' 로 보관한다(다시 묻지 않음, 예은 님이 목록에서 고른다).
 - exclude 아님 → `lawgokr_scope_checks` 에 verdict='out' 로 남겨 다시 묻지 않는다.
 판 번호(SCOPE_RULE_VERSION)를 올리면 자동 판정 기록을 다시 판정한다(사람 결정 manual_verdict 는 판 번호와 무관하게 유지).
-이미 저장된 문서가 지금 기준으로 exclude·review 가 되면 문서는 건드리지 않고 verdict='review'·reason='stored_but_now_out' 으로 기록해
-검토 목록에 올린다(사람이 reject·add 로 정한다). 매일 다시 받지 않는다.
+이미 저장된 문서는 다시 판정하지 않는다(save_incomplete 재수집은 판정 없이 채우기만 한다).
 
 - nhrck: 분류명이 고용 단계이거나 성희롱·직장 내 괴롭힘이 나오면 keep. 사건명 규칙·'교육' 조건부는 review. 칸은
   사건명·결정요지·주문요지·분류명만 본다(본문 전체에서 단어가 한 번 나오는 것까지 넣으면 유엔 보고서 의견 같은 정책 문서가 섞인다).

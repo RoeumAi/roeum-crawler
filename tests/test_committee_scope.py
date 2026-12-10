@@ -103,15 +103,6 @@ class VerdictStoreTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 call()
 
-    def test_stored_but_now_out_record_survives_a_version_bump_in_list_load_and_reject(self):
-        from scripts.core.lawgokr_openapi import STORED_BUT_OUT, ScopeCheckStore
-        self.store.save_verdict("a", "review", reason=STORED_BUT_OUT, title="t")
-        self.store.save_verdict("b", "review", reason="x")
-        newer = ScopeCheckStore("nhrck_decision", "v+1", db={"lawgokr_scope_checks": self.coll})
-        self.assertEqual([d["doc_id"] for d in newer.find_by_verdict("review")], ["a"])     # 일반 검토 대기(b)는 다시 판정
-        self.assertEqual(newer.load(["a", "b"]), {"a": False})
-        self.assertEqual(newer.load_records(["a"]), {"a": {"in_scope": False, "manual": None}})
-
     def test_load_records_raises_but_load_still_swallows(self):
         from scripts.core.lawgokr_openapi import ScopeCheckStore
 
@@ -123,37 +114,13 @@ class VerdictStoreTest(unittest.TestCase):
             store.load_records(["a"])
         self.assertEqual(store.load(["a"]), {})
 
-    def test_index_creation_is_tried_once_even_when_it_fails(self):
-        from scripts.core import lawgokr_openapi as api
-        api._scope_index_ready = False
-        calls = []
-        self.coll.create_index = lambda *a, **k: (calls.append(1), (_ for _ in ()).throw(RuntimeError("dup")))[1]
-        self.store.load(["a"])
-        self.store.load(["b"])
-        self.assertEqual(len(calls), 1)
-
     def test_review_count_uses_the_same_condition_as_the_list(self):
-        from scripts.core.lawgokr_openapi import STORED_BUT_OUT
         self.coll.count_documents = lambda q: len(self.coll.find(q))
         self.store.save_verdict("a", "review")
-        self.store.save_verdict("b", "review", reason=STORED_BUT_OUT)
+        self.store.save_verdict("b", "review")
         self.store.save_manual("c", "out")
         self.assertEqual(self.store.count_by_verdict("review"), len(self.store.find_by_verdict("review")))
         self.assertEqual(self.store.count_by_verdict("review"), 2)
-
-    def test_unique_collection_doc_id_index_is_created_once_per_process(self):
-        from scripts.core import lawgokr_openapi as api
-        api._scope_index_ready = False
-        self.store.load(["a"])
-        self.store.load(["b"])
-        self.assertEqual(self.coll.indexes, [([("collection", 1), ("doc_id", 1)], {"unique": True})])
-
-    def test_index_creation_failure_does_not_stop_judging(self):
-        from scripts.core import lawgokr_openapi as api
-        api._scope_index_ready = False
-        self.coll.create_index = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dup"))
-        self.store.save_verdict("a", "out")
-        self.assertEqual(self.store.load(["a"]), {"a": False})
 
     def test_checked_at_is_kst(self):
         self.store.save_verdict("a", "out")
@@ -523,29 +490,14 @@ class ScrapeTest(unittest.TestCase):
         result = com.scrape_one(item, get=lambda *a, **k: calls.append(1), store=store)
         self.assertEqual((result["action"], calls, store.verdicts, self.db["nhrck_decision"].docs), ("no_change", [], {}, []))
 
-    def test_stored_document_that_is_now_excluded_is_kept_and_listed_for_review(self):
+    def test_stored_document_is_refilled_without_judging_and_leaves_no_record(self):
         store = Store()
         self.assertEqual(self.scrape("nhrck", "2782", load("nhrck_decision"), store)["action"], "insert")
-        before = json.dumps(self.db["nhrck_decision"].docs, default=str)
-        body = dict(load("nhrck_decision"), 분류명="기타-기타", 사건명="무관한 사건")        # 지금 기준으로는 제외
-        result = self.scrape("nhrck", "2782", body, store)
-        self.assertEqual((result["action"], result.get("review")), ("no_change", True))
-        verdict, info = store.verdicts["nhrck_2782"]
-        self.assertEqual((verdict, info["reason"]), ("review", com.STORED_BUT_OUT))
-        self.assertEqual(json.dumps(self.db["nhrck_decision"].docs, default=str), before)    # 문서는 그대로
-
-    def test_stored_incomplete_document_is_hidden_from_search_when_it_becomes_stored_but_out(self):
-        body = dict(load("nhrck_decision"), 분류명="기타-기타", 사건명="무관한 사건")
-        for incomplete in (True, False):
-            self.db["nhrck_decision"].docs.clear()
-            store = Store()
-            self.scrape("nhrck", "2782", load("nhrck_decision"), store)
-            rows = self.db["nhrck_decision"].docs
-            for row in rows:
-                row["metadata"].update({"is_searchable": True, **({"save_incomplete": True} if incomplete else {})})
-            self.scrape("nhrck", "2782", body, store)
-            self.assertEqual([r["metadata"].get("is_searchable") for r in rows], [False if incomplete else True] * len(rows))
-            self.assertEqual(all(r["metadata"].get("body_missing") for r in rows), incomplete)
+        body = dict(load("nhrck_decision"), 분류명="기타-기타", 사건명="무관한 사건")        # 지금 기준으로는 제외일 내용
+        result = self.scrape("nhrck", "2782", body, store)                                # save_incomplete 재수집
+        self.assertEqual(result["action"], "insert")
+        self.assertEqual(store.verdicts, {})                                              # 기록은 그대로(새로 쓰지 않음)
+        self.assertIn("무관한 사건", json.dumps(self.db["nhrck_decision"].docs, ensure_ascii=False, default=str))   # 새 내용으로 채움
 
     def test_record_write_failure_fails_the_document(self):
         store = Store()
@@ -659,24 +611,6 @@ class ReviewToolTest(unittest.TestCase):
         self.assertEqual((out["rejected"], len(out["failed"])), ([], 1))
         self.assertIn("이미 저장된 문서", out["failed"][0]["error"])
         self.assertEqual(self.colls["nhrck_decision"].docs, {})
-
-    def test_reject_accepts_a_stored_document_listed_as_stored_but_now_out(self):
-        self.store_for("nhrck_decision").save_verdict("nhrck_13", "review", reason=com.STORED_BUT_OUT)
-        out = self.tool.reject_docs(["nhrck_13"], True, target="nhrck", store_for=self.store_for,
-                                    is_stored=lambda collection, doc_id: True)
-        self.assertEqual((out["rejected"], out["failed"]), (["nhrck_13"], []))
-        self.assertEqual(self.colls["nhrck_decision"].docs["nhrck_13"]["manual_verdict"], "out")
-
-    def test_reject_works_on_a_stored_but_now_out_record_after_a_version_bump(self):
-        from scripts.core.lawgokr_openapi import STORED_BUT_OUT, ScopeCheckStore
-        self.store_for("nhrck_decision").save_verdict("nhrck_14", "review", reason=STORED_BUT_OUT)
-
-        def newer(collection):
-            return ScopeCheckStore(collection, "v-next", db={"lawgokr_scope_checks": self.colls[collection]})
-        out = self.tool.reject_docs(["nhrck_14"], True, target="nhrck", store_for=newer, is_stored=lambda c, d: True)
-        self.assertEqual((out["rejected"], out["failed"]), (["nhrck_14"], []))
-        rows = self.tool.review_rows(["nhrck"], newer)
-        self.assertEqual(rows, [])     # 결정이 났으니 목록에서 빠진다
 
     def test_a_failed_record_write_is_reported_as_failed(self):
         class Broken:

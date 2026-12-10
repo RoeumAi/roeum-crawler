@@ -6,7 +6,7 @@
 
   --list [--target nhrck|ppc]   검토 대기 목록을 md 표로 출력(조회만, DB 읽기)
   --reject ID [ID ...] [--apply] 검토 대기이거나 기록 없는 건(빈 응답으로 실패하던 건 포함)을 제외(manual_verdict='out')로 바꿈.
-                                저장된 문서(저장됐지만 지금 기준 제외로 목록에 오른 건은 가능)·이미 판정된 건은 거절한다
+                                저장된 문서·이미 판정된 건은 거절한다
   --add ID [ID ...] [--apply]   고른 결정문(예: nhrck_2782 ppc_10899)을 범위 판정 없이 저장하고 사람 결정(manual_verdict='in')으로 남긴다
 
 기본은 미리 보기다. 운영 DB 에는 --apply 를 줄 때만 쓴다(공용 도구 `scripts/tools/scope_review.py`(#105)의 ADAPTERS 에 `NHRCK_ADAPTER`·`PPC_ADAPTER` 가
@@ -18,7 +18,7 @@ from typing import Callable, Optional
 
 from scripts.core import committee_scope as scope
 from scripts.core import lawgokr_committee as com
-from scripts.core.lawgokr_openapi import MANUAL_IN, MANUAL_OUT, STORED_BUT_OUT
+from scripts.core.lawgokr_openapi import MANUAL_IN, MANUAL_OUT
 
 
 def _targets(only: Optional[str]) -> list:
@@ -67,11 +67,9 @@ def reject_docs(doc_ids: list, apply: bool, *, target: Optional[str] = None, sto
             store = store_for(com.TARGETS[found].collection)
             rec = store.record(doc_id)
             current = rec.get("manual_verdict") or rec.get("verdict")
-            stored_review = rec.get("reason") == STORED_BUT_OUT     # 저장됐지만 지금 기준 제외: 사람이 제외로 정할 수 있다
-            version_ok = rec.get("fingerprint") == store.fingerprint or stored_review   # 저장됐지만 제외 기록은 판 번호 무관
-            if rec and (current != scope.RECORD_REVIEW or rec.get("manual_verdict") or not version_ok):
+            if rec and (current != scope.RECORD_REVIEW or rec.get("manual_verdict") or rec.get("fingerprint") != store.fingerprint):
                 raise ValueError(f"검토 대기가 아님(현재 판정: {current or '없음'}) — 거절")
-            if not stored_review and is_stored(com.TARGETS[found].collection, doc_id):
+            if is_stored(com.TARGETS[found].collection, doc_id):
                 raise ValueError("이미 저장된 문서라 제외로 바꾸지 않음 — 거절")
             if not apply:
                 out["preview"].append({"doc_id": doc_id})

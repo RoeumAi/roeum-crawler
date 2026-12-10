@@ -23,7 +23,7 @@ from scripts.core import committee_scope as scope
 from scripts.core import provenance as prov
 from scripts.core.config import LAWGO_OC
 from scripts.core.database.section_chunks import save_section_chunks
-from scripts.core.lawgokr_openapi import MANUAL_IN, MANUAL_OUT, SERVICE_URL, STORED_BUT_OUT, OpenApiError, ScopeCheckStore, request_json, search
+from scripts.core.lawgokr_openapi import MANUAL_IN, MANUAL_OUT, SERVICE_URL, OpenApiError, ScopeCheckStore, request_json, search
 from scripts.core.run_report import note_queue_wait, record_failure, retry_detail_fetch, strip_oc
 
 logger = logging.getLogger(__name__)
@@ -524,31 +524,17 @@ def is_stored(collection: str, doc_id: str) -> bool:
     return get_mongo_db()[collection].find_one({"doc_id": doc_id}, {"_id": 1}) is not None
 
 
-def exclude_incomplete_from_search(collection: str, doc_id: str) -> int:
-    """일부 섹션만 저장된 문서(metadata.save_incomplete)의 조각을 검색에서 뺀다. 지금 기준 제외라 더는 다시 받아 채우지 않으므로
-    불완전한 본문이 검색에 남지 않게 기존 검색 제외 표시(body_missing·is_searchable=false)를 붙인다."""
-    from scripts.core.database.mongo_client import get_mongo_db
-    marks = {f"metadata.{key}": value for key, value in prov.search_exclusion_meta(True).items()}
-    result = get_mongo_db()[collection].update_many({"doc_id": doc_id, "metadata.save_incomplete": True}, {"$set": marks})
-    return int(getattr(result, "modified_count", 0) or 0)
-
-
 def _scoped_outcome(target: str, seq: str, doc_id: str, body: dict, skips, save_to_db: bool, manual=None):
     """인권위·개인정보위 상세 하나의 판정 처리. 판정 칸이 빈 응답은 EmptyJudgingFields 로 실패시킨다. 저장할 문서면 (칸, 판정)을, 끝난 결과가 있으면 결과 dict 를 돌려준다."""
     field = scoped_fields(target, body)
     if manual == MANUAL_IN:
         return field, scope.Verdict(scope.KEEP, scope.REASON_MANUAL)
+    if save_to_db and is_stored(TARGETS[target].collection, doc_id):
+        # 이미 저장된 문서의 재수집(save_incomplete)은 판정 없이 채우기만 한다 — 저장된 문서는 다시 판정하지 않는다.
+        return field, scope.Verdict(scope.KEEP, scope_verdict(target, field).reason)
     if judging_fields_empty(target, field):
         raise EmptyJudgingFields(f"law.go.kr Open API 상세에 범위 판정에 쓰는 칸이 모두 비어 있음({target})")
     verdict = scope_verdict(target, field)
-    if verdict.verdict != scope.KEEP and save_to_db and is_stored(TARGETS[target].collection, doc_id):
-        # 문서는 건드리지 않는다. 검토 대기로 기록해 검토 목록에 나오게 하고(사람이 reject·add 로 정함) 매일 다시 받지 않게 한다.
-        logger.warning("%s 저장돼 있지만 지금 기준 %s(%s) — 검토 대기로 기록", doc_id, verdict.verdict, verdict.reason)
-        hidden = exclude_incomplete_from_search(TARGETS[target].collection, doc_id)
-        if hidden:
-            logger.warning("%s 본문이 불완전한 저장 문서라 검색에서 뺌(조각 %d)", doc_id, hidden)
-        skips.save_verdict(doc_id, scope.RECORD_REVIEW, reason=STORED_BUT_OUT, **review_info(target, field, seq))
-        return {"doc_id": doc_id, "status": "success", "action": "no_change", "review": True}
     if verdict.verdict == scope.EXCLUDE:
         logger.info("%s 저장하지 않음: 범위 밖", doc_id)
         if save_to_db:

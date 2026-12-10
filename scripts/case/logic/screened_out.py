@@ -46,6 +46,15 @@ def save(doc_id: str, url: str, keyword_hit: dict, verdict, db=None, now=None) -
         return False
 
 
+def has_case_row(doc_id: str, db=None) -> bool:
+    """case 에 활성 행(is_active 칸이 없는 옛 행 포함)이 있는지 — 저장 완료 여부와 상관없이(일부 저장 포함). 저장된 판례는 다시
+    거르지 않고(재수집은 채우기만), 사람이 reject 하거나 검토 목록에 올리지도 않는다. 읽기 실패는 그대로 올린다."""
+    if db is None:
+        from scripts.core.database.mongo_client import get_mongo_db
+        db = get_mongo_db()
+    return db["case"].find_one({"doc_id": str(doc_id), "metadata.is_active": {"$ne": False}}, {"_id": 1}) is not None
+
+
 def manual_verdict(doc_id: str, db=None):
     """사람이 남긴 결정('in'|'out'). 결정이 없으면 None. 읽기 실패는 그대로 올린다(호출자가 그 문서를 실패로 다룬다)."""
     rec = _coll(db).find_one({"doc_id": str(doc_id)}, {"manual_verdict": 1})

@@ -176,6 +176,16 @@ class ManualDecisionTest(unittest.TestCase):
         d = db[screened_out.COLLECTION].docs
         self.assertEqual((d[0]["manual_verdict"], d[1].get("manual_verdict"), d[2]["manual_verdict"]), ("out", None, "in"))
 
+    def test_reject_refuses_a_case_already_in_case_even_when_partly_saved(self):
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.extend([rec("1", "B", 2, verdict="review", rules_version=2),
+                                                 rec("2", "B", 2, verdict="review", rules_version=2)])
+        db["case"].docs.append({"doc_id": "1", "metadata": {"is_active": True, "save_incomplete": True}})
+        db["case"].docs.append({"doc_id": "2", "metadata": {"is_active": False}})    # 비활성 행만 있으면 대상
+        out = rq.reject_cases(["1", "2"], db)
+        self.assertEqual((out["rejected"], out["skipped"]), (["2"], ["1"]))
+        self.assertNotIn("manual_verdict", db[screened_out.COLLECTION].docs[0])
+
     def test_record_write_failure_is_reported_and_makes_the_exit_code_1(self):
         from unittest.mock import patch
         from scripts.tools import scope_review
@@ -267,7 +277,7 @@ class ListSavedTest(unittest.TestCase):
         db["case"].docs.append({"doc_id": "1", "metadata": {"is_active": True}})
         buf = io.StringIO()
         with patch.object(rq, "_coll", lambda d=None: screened_out._coll(db)), \
-             patch.object(rq, "_in_case", lambda doc_id, d=None: doc_id == "1"), \
+             patch.object(screened_out, "has_case_row", lambda doc_id, d=None: doc_id == "1"), \
              patch.object(rq, "fetch_review_rows", lambda recs: [{"doc_id": r["doc_id"], "score": r["score"]} for r in recs]), \
              redirect_stdout(buf):
             scope_review.main(["list", "--collection", "case"])

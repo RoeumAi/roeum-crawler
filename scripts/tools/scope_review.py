@@ -14,7 +14,7 @@ from scripts.core.committee_review import NHRCK_ADAPTER, PPC_ADAPTER
 
 def _case_list() -> int:
     recs = list(rq._coll().find({"verdict": rq.REVIEW, "manual_verdict": {"$exists": False}}, {"_id": 0}))
-    saved = [r for r in recs if rq._in_case(r["doc_id"])]  # 이미 case 에 들어간 건은 검토 대기가 아니다
+    saved = [r for r in recs if rq.screened_out.has_case_row(r["doc_id"])]  # 이미 case 에 있는 건(일부 저장 포함)은 검토 대기가 아니다
     recs = [r for r in recs if r not in saved]
     if saved:
         print(f"이미 case 에 있어 뺌 {len(saved)}건: {', '.join(r['doc_id'] for r in saved)}", file=sys.stderr)

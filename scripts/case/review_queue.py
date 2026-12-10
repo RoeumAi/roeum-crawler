@@ -203,12 +203,12 @@ async def add_cases(doc_ids: list, scrape, db=None, provider=provider_from_api, 
 
 
 def reject_cases(doc_ids: list, db=None) -> dict:
-    """검토 대기 중인 판례만 '넣지 않음'(manual_verdict='out')으로 닫는다. 그 밖의 ID 는 건너뛰고 알린다."""
+    """검토 대기 중이고 case 에 아직 없는 판례만 '넣지 않음'(manual_verdict='out')으로 닫는다. 그 밖의 ID 는 건너뛰고 알린다."""
     out = {"rejected": [], "skipped": [], "record_failed": []}
     for doc_id in doc_ids:
         rec = _coll(db).find_one({"doc_id": str(doc_id)}) or {}
-        if effective_verdict(rec) != REVIEW:
-            out["skipped"].append(doc_id)
+        if effective_verdict(rec) != REVIEW or screened_out.has_case_row(doc_id, db):
+            out["skipped"].append(doc_id)     # 검토 대기가 아니거나 case 에 이미 있는 판례(저장 문서는 reject 하지 않는다)
         else:
             (out["rejected"] if set_manual(doc_id, "out", db) else out["record_failed"]).append(doc_id)
     return out

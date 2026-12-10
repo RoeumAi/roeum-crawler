@@ -221,7 +221,16 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
             # 저장·재판정하지 않는다(다시 넣으려면 scope:review admit — 그 수동 저장만 이 건너뜀을 통과한다).
             logger.info(f"✋ {doc_id}: 사람 결정(out)이 있어 저장·재판정하지 않습니다")
             return {"doc_id": doc_id, "status": "success", "action": "no_change"}
-        verdict = screen_keyword_hit(keyword_hit, chunks)
+        if save_to_db and (keyword_hit or {}).get("screens"):    # 거르기 규칙이 있는 키워드 판례만 저장 여부를 본다
+            try:
+                stored = await asyncio.to_thread(screened_out.in_case, doc_id)
+            except Exception as exc:  # noqa: BLE001 - 저장 여부를 모르면 거르기 기록을 쓰지 않고 실패로 돌려 다시 시도한다
+                logger.error(f"{doc_id}: case 저장 여부 읽기 실패: {type(exc).__name__}")
+                return {"doc_id": doc_id, "status": "failed", "error": "case row read failed"}
+        else:
+            stored = False
+        # 이미 case 에 있는 판례(save_incomplete 재수집 포함)는 다시 거르지 않고 채우기만 한다(기준이 바뀌어도 저장된 문서는 그대로).
+        verdict = None if stored else screen_keyword_hit(keyword_hit, chunks)
         if verdict and verdict.excluded and manual == "in":
             # 사람이 넣기로 한 판례(scope:review admit)는 재수집·규칙 판 변경에도 자동 거르기로 다시 빠지지 않는다.
             logger.info(f"✋ {doc_id}: 사람 결정(in)이 있어 자동 거르기를 건너뜁니다")
@@ -260,6 +269,8 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
         # 본문 없이 메타데이터 줄만 다시 저장한 날(재확인)은 업데이트로 세지 않는다.
         metadata_only = bool(chunks) and all((c.get("metadata") or {}).get("is_metadata_only") for c in chunks)
         result = {"doc_id": doc_id, "status": "success", "action": "no_change" if metadata_only else "insert"}
+        if stored:
+            result["skipped_screening"] = True    # 이미 case 에 있어 거르기를 건너뛰고 채웠다(수동 재판정이 기록에 반영한다)
         if verdict:
             result["screen"] = verdict.record()  # 수동 재판정(scope:review migrate)이 통과 기록에 점수를 남기는 데 쓴다
         return result

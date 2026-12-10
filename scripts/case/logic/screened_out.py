@@ -24,8 +24,19 @@ def load_ids(db=None) -> set:
     """기록된 판례일련번호 집합. 읽지 못하면 빈 집합(그날 한도를 더 쓸 뿐 수집은 계속된다)."""
     try:
         # 사람이 넣은(in) 기록은 case 상태로 판단하므로 건너뛰기 집합에서 뺀다(save_incomplete 재수집이 막히지 않게).
-        return {str(d["doc_id"]) for d in _coll(db).find({}, {"doc_id": 1, "verdict": 1, "manual_verdict": 1})
-                if "in" not in (d.get("verdict"), d.get("manual_verdict"))}
+        ids = {str(d["doc_id"]) for d in _coll(db).find({}, {"doc_id": 1, "verdict": 1, "manual_verdict": 1})
+               if "in" not in (d.get("verdict"), d.get("manual_verdict"))}
+        # case 에 이미 활성 행이 있는 판례는 건너뛰기에서 뺀다 — 기록이 남아 있어도 저장된 판례의 재수집(채우기)을 막지 않는다.
+        stored = set()
+        if db is None:
+            from scripts.core.database.mongo_client import get_mongo_db
+            db = get_mongo_db()
+        case_coll = db["case"]
+        listed = sorted(ids)
+        for start in range(0, len(listed), 1000):
+            stored |= {str(d["doc_id"]) for d in case_coll.find(
+                {"doc_id": {"$in": listed[start:start + 1000]}, "metadata.is_active": {"$ne": False}}, {"doc_id": 1})}
+        return ids - stored
     except Exception as exc:  # noqa: BLE001
         logger.warning("거르기 제외 기록 읽기 실패(건너뛰기 없이 진행): %s", type(exc).__name__)
         return set()
@@ -44,6 +55,20 @@ def save(doc_id: str, url: str, keyword_hit: dict, verdict, db=None, now=None) -
     except Exception as exc:  # noqa: BLE001
         logger.error("거르기 제외 기록 저장 실패(%s): %s", doc_id, exc)
         return False
+
+
+def in_case(doc_id: str, db=None, complete_only: bool = False) -> bool:
+    """case 에 활성 행(is_active 칸이 없는 옛 행 포함)이 있는지. complete_only 면 저장이 끝난 행(save_incomplete 아님)만 본다.
+
+    complete_only=False(기본)는 일부 저장도 '있음'으로 본다: 저장된 판례는 다시 거르지 않고(재수집은 채우기만), reject 하거나 검토
+    목록에 올리지도 않는다. complete_only=True 는 수동 저장(admit)이 일부 저장·옛 판본을 다시 받으려고 쓴다. 읽기 실패는 그대로 올린다."""
+    if db is None:
+        from scripts.core.database.mongo_client import get_mongo_db
+        db = get_mongo_db()
+    query = {"doc_id": str(doc_id), "metadata.is_active": {"$ne": False}}
+    if complete_only:
+        query["metadata.save_incomplete"] = {"$ne": True}
+    return db["case"].find_one(query, {"_id": 1}) is not None
 
 
 def manual_verdict(doc_id: str, db=None):

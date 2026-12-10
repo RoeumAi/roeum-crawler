@@ -195,6 +195,42 @@ class SaveTest(unittest.TestCase):
         result, db = run(page(body="<p>본문 없음</p>"), url=self.hit("B"))
         self.assertEqual(db[screened_out.COLLECTION].docs, [])
 
+    def test_a_case_already_in_case_is_refilled_without_screening_or_a_record(self):
+        # 저장된 판례(save_incomplete 재수집 포함)는 거르기 규칙이 지금 제외라고 해도 채우기만 하고 기록을 쓰지 않는다
+        db = FakeDB()
+        db["case"].docs.append({"doc_id": "900", "metadata": {"is_active": True, "save_incomplete": True}})
+        result, db = run(page(body=self.long("피고 국민건강보험공단")), db=db, url=self.hit("A", "요양"))
+        self.assertEqual((result["status"], result["action"]), ("success", "insert"))
+        self.assertTrue(result["skipped_screening"])
+        self.assertEqual(db[screened_out.COLLECTION].docs, [])
+        self.assertTrue(len(db["case"].docs) > 1)
+
+    def test_case_lookup_happens_only_for_keyword_hits_with_screens(self):
+        with patch.object(screened_out, "in_case") as lookup:
+            result, db = run(page(body=self.long("피고 갑")), url=self.hit(None))     # 거르기 규칙 없음
+        lookup.assert_not_called()
+        self.assertNotIn("skipped_screening", result)
+
+    def test_load_ids_leaves_out_ids_that_already_have_an_active_case_row(self):
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.extend([{"doc_id": "1", "verdict": "out"}, {"doc_id": "2", "verdict": "review"},
+                                                 {"doc_id": "3", "verdict": "out"}])
+        db["case"].docs.extend([{"doc_id": "1", "metadata": {"is_active": True, "save_incomplete": True}},
+                                {"doc_id": "3", "metadata": {"is_active": False}}])
+        self.assertEqual(screened_out.load_ids(db), {"2", "3"})
+
+    def test_a_missing_or_inactive_case_row_is_still_screened(self):
+        db = FakeDB()
+        db["case"].docs.append({"doc_id": "900", "metadata": {"is_active": False}})
+        result, db = run(page(body=self.long("피고 국민건강보험공단")), db=db, url=self.hit("A", "요양"))
+        self.assertEqual(result["action"], "no_change")
+        self.assertEqual(len(db[screened_out.COLLECTION].docs), 1)
+
+    def test_unreadable_case_row_fails_the_document(self):
+        with patch.object(screened_out, "in_case", side_effect=RuntimeError("down")):
+            result, db = run(page(body=self.long("피고 갑")), url=self.hit("B"))
+        self.assertEqual((result["status"], db["case"].docs, db[screened_out.COLLECTION].docs), ("failed", [], []))
+
     def test_failed_record_save_is_a_failure(self):
         with patch.object(screened_out, "save", return_value=False):
             result, db = run(page(body=self.long("피고 갑")), url=self.hit("B"))

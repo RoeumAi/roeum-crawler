@@ -55,7 +55,7 @@ NHRCK_HARASSMENT = re.compile(r"성희롱")
 NHRCK_WORKPLACE = re.compile(r"근로자|(?<!교)직원|종사자|비정규직|고용(?!노동부|보험|센터)|직장|사업장|사업주")   # '사용자' 는 서비스 이용자 뜻도 있어 뺀다
 # 분류명이 '기타-성별' 처럼 단계 없이 붙어도 사건명이 고용 차별이라고 밝힌 건.
 # (표본 확인: '공동생활가정 종사자에 대한 임금차별'·'공무직 …에 대한 차별'처럼 분류가 재화 이용·기타로 붙은 고용 차별 11건)
-NHRCK_EMPLOYMENT_TITLE = re.compile(r"고용\s*차별|(?:임금|채용|승진|해고|근로자|공무직|종사자|직원)[^,.]{0,20}차별")
+NHRCK_EMPLOYMENT_TITLE = re.compile(r"고용\s*차별|(?:임금|채용|승진|해고|근로자|공무직|종사자|(?<!교)직원)[^,.]{0,20}차별")
 
 
 def _stage_tokens(category: str) -> list:
@@ -111,9 +111,11 @@ def nhrck_judging_empty(title: str, category: str, summary: str, order: str) -> 
     return not any((v or "").strip() for v in (title, category, summary, order))
 
 
-# 진정인·피해자 명단('<별지 1>○ 진정인 명단 1. 박○○ … 피해자 명단 …')은 다음 별지 표시까지 지운다.
+# 진정인·피해자 명단('<별지 1>○ 진정인 명단 1. 박○○ … 피해자 명단 …')은 명단 제목과 번호 붙은 이름 항목('1. 박○○')만 지운다.
+# 항목이 끝나거나 빈 줄이 나오면 멈춰, 명단 뒤의 관련 규정 같은 내용은 남긴다.
 _PARTY_LIST = re.compile(
-    r"○?\s*(?:진정인|피해자|피진정인|피조사자|신청인|피신청인)[^<〈\[\n]{0,10}?명단.*?(?=<별지|〈별지|\[별지|$)", re.DOTALL)
+    r"○?[ \t]*(?:진정인|피해자|피진정인|피조사자|신청인|피신청인)[^<〈\[\n]{0,10}?명단"
+    r"(?:[ \t]*\n?[ \t]*\d+\s*[.)]\s*[^\s<〈\[\d][^\s<〈\[]{0,7}(?:[ \t]*외[ \t]*\d+명)?)*")
 
 
 def strip_party_lists(text: str) -> str:

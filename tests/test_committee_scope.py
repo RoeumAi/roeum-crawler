@@ -123,6 +123,24 @@ class VerdictStoreTest(unittest.TestCase):
             store.load_records(["a"])
         self.assertEqual(store.load(["a"]), {})
 
+    def test_index_creation_is_tried_once_even_when_it_fails(self):
+        from scripts.core import lawgokr_openapi as api
+        api._scope_index_ready = False
+        calls = []
+        self.coll.create_index = lambda *a, **k: (calls.append(1), (_ for _ in ()).throw(RuntimeError("dup")))[1]
+        self.store.load(["a"])
+        self.store.load(["b"])
+        self.assertEqual(len(calls), 1)
+
+    def test_review_count_uses_the_same_condition_as_the_list(self):
+        from scripts.core.lawgokr_openapi import STORED_BUT_OUT
+        self.coll.count_documents = lambda q: len(self.coll.find(q))
+        self.store.save_verdict("a", "review")
+        self.store.save_verdict("b", "review", reason=STORED_BUT_OUT)
+        self.store.save_manual("c", "out")
+        self.assertEqual(self.store.count_by_verdict("review"), len(self.store.find_by_verdict("review")))
+        self.assertEqual(self.store.count_by_verdict("review"), 2)
+
     def test_unique_collection_doc_id_index_is_created_once_per_process(self):
         from scripts.core import lawgokr_openapi as api
         api._scope_index_ready = False
@@ -208,6 +226,10 @@ class NhrckScopeTest(unittest.TestCase):
         for title in ("교원의 학생 성희롱", "교직원의 성희롱", "공무원의 성희롱 발언", "초등학교 교사의 성희롱"):
             self.assertEqual(self.v(title=title, category="기타-성별")[0], scope.REVIEW, title)
         self.assertEqual(self.v(title="직원의 성희롱", category="기타-성별")[0], scope.KEEP)
+
+    def test_teacher_staff_word_is_not_an_employment_title(self):
+        self.assertEqual(self.v(category="기타-기타", title="교직원에 대한 차별")[0], scope.EXCLUDE)
+        self.assertEqual(self.v(category="기타-기타", title="직원에 대한 차별")[0], scope.REVIEW)
 
     def test_the_word_user_alone_is_not_an_employment_context(self):
         self.assertEqual(self.v(title="서비스 사용자에 대한 성희롱", category="기타-성별")[0], scope.REVIEW)
@@ -313,8 +335,15 @@ class PpcScopeTest(unittest.TestCase):
 
     def test_party_lists_are_removed_up_to_the_next_annex(self):
         text = "<별지 1>○ 진정인 명단 1. 박○○ 2. 정○○ ○ 피해자 명단 1. 이○○<별지 2>관련 규정 1. 헌법 제11조"
-        self.assertEqual(scope.strip_party_lists(text), "<별지 1><별지 2>관련 규정 1. 헌법 제11조")
+        self.assertEqual(scope.strip_party_lists(text), "<별지 1> <별지 2>관련 규정 1. 헌법 제11조")
         self.assertEqual(scope.strip_party_lists("<별지>관련 규정 1. 헌법"), "<별지>관련 규정 1. 헌법")
+
+    def test_party_list_stops_at_the_end_of_the_items_and_keeps_what_follows(self):
+        text = "<별지 1>○ 진정인 명단 1. 박○○ 2. 정○○ 3. 이○○\n\n관련 규정 1. 헌법 제11조 2. 국가인권위원회법 제2조"
+        self.assertEqual(scope.strip_party_lists(text), "<별지 1>\n\n관련 규정 1. 헌법 제11조 2. 국가인권위원회법 제2조")
+        same_line = "○ 피해자 명단 1. 김○○ 외 3명 2. 최○○ 관련 규정 1. 헌법"
+        self.assertEqual(scope.strip_party_lists(same_line), "관련 규정 1. 헌법")
+        self.assertEqual(scope.strip_party_lists("결과 ○ 피해자 명단\n별도 설명이 이어진다"), "결과 \n별도 설명이 이어진다")
 
     def test_null_string_is_empty(self):
         self.assertEqual(scope.clean_null("null"), "")
@@ -504,6 +533,19 @@ class ScrapeTest(unittest.TestCase):
         verdict, info = store.verdicts["nhrck_2782"]
         self.assertEqual((verdict, info["reason"]), ("review", com.STORED_BUT_OUT))
         self.assertEqual(json.dumps(self.db["nhrck_decision"].docs, default=str), before)    # 문서는 그대로
+
+    def test_stored_incomplete_document_is_hidden_from_search_when_it_becomes_stored_but_out(self):
+        body = dict(load("nhrck_decision"), 분류명="기타-기타", 사건명="무관한 사건")
+        for incomplete in (True, False):
+            self.db["nhrck_decision"].docs.clear()
+            store = Store()
+            self.scrape("nhrck", "2782", load("nhrck_decision"), store)
+            rows = self.db["nhrck_decision"].docs
+            for row in rows:
+                row["metadata"].update({"is_searchable": True, **({"save_incomplete": True} if incomplete else {})})
+            self.scrape("nhrck", "2782", body, store)
+            self.assertEqual([r["metadata"].get("is_searchable") for r in rows], [False if incomplete else True] * len(rows))
+            self.assertEqual(all(r["metadata"].get("body_missing") for r in rows), incomplete)
 
     def test_record_write_failure_fails_the_document(self):
         store = Store()

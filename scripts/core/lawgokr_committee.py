@@ -433,7 +433,7 @@ def collect_items(targets: tuple, *, max_pages: Optional[int] = None, get: Optio
             for doc_id in items:
                 items[doc_id].setdefault("manual", None)
             try:
-                waiting = len(store.find_by_verdict(scope.RECORD_REVIEW))
+                waiting = store.count_by_verdict(scope.RECORD_REVIEW)
                 logger.info("%s 검토 대기 %d건(검토 목록은 주 1회 `committee_review --list` 로 확인)", targets, waiting)
             except Exception as exc:  # noqa: BLE001 - 안내 로그일 뿐이다
                 logger.warning("검토 대기 건수 읽기 실패: %s", type(exc).__name__)
@@ -524,6 +524,15 @@ def is_stored(collection: str, doc_id: str) -> bool:
     return get_mongo_db()[collection].find_one({"doc_id": doc_id}, {"_id": 1}) is not None
 
 
+def exclude_incomplete_from_search(collection: str, doc_id: str) -> int:
+    """일부 섹션만 저장된 문서(metadata.save_incomplete)의 조각을 검색에서 뺀다. 지금 기준 제외라 더는 다시 받아 채우지 않으므로
+    불완전한 본문이 검색에 남지 않게 기존 검색 제외 표시(body_missing·is_searchable=false)를 붙인다."""
+    from scripts.core.database.mongo_client import get_mongo_db
+    marks = {f"metadata.{key}": value for key, value in prov.search_exclusion_meta(True).items()}
+    result = get_mongo_db()[collection].update_many({"doc_id": doc_id, "metadata.save_incomplete": True}, {"$set": marks})
+    return int(getattr(result, "modified_count", 0) or 0)
+
+
 def _scoped_outcome(target: str, seq: str, doc_id: str, body: dict, skips, save_to_db: bool, manual=None):
     """인권위·개인정보위 상세 하나의 판정 처리. 판정 칸이 빈 응답은 EmptyJudgingFields 로 실패시킨다. 저장할 문서면 (칸, 판정)을, 끝난 결과가 있으면 결과 dict 를 돌려준다."""
     field = scoped_fields(target, body)
@@ -535,6 +544,9 @@ def _scoped_outcome(target: str, seq: str, doc_id: str, body: dict, skips, save_
     if verdict.verdict != scope.KEEP and save_to_db and is_stored(TARGETS[target].collection, doc_id):
         # 문서는 건드리지 않는다. 검토 대기로 기록해 검토 목록에 나오게 하고(사람이 reject·add 로 정함) 매일 다시 받지 않게 한다.
         logger.warning("%s 저장돼 있지만 지금 기준 %s(%s) — 검토 대기로 기록", doc_id, verdict.verdict, verdict.reason)
+        hidden = exclude_incomplete_from_search(TARGETS[target].collection, doc_id)
+        if hidden:
+            logger.warning("%s 본문이 불완전한 저장 문서라 검색에서 뺌(조각 %d)", doc_id, hidden)
         skips.save_verdict(doc_id, scope.RECORD_REVIEW, reason=STORED_BUT_OUT, **review_info(target, field, seq))
         return {"doc_id": doc_id, "status": "success", "action": "no_change", "review": True}
     if verdict.verdict == scope.EXCLUDE:

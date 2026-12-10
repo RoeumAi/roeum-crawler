@@ -9,8 +9,8 @@
                                 저장된 문서(저장됐지만 지금 기준 제외로 목록에 오른 건은 가능)·이미 판정된 건은 거절한다
   --add ID [ID ...] [--apply]   고른 결정문(예: nhrck_2782 ppc_10899)을 범위 판정 없이 저장하고 사람 결정(manual_verdict='in')으로 남긴다
 
-기본은 미리 보기다. 운영 DB 에는 --apply 를 줄 때만 쓴다(공용 도구 `scripts/tools/scope_review.py`(#105)의 ADAPTERS 에 `NHRCK_ADAPTER`·`PPC_ADAPTER` 를
-#105 머지 뒤 rebase 로 한 줄씩 등록한다. 이 모듈은 어댑터 함수만 둔다).
+기본은 미리 보기다. 운영 DB 에는 --apply 를 줄 때만 쓴다(공용 도구 `scripts/tools/scope_review.py`(#105)의 ADAPTERS 에 `NHRCK_ADAPTER`·`PPC_ADAPTER` 가
+등록돼 있어 `manual.py scope:review ... --collection nhrck_decision|ppc_decision` 으로도 쓴다).
 """
 import argparse
 import sys

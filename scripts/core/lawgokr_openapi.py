@@ -204,9 +204,9 @@ def _ensure_scope_index(coll) -> None:
     with _scope_index_lock:
         if _scope_index_ready:
             return
+        _scope_index_ready = True     # 실패해도 '시도함' 으로 표시한다(프로세스당 1회 — 호출마다 다시 시도하지 않는다)
         try:
             coll.create_index([("collection", 1), ("doc_id", 1)], unique=True)
-            _scope_index_ready = True
         except Exception as exc:  # noqa: BLE001
             logger.warning("범위 판정 기록 인덱스 생성 실패: %s", type(exc).__name__)
 
@@ -275,11 +275,18 @@ class ScopeCheckStore:
             {"$set": {"manual_verdict": manual, "manual_at": now, "verdict": manual, "in_scope": manual == MANUAL_IN,
                       "fingerprint": self.fingerprint, "checked_at": now, **info}}, upsert=True)
 
+    def count_by_verdict(self, verdict: str) -> int:
+        """find_by_verdict 와 같은 조건의 건수(안내 로그용)."""
+        return self._coll().count_documents(self._verdict_query(verdict))
+
+    def _verdict_query(self, verdict: str) -> dict:
+        return {"collection": self.collection_name, "verdict": verdict,
+                "$or": [{"fingerprint": self.fingerprint}, {"reason": STORED_BUT_OUT}],
+                "manual_verdict": {"$exists": False}}
+
     def find_by_verdict(self, verdict: str) -> list:
         """현재 판 번호로 남긴 자동 판정 기록과 STORED_BUT_OUT 기록(검토 목록용, 읽기만). 사람 결정이 있는 기록은 뺀다."""
-        return list(self._coll().find({"collection": self.collection_name, "verdict": verdict,
-                                       "$or": [{"fingerprint": self.fingerprint}, {"reason": STORED_BUT_OUT}],
-                                       "manual_verdict": {"$exists": False}}))
+        return list(self._coll().find(self._verdict_query(verdict)))
 
     def save(self, decisions: Dict[str, bool]) -> None:
         if not decisions:

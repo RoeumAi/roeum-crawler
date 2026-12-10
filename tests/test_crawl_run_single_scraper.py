@@ -141,7 +141,7 @@ class NewCollectorOptionsTest(unittest.TestCase):
     ITEMS = [{"url": f"https://x/lawService.do?target=nlrc&ID={i}", "doc_id": f"nlrc_{i}"} for i in (3, 2, 1)]
 
     def test_new_collectors_are_registered_with_caps(self):
-        for name in ("nlrc_decision", "committee_decision"):
+        for name in ("nlrc_decision", "committee_decision", "nhrck_decision", "ppc_decision"):
             config = crawl.get_scraper_config(name)
             self.assertEqual((config.collection_name, config.update_strategy), (name, "doc_id"))
             self.assertTrue(config.max_new_per_run and config.time_budget_seconds < 170 * 60)
@@ -233,7 +233,7 @@ class CaseKeywordLimitTest(unittest.TestCase):
         config = crawl.get_scraper_config("case")
         self.assertEqual((config.max_new_per_run, config.time_budget_seconds, config.limit_item_key),
                          (300, 40 * 60, "acquisition_query"))
-        for name in ("nlrc_decision", "committee_decision"):
+        for name in ("nlrc_decision", "committee_decision", "nhrck_decision", "ppc_decision"):
             self.assertIsNone(crawl.get_scraper_config(name).limit_item_key)
 
     def test_cap_counts_keyword_items_only(self):

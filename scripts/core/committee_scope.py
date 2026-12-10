@@ -52,8 +52,9 @@ NHRCK_HARASSMENT = re.compile(r"성희롱")
 # 성희롱은 학교·군·수용시설·서비스 이용 중에도 있어서 고용 맥락(분류명 고용 단계, 또는 제목·요지·주문요지에 직장·근로자·직원 같은 직장 말 — 교원·공무원·교직원만 있으면 아님)이 있을 때만
 # 저장하고 나머지는 검토 대기로 둔다.
 NHRCK_WORKPLACE = re.compile(r"근로자|(?<!교)직원|종사자|비정규직|고용(?!노동부|보험|센터)|직장|사업장|사업주")   # '사용자' 는 서비스 이용자 뜻도 있어 뺀다
-# 분류명이 '기타-성별' 처럼 단계 없이 붙어도 사건명이 고용 차별이라고 밝힌 건.
-# (표본 확인: '공동생활가정 종사자에 대한 임금차별'·'공무직 …에 대한 차별'처럼 분류가 재화 이용·기타로 붙은 고용 차별 11건)
+# 분류명이 고용 단계도 이용 분류도 아니면('기타-성별' 처럼 단계 없이 붙은 건, 그 밖의 인권침해 분류 포함) 사건명이 고용 차별이라고
+# 밝힌 건을 검토 대기로 올린다. 이용 분류(재화·용역 …)는 이 규칙을 보지 않고 제외하며, 정책·의견표명 문서는 뺀다.
+# (표본 확인: '공동생활가정 종사자에 대한 임금차별'·'공무직 …에 대한 차별'처럼 분류가 기타로 붙은 고용 차별 11건)
 NHRCK_EMPLOYMENT_TITLE = re.compile(r"고용\s*차별|(?:임금|채용|승진|해고|근로자|공무직|종사자|(?<!교)직원)[^,.]{0,20}차별")
 
 
@@ -91,6 +92,8 @@ def nhrck_verdict(case_number: str, category: str, title: str, summary: str, ord
     if NHRCK_BULLYING.search(focus):
         return Verdict(KEEP, "성희롱·직장내괴롭힘")
     if NHRCK_HARASSMENT.search(focus):
+        if kind == "service":      # 재화·용역·시설 이용 중의 성희롱은 직장 말이 있어도 고용 건으로 단정하지 않는다
+            return Verdict(REVIEW, "성희롱(이용 분류)")
         if kind == "employment" or NHRCK_WORKPLACE.search(" ".join((title or "", summary or "", order or ""))):
             return Verdict(KEEP, "성희롱·직장내괴롭힘")
         return Verdict(REVIEW, "성희롱(고용 맥락 미확인)")

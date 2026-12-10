@@ -194,6 +194,11 @@ class NhrckScopeTest(unittest.TestCase):
             self.assertEqual(self.v(title=title, category="기타-성별")[0], scope.REVIEW, title)
         self.assertEqual(self.v(title="직원의 성희롱", category="기타-성별")[0], scope.KEEP)
 
+    def test_harassment_in_a_service_category_goes_to_review_even_with_workplace_words(self):
+        for category in ("재화의 공급이용-성별", "용역의 공급이용-성별", "교육시설의 이용-성별"):
+            self.assertEqual(self.v(category=category, title="직장 근로자 성희롱 피해")[0], scope.REVIEW, category)
+        self.assertEqual(self.v(category="채용-성별", title="성희롱 피해")[0], scope.KEEP)
+
     def test_teacher_staff_word_is_not_an_employment_title(self):
         self.assertEqual(self.v(category="기타-기타", title="교직원에 대한 차별")[0], scope.EXCLUDE)
         self.assertEqual(self.v(category="기타-기타", title="직원에 대한 차별")[0], scope.REVIEW)
@@ -205,7 +210,7 @@ class NhrckScopeTest(unittest.TestCase):
     def test_harassment_without_employment_context_goes_to_review(self):
         for kw in ({"summary": "성희롱 2차 피해예방을 권고한다"}, {"title": "학교 교사의 성희롱", "category": "기타-성별"},
                    {"order": "피해자에게 성희롱 예방 교육을", "category": "교육시설의 이용-성별"}):
-            self.assertEqual(self.v(**kw), (scope.REVIEW, "성희롱(고용 맥락 미확인)"), kw)
+            self.assertEqual(self.v(**kw)[0], scope.REVIEW, kw)
 
     def test_bullying_outside_the_workplace_is_out(self):
         for title in ("군대 내 갑질과 괴롭힘 등", "장애 학생에 대한 장애 학교 교사의 괴롭힘", "의무소방원 근무시 선임들에 의한 괴롭힘"):
@@ -490,6 +495,18 @@ class ScrapeTest(unittest.TestCase):
         result = com.scrape_one(item, get=lambda *a, **k: calls.append(1), store=store)
         self.assertEqual((result["action"], calls, store.verdicts, self.db["nhrck_decision"].docs), ("no_change", [], {}, []))
 
+    def test_is_stored_only_reads(self):
+        self.assertFalse(com.is_stored("nhrck_decision", "nhrck_1"))
+        self.assertEqual((self.db["nhrck_decision"].index_calls, self.db["nhrck_decision"].docs), (0, []))
+
+    def test_refill_keeps_the_stored_scope_reason(self):
+        store = Store()
+        self.scrape("nhrck", "2782", load("nhrck_decision"), store)
+        for row in self.db["nhrck_decision"].docs:
+            row["metadata"]["scope_reason"] = "사람이 붙인 이유"
+        self.scrape("nhrck", "2782", dict(load("nhrck_decision"), 사건명="무관한 사건", 분류명="기타-기타"), store)
+        self.assertEqual({r["metadata"].get("scope_reason") for r in self.db["nhrck_decision"].docs}, {"사람이 붙인 이유"})
+
     def test_stored_document_is_refilled_without_judging_and_leaves_no_record(self):
         store = Store()
         self.assertEqual(self.scrape("nhrck", "2782", load("nhrck_decision"), store)["action"], "insert")
@@ -596,7 +613,11 @@ class ReviewToolTest(unittest.TestCase):
 
     def test_reject_takes_a_document_with_no_record_and_later_collection_skips_it(self):
         # 빈 응답으로 계속 실패하던 문서(기록 없음)도 사람이 제외로 정할 수 있다
-        out = self.tool.reject_docs(["nhrck_11"], True, target="nhrck", store_for=self.store_for)
+        get = detail_get("nhrck", load("nhrck_decision"))
+        out = self.tool.reject_docs(["nhrck_11"], False, target="nhrck", store_for=self.store_for, get=get)
+        self.assertEqual(out["preview"], [{"doc_id": "nhrck_11", "note": "기록 없음 — 상세 확인됨"}])   # 미리 보기는 쓰지 않는다
+        self.assertEqual(self.colls["nhrck_decision"].docs, {})
+        out = self.tool.reject_docs(["nhrck_11"], True, target="nhrck", store_for=self.store_for, get=get)
         self.assertEqual((out["rejected"], out["failed"]), (["nhrck_11"], []))
         store = self.store_for("nhrck_decision")
         self.assertEqual(store.load(["nhrck_11"]), {"nhrck_11": False})
@@ -604,6 +625,30 @@ class ReviewToolTest(unittest.TestCase):
         item = {"target": "nhrck", "seq": "11", "doc_id": "nhrck_11"}
         result = com.scrape_one(item, get=lambda *a, **k: calls.append(1), store=store)
         self.assertEqual((result["action"], calls), ("no_change", []))
+
+    def test_reject_refuses_a_document_whose_detail_does_not_exist(self):
+        def missing(url, params=None, timeout=None, **_):
+            return Response({"NhrckService": {}})
+        with patch("scripts.core.run_report.time.sleep"):
+            out = self.tool.reject_docs(["nhrck_99999"], True, target="nhrck", store_for=self.store_for, get=missing)
+        self.assertEqual((out["rejected"], len(out["failed"])), ([], 1))
+        self.assertIn("상세도 확인하지 못함", out["failed"][0]["error"])
+        self.assertEqual(self.colls["nhrck_decision"].docs, {})
+
+    def test_reject_treats_an_old_version_record_like_no_record(self):
+        from scripts.core.lawgokr_openapi import ScopeCheckStore
+        old = ScopeCheckStore("nhrck_decision", "old-v", db={"lawgokr_scope_checks": self.colls.setdefault("nhrck_decision", FakeScopeColl())})
+        old.save_verdict("nhrck_15", "out")
+        old.save_verdict("nhrck_16", "review")
+        get = detail_get("nhrck", load("nhrck_decision"))
+        out = self.tool.reject_docs(["nhrck_15", "nhrck_16"], False, target="nhrck", store_for=self.store_for, get=get)
+        self.assertEqual([p["note"] for p in out["preview"]], ["옛 판 기록 — 상세 확인됨"] * 2)
+        out = self.tool.reject_docs(["nhrck_15"], True, target="nhrck", store_for=self.store_for, get=get)
+        self.assertEqual(out["rejected"], ["nhrck_15"])
+        # 현재 판의 제외(out) 기록은 여전히 거절
+        self.store_for("nhrck_decision").save_verdict("nhrck_17", "out")
+        out = self.tool.reject_docs(["nhrck_17"], True, target="nhrck", store_for=self.store_for, get=get)
+        self.assertEqual(len(out["failed"]), 1)
 
     def test_reject_refuses_a_stored_document(self):
         out = self.tool.reject_docs(["nhrck_12"], True, target="nhrck", store_for=self.store_for,

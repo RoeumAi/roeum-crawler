@@ -5,8 +5,8 @@
 목록에서 고른다. 이 도구는 세 가지를 한다.
 
   --list [--target nhrck|ppc]   검토 대기 목록을 md 표로 출력(조회만, DB 읽기)
-  --reject ID [ID ...] [--apply] 검토 대기이거나 기록 없는 건(빈 응답으로 실패하던 건 포함)을 제외(manual_verdict='out')로 바꿈.
-                                저장된 문서·이미 판정된 건은 거절한다
+  --reject ID [ID ...] [--apply] 검토 대기이거나 기록 없는·옛 판 기록 건(빈 응답으로 실패하던 건 포함, 상세를 한 번 조회해 실제
+                                있는 문서일 때만)을 제외(manual_verdict='out')로 바꿈. 저장된 문서·이미 판정된 건은 거절한다
   --add ID [ID ...] [--apply]   고른 결정문(예: nhrck_2782 ppc_10899)을 범위 판정 없이 저장하고 사람 결정(manual_verdict='in')으로 남긴다
 
 기본은 미리 보기다. 운영 DB 에는 --apply 를 줄 때만 쓴다(공용 도구 `scripts/tools/scope_review.py`(#105)의 ADAPTERS 에 `NHRCK_ADAPTER`·`PPC_ADAPTER` 가
@@ -57,22 +57,32 @@ def split_doc_id(doc_id: str, target: Optional[str] = None):
 
 
 def reject_docs(doc_ids: list, apply: bool, *, target: Optional[str] = None, store_for: Callable = com.skip_store,
-                is_stored: Callable = com.is_stored) -> dict:
-    """검토 대기 건과 기록 없는 건(빈 응답으로 계속 실패하는 건 포함)을 제외로 바꾼다(사람 결정 manual_verdict='out', 판 번호를
-    올려도 유지, 이후 수집은 상세 요청 없이 건너뜀). 저장된 문서·이미 판정된 건은 거절해 알린다. 미리 보기면 쓰지 않는다."""
+                is_stored: Callable = com.is_stored, get: Optional[Callable] = None) -> dict:
+    """검토 대기 건을 제외로 바꾼다(사람 결정 manual_verdict='out', 판 번호를 올려도 유지, 이후 수집은 상세 요청 없이 건너뜀).
+    기록이 없거나 옛 판 번호의 자동 기록(빈 응답으로 계속 실패하던 건 포함)은 상세를 한 번 조회해 실제 있는 문서일 때만 받는다.
+    저장된 문서·사람 결정이 있는 건·현재 판의 검토 대기가 아닌 기록은 거절한다. 미리 보기면 쓰지 않는다."""
+    get = get or com.paced_get
     out = {"rejected": [], "preview": [], "failed": []}
     for doc_id in doc_ids:
         try:
-            found, _ = split_doc_id(doc_id, target)
+            found, seq = split_doc_id(doc_id, target)
             store = store_for(com.TARGETS[found].collection)
             rec = store.record(doc_id)
             current = rec.get("manual_verdict") or rec.get("verdict")
-            if rec and (current != scope.RECORD_REVIEW or rec.get("manual_verdict") or rec.get("fingerprint") != store.fingerprint):
+            current_version = rec.get("fingerprint") == store.fingerprint
+            if rec.get("manual_verdict") or (rec and current_version and current != scope.RECORD_REVIEW):
                 raise ValueError(f"검토 대기가 아님(현재 판정: {current or '없음'}) — 거절")
             if is_stored(com.TARGETS[found].collection, doc_id):
                 raise ValueError("이미 저장된 문서라 제외로 바꾸지 않음 — 거절")
+            note = ""
+            if not rec or not current_version:
+                try:
+                    com.fetch_detail(found, seq, get)
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError(f"기록이 없고 상세도 확인하지 못함({type(exc).__name__}) — 거절") from exc
+                note = ("기록 없음" if not rec else "옛 판 기록") + " — 상세 확인됨"
             if not apply:
-                out["preview"].append({"doc_id": doc_id})
+                out["preview"].append({"doc_id": doc_id, **({"note": note} if note else {})})
                 continue
             store.save_manual(doc_id, MANUAL_OUT)
             out["rejected"].append(doc_id)

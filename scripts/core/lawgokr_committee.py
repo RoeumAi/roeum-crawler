@@ -517,11 +517,15 @@ def save_decision(decision: Decision, source_url: str, target: str, now=None) ->
     )
 
 
-def is_stored(collection: str, doc_id: str) -> bool:
-    """이미 저장한 문서인지(조회 실패는 예외 — 모르는 채로 기록을 남기지 않는다)."""
+def stored_scope_reason(collection: str, doc_id: str) -> Optional[str]:
+    """저장한 문서의 metadata.scope_reason(없으면 ''), 저장한 문서가 아니면 None. 읽기만 한다 — 조회 실패는 예외."""
     from scripts.core.database.mongo_client import get_mongo_db
-    ensure_indexes(collection)      # doc_id 로 찾는 인덱스(새 컬렉션이라도 첫 조회 전에 만든다)
-    return get_mongo_db()[collection].find_one({"doc_id": doc_id}, {"_id": 1}) is not None
+    row = get_mongo_db()[collection].find_one({"doc_id": doc_id}, {"metadata.scope_reason": 1})
+    return None if row is None else str((row.get("metadata") or {}).get("scope_reason") or "")
+
+
+def is_stored(collection: str, doc_id: str) -> bool:
+    return stored_scope_reason(collection, doc_id) is not None
 
 
 def _scoped_outcome(target: str, seq: str, doc_id: str, body: dict, skips, save_to_db: bool, manual=None):
@@ -529,9 +533,10 @@ def _scoped_outcome(target: str, seq: str, doc_id: str, body: dict, skips, save_
     field = scoped_fields(target, body)
     if manual == MANUAL_IN:
         return field, scope.Verdict(scope.KEEP, scope.REASON_MANUAL)
-    if save_to_db and is_stored(TARGETS[target].collection, doc_id):
-        # 이미 저장된 문서의 재수집(save_incomplete)은 판정 없이 채우기만 한다 — 저장된 문서는 다시 판정하지 않는다.
-        return field, scope.Verdict(scope.KEEP, scope_verdict(target, field).reason)
+    kept_reason = stored_scope_reason(TARGETS[target].collection, doc_id) if save_to_db else None
+    if kept_reason is not None:
+        # 이미 저장된 문서의 재수집(save_incomplete)은 판정 없이 채우기만 한다 — 저장된 문서는 다시 판정하지 않고, 기존 scope_reason 도 유지한다.
+        return field, scope.Verdict(scope.KEEP, kept_reason)
     if judging_fields_empty(target, field):
         raise EmptyJudgingFields(f"law.go.kr Open API 상세에 범위 판정에 쓰는 칸이 모두 비어 있음({target})")
     verdict = scope_verdict(target, field)

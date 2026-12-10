@@ -200,7 +200,8 @@ SCRAPERS = {
         max_concurrent=3,
         list_page_url='https://www.law.go.kr/DRF/lawSearch.do?target=nlrc',
         retry_save_incomplete=True,
-        # 요청 간격 2.5초에서 시간 예산 안에 받는 양(약 2,000~2,150건)에 맞춘 하루 요청 상한. 간격을 줄이면 함께 본다.
+        # 요청 간격 2.5초·시간 예산 110분에서 혼자 돌 때 받는 양(약 2,000~2,150건)에 맞춘 하루 요청 상한. 재심사·인권위·개인정보위
+        # 수집기가 같은 간격을 함께 쓰는 날에는 번호표 순서로 나뉘어 실제로는 하루 약 1,300건이다(상한 2,200 은 그대로 천장). 간격을 줄이면 함께 본다.
         max_new_per_run=2200,
         time_budget_seconds=110 * 60,
     ),
@@ -213,6 +214,32 @@ SCRAPERS = {
         list_page_url='https://www.law.go.kr/DRF/lawSearch.do?target=iaciac',
         retry_save_incomplete=True,
         max_new_per_run=500,
+        time_budget_seconds=110 * 60,
+    ),
+    # 국가인권위원회·개인정보보호위원회(roeum-work#82). 목록 전체를 받아 상세를 본 뒤 범위(committee_scope)에 든 것만 저장한다.
+    # 범위 밖도 상세를 한 번은 받아야 하므로 상한은 '받는 요청 수'다. 요청 간격(2.5초)은 위원회 수집기 네 개가 같이 쓰고
+    # 번호표 순서라 스레드 수만큼 나눈다(노동위 3·나머지 각 1 → 시간 예산 110분 ≈ 2,640요청을 6등분 ≈ 스레드당 하루 440,
+    # 목록 쪽 받기 포함). 그래서 하루 약 400건이 실제 처리량이고 600 상한은 다른 수집기가 한가할 때의 천장이다.
+    'nhrck_decision': ScraperConfig(
+        name='nhrck_decision',
+        display_name='국가인권위원회 결정문',
+        dept_code='nhrck',
+        collection_name='nhrck_decision',
+        max_concurrent=1,
+        list_page_url='https://www.law.go.kr/DRF/lawSearch.do?target=nhrck',
+        retry_save_incomplete=True,
+        max_new_per_run=600,
+        time_budget_seconds=110 * 60,
+    ),
+    'ppc_decision': ScraperConfig(
+        name='ppc_decision',
+        display_name='개인정보보호위원회 결정문',
+        dept_code='ppc',
+        collection_name='ppc_decision',
+        max_concurrent=1,
+        list_page_url='https://www.law.go.kr/DRF/lawSearch.do?target=ppc',
+        retry_save_incomplete=True,
+        max_new_per_run=600,
         time_budget_seconds=110 * 60,
     ),
 }

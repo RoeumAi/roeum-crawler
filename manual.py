@@ -55,7 +55,7 @@ TASKS = [
 
     # 자료 넣기
     Task("scope:review", "scripts.tools.scope_review", "자료 넣기", DRY_RUN_DEFAULT,
-         "수집 범위 검토 대기 보관함: list 목록·migrate 규칙 판 이전·admit --ids ID... 고른 문서 저장·reject --ids ID... 넣지 않음, --collection case(--apply 로 저장)"),
+         "수집 범위 검토 대기 보관함: list 목록·migrate 규칙 판 이전·admit --ids ID... 고른 문서 저장·reject --ids ID... 넣지 않음, --collection case·nhrck_decision·ppc_decision(--apply 로 저장)"),
     Task("pdf-ingest", "scripts.pdf_ingest.pdf_to_mongo", "자료 넣기", WRITES_DEFAULT,
          "PDF 디렉터리(--pdf-dir 또는 PDF_DB_DIR)의 판례·행정해석·결정례 PDF 를 파싱해 넣기(--dry-run 로 미리 보기)"),
     Task("pdf-reparse", "scripts.pdf_ingest.reparse", "자료 넣기", DRY_RUN_DEFAULT,

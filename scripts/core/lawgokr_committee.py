@@ -1,4 +1,5 @@
-"""위원회 결정문 수집 — 노동위원회(nlrc)·산재보험재심사위원회(iaciac)·고용보험심사위원회(eiac) (#61).
+"""위원회 결정문 수집 — 노동위원회(nlrc)·산재보험재심사위원회(iaciac)·고용보험심사위원회(eiac) (#61),
+국가인권위원회(nhrck)·개인정보보호위원회(ppc) (roeum-work#82).
 
 국가법령정보 Open API 만 쓴다. 목록·상세 JSON 은 Open API 로, 저장하는 원문 주소(공개 화면)는 상세 HTML
 응답이 담고 있는 law.go.kr 화면 주소를 쓴다(DRF 주소는 인증값이 없으면 열리지 않는다). nlrc 는 화면 번호가
@@ -18,10 +19,11 @@ from typing import Callable, List, Optional
 import requests
 from bs4 import BeautifulSoup
 
+from scripts.core import committee_scope as scope
 from scripts.core import provenance as prov
 from scripts.core.config import LAWGO_OC
 from scripts.core.database.section_chunks import save_section_chunks
-from scripts.core.lawgokr_openapi import SERVICE_URL, OpenApiError, ScopeCheckStore, request_json, search
+from scripts.core.lawgokr_openapi import MANUAL_IN, MANUAL_OUT, SERVICE_URL, OpenApiError, ScopeCheckStore, request_json, search
 from scripts.core.run_report import note_queue_wait, record_failure, retry_detail_fetch, strip_oc
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,8 @@ class CommitteeTarget:
     source_name: str
     committee_name: str = ""            # 비어 있으면 상세의 담당부서를 쓴다(nlrc)
     public_page: str = ""               # {seq} 가 결정문일련번호인 공개 화면. 비어 있으면 상세 HTML 에서 찾는다
+    inner_root: str = ""                # 상세 본문이 한 겹 더 들어 있는 대상(ppc 의 '의결서')
+    scoped: bool = False                # 상세를 보고 범위(committee_scope)를 판정하는 대상. 범위 밖은 저장하지 않는다
 
 
 TARGETS = {
@@ -63,6 +67,17 @@ TARGETS = {
         sections=("개요", "청구취지", "주문", "이유"),
         source_name="국가법령정보센터 Open API (고용보험심사위원회 결정문)",
         committee_name="고용보험심사위원회"),
+    "nhrck": CommitteeTarget(
+        target="nhrck", collection="nhrck_decision", detail_root="NhrckService", title_key="사건명",
+        sections=("결정요지", "판단요지", "주문", "이유", "별지"),
+        source_name="국가법령정보센터 Open API (국가인권위원회 결정문)",
+        committee_name="국가인권위원회", public_page=PUBLIC_BASE + "nhrckInfoP.do?nhrckSeq={seq}&mode=3", scoped=True),
+    "ppc": CommitteeTarget(
+        target="ppc", collection="ppc_decision", detail_root="PpcService", title_key="안건명",
+        sections=("결정요지", "배경", "주요내용", "주문", "이유", "별지"),
+        source_name="국가법령정보센터 Open API (개인정보보호위원회 결정문)",
+        committee_name="개인정보보호위원회", public_page=PUBLIC_BASE + "ppcInfoP.do?ppcSeq={seq}&mode=8",
+        inner_root="의결서", scoped=True),
 }
 
 
@@ -165,8 +180,9 @@ def footnote_text(body: dict) -> str:
 
 
 def parse_date(value) -> Optional[str]:
-    """'2017.12.4.' · '2019.10.23' → 'YYYY-MM-DD'. 읽을 수 없으면 None."""
-    match = re.match(r"\s*(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})", str(value or ""))
+    """'2017.12.4.' · '2019.10.23' · '20080519' → 'YYYY-MM-DD'. 읽을 수 없으면 None."""
+    text = str(value or "")
+    match = re.match(r"\s*(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})", text) or re.fullmatch(r"\s*(\d{4})(\d{2})(\d{2})\s*", text)
     if not match:
         return None
     year, month, day = (int(x) for x in match.groups())
@@ -180,8 +196,13 @@ def doc_id_for(target: str, seq) -> str:
     return f"{target}_{seq}"
 
 
+class EmptyJudgingFields(OpenApiError):
+    """범위 판정에 쓰는 칸이 모두 빈 상세 응답(점검·장애이거나 원래 빈 결정). 그 문서의 실패로 보고하고 다음 날 다시 받는다
+    (영구 기록 없음 — 일일 요약의 원인별 건수에 '판정 칸 빈 응답'으로 보이고, 계속 비는 문서는 실패 목록에 남는다)."""
+
+
 def skip_reason(target: str, body: dict) -> Optional[str]:
-    """저장하지 않을 이유(비판정 자료·내용 없음). 저장하면 None."""
+    """저장하지 않을 이유(노동위 비판정 자료·내용 없음). 저장하면 None. 인권위·개인정보위는 scope_verdict 가 정한다."""
     if target != "nlrc":
         return None
     if clean_field(body.get("자료구분")) in NLRC_NON_DECISION_TYPES:
@@ -189,6 +210,49 @@ def skip_reason(target: str, body: dict) -> Optional[str]:
     if not clean_field(body.get("판정사항")) and not clean_field(body.get("판정요지")):
         return "판정사항·판정요지 없음"
     return None
+
+
+SUMMARY_DROPPED_KEY = "_summary_dropped"
+
+
+def scoped_fields(target: str, body: dict) -> dict:
+    """범위 판정·저장에 쓰는 칸(HTML 흔적·'null' 정리). 저장하지 않는 당사자 조각은 여기서 지운다."""
+    field = {key: scope.clean_null(clean_field(value)) for key, value in body.items() if isinstance(value, str)}
+    if target == "ppc":
+        # 신청인·대표자 머리말: 딱 맞으면 앞부분만 자르고, 아니면 결정요지 전체를 뺀다(뺀 건 SUMMARY_DROPPED_KEY 로 알린다).
+        field["결정요지"], dropped = scope.clean_ppc_summary(field.get("결정요지", ""))
+        if dropped:
+            field[SUMMARY_DROPPED_KEY] = "1"
+    elif target == "nhrck":
+        field["별지"] = scope.strip_party_lists(field.get("별지", ""))          # 진정인·피해자 명단
+    return field
+
+
+def judging_fields_empty(target: str, field: dict) -> bool:
+    if target == "nhrck":
+        return scope.nhrck_judging_empty(field.get("사건명", ""), field.get("분류명", ""),
+                                         field.get("결정요지", "") or field.get("판단요지", ""),
+                                         field.get("주문요지", "") or field.get("주문", ""))
+    return scope.ppc_judging_empty(field.get("안건명", ""), field.get("결정요지", ""), field.get("주문", ""),
+                                   f"{field.get('이유', '')} {field.get('별지', '')}")
+
+
+def scope_verdict(target: str, field: dict) -> scope.Verdict:
+    """scoped_fields 를 거친 칸으로 3단 판정(keep·review·exclude). 기준은 committee_scope 에 있다."""
+    if target == "nhrck":
+        return scope.nhrck_verdict(field.get("사건번호", ""), field.get("분류명", ""), field.get("사건명", ""),
+                                   field.get("결정요지", "") or field.get("판단요지", ""),
+                                   field.get("주문요지", "") or field.get("주문", ""))
+    return scope.ppc_verdict(field.get("안건명", ""), field.get("결정요지", ""), field.get("주문", ""),
+                             f"{field.get('이유', '')} {field.get('별지', '')}")
+
+
+def review_info(target: str, field: dict, seq: str) -> dict:
+    """검토 대기 기록에 함께 남기는, 검토 목록 표에 쓰는 칸(당사자 이름 칸은 없다)."""
+    spec = TARGETS[target]
+    return {"title": field.get(spec.title_key, ""), "case_number": field.get("사건번호") or field.get("안건번호", ""),
+            "decided_at": parse_date(field.get("의결일자") or field.get("의결연월일")) or "",
+            "source_url": spec.public_page.format(seq=seq)}
 
 
 @dataclass(frozen=True)
@@ -201,10 +265,29 @@ class Decision:
     body_excluded: bool
 
 
-def parse_decision(target: str, body: dict, seq: str) -> Decision:
-    """상세 응답 본문 하나를 저장 모양으로. 청구인·재해근로자 같은 당사자 칸은 담지 않는다."""
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text or "")
+
+
+def drop_repeated_summaries(sections: list) -> list:
+    """결정요지·판단요지가 같은 말을 되풀이하면 짧은 쪽(같으면 판단요지)을 뺀다. 주문은 빼지 않는다."""
+    names = [n for n, _ in sections]
+    if "결정요지" not in names or "판단요지" not in names:
+        return sections
+    texts = dict(sections)
+    a, b = _squash(texts["결정요지"]), _squash(texts["판단요지"])
+    drop = "판단요지" if b in a else "결정요지" if a in b else ""
+    return [(n, t) for n, t in sections if n != drop]
+
+
+def parse_decision(target: str, body: dict, seq: str, field: Optional[dict] = None,
+                   reason: Optional[str] = None) -> Decision:
+    """상세 응답 본문 하나를 저장 모양으로. 청구인·재해근로자 같은 당사자 칸은 담지 않는다.
+    field 는 scoped_fields 결과(이미 계산했으면 다시 계산하지 않는다), reason 은 저장 칸 scope_reason(없으면 판정에서 얻는다)."""
     spec = TARGETS[target]
-    field = {key: clean_field(value) for key, value in body.items() if isinstance(value, str)}
+    if field is None:
+        field = scoped_fields(target, body) if spec.scoped else \
+            {key: clean_field(value) for key, value in body.items() if isinstance(value, str)}
     sections = []
     for name in spec.sections:
         text = field.get(name, "")
@@ -217,6 +300,10 @@ def parse_decision(target: str, body: dict, seq: str) -> Decision:
 
     committee = spec.committee_name or field.get("담당부서", "") or field.get("기관명", "")
     title = field.get(spec.title_key, "") or f"{committee} 결정 {seq}".strip()
+    if spec.scoped and not field.get(spec.title_key):
+        # 개인정보보호위원회는 안건명이 비어 있는 결정이 있다. 날짜까지 넣어 목록에서 구분되게 한다.
+        decided_text = parse_date(field.get("의결일자") or field.get("의결연월일"))
+        title = f"{committee} 결정 {seq}" + (f" ({decided_text} 의결)" if decided_text else "")
     metadata = {"committee": committee, "dept_name": committee, "decision_target": target}
 
     if target == "nlrc":
@@ -227,6 +314,26 @@ def parse_decision(target: str, body: dict, seq: str) -> Decision:
         metadata.update({"registered_at": registered, "category": kind, "result": result,
                          "masked_case_number": field.get("사건번호", "")})
         excluded = prov.is_body_too_short(text for _, text in sections)
+    elif spec.scoped:
+        sections = drop_repeated_summaries(sections)    # 본문 길이 판정 전에: 되풀이 요약이 길이를 부풀리지 않게
+        # 신청인·피해자·피진정인 같은 당사자 칸과 위원 이름·서명 칸은 담지 않는다.
+        decided = parse_date(field.get("의결일자") or field.get("의결연월일"))
+        number = field.get("사건번호") or field.get("안건번호", "")
+        kind = re.sub(r"\s+", "", field.get("결정유형") or field.get("결정", ""))
+        category = field.get("분류명", "")
+        # 인권위는 소위원회 이름(위원회명)을, 개인정보위는 회의 종류를 같은 칸에 둔다. 기관 이름(committee)은 하나로 고정한다.
+        meeting = re.sub(r"\s+", "", field.get("회의종류", "") or field.get("위원회명", "").replace(committee, ""))
+        parts = [f"{committee} {number}".strip() + (f", {decided} 의결" if decided else ""), meeting]
+        metadata.update({"decided_at": decided, "effective": decided, "case_number": number, "category": category,
+                         "decision_type": kind, "meeting_type": meeting,
+                         "scope_reason": reason if reason is not None else scope_verdict(target, field).reason})
+        # 이유가 거의 없으면(이미지·별지로만 제공) 요약 칸이 길어도 본문이 없는 것으로 본다. 개인정보위는 이유가
+        # '별지와 같다.' 한 줄이고 내용이 별지에 있는 결정이 많아 별지까지 센다. 인권위 별지는 관련 법령 목록이라 세지 않는다.
+        reason_text = field.get("이유", "")
+        if target == "ppc":
+            reason_text = f"{scope.PPC_REASON_STUB.sub('', reason_text)} {field.get('별지', '')}"
+        excluded = prov.body_length([reason_text]) < MIN_REASON_CHARS or \
+            prov.is_body_too_short(text for _, text in sections)
     else:
         decided = parse_date(field.get("의결일자"))
         number = field.get("사건번호", "")
@@ -272,15 +379,16 @@ def parse_list_row(target: str, row: dict) -> Optional[dict]:
     seq = str(row.get("결정문일련번호") or "").strip()
     if not seq.isdigit():
         return None
-    name = clean_field(row.get(TARGETS[target].title_key)) or f"{target}_{seq}"
+    name = scope.clean_null(clean_field(row.get(TARGETS[target].title_key))) or f"{target}_{seq}"
     return {"name": name, "url": item_url(target, seq), "doc_id": doc_id_for(target, seq),
             "target": target, "seq": seq,
             # 정렬용. nlrc 목록은 등록일, 재심사 목록은 의결일자를 준다.
-            "date": parse_date(row.get("의결일자") or row.get("등록일"))}
+            "date": parse_date(row.get("의결일자") or row.get("의결일") or row.get("등록일"))}
 
 
 def skip_store(collection: str) -> ScopeCheckStore:
-    return ScopeCheckStore(collection, SKIP_RULE_VERSION)
+    scoped = any(spec.scoped and spec.collection == collection for spec in TARGETS.values())
+    return ScopeCheckStore(collection, scope.SCOPE_RULE_VERSION if scoped else SKIP_RULE_VERSION)
 
 
 def collect_items(targets: tuple, *, max_pages: Optional[int] = None, get: Optional[Callable] = None,
@@ -311,7 +419,26 @@ def collect_items(targets: tuple, *, max_pages: Optional[int] = None, get: Optio
 
     if items:
         store = store or skip_store(TARGETS[targets[0]].collection)
-        skipped = {doc_id for doc_id, in_scope in store.load(items).items() if not in_scope}
+        if TARGETS[targets[0]].scoped:
+            # 판정 기록을 못 읽으면 사람 결정(제외)을 모른 채 받게 되므로 이번 실행의 상세 수집을 건너뛰고 실패 1건으로 보고한다.
+            try:
+                records = store.load_records(items)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("%s 범위 판정 기록 읽기 실패 — 이번 실행은 상세 수집을 건너뜀: %s", targets, type(exc).__name__)
+                record_failure(f"scope-load:{targets[0]}", exc)
+                return []
+            skipped = {doc_id for doc_id, rec in records.items() if not rec["in_scope"]}
+            for doc_id, rec in records.items():
+                items[doc_id]["manual"] = rec["manual"]
+            for doc_id in items:
+                items[doc_id].setdefault("manual", None)
+            try:
+                waiting = store.count_by_verdict(scope.RECORD_REVIEW)
+                logger.info("%s 검토 대기 %d건(검토 목록은 주 1회 `committee_review --list` 로 확인)", targets, waiting)
+            except Exception as exc:  # noqa: BLE001 - 안내 로그일 뿐이다
+                logger.warning("검토 대기 건수 읽기 실패: %s", type(exc).__name__)
+        else:
+            skipped = {doc_id for doc_id, in_scope in store.load(items).items() if not in_scope}
         if skipped:
             logger.info("저장하지 않기로 한 문서 %d건 건너뜀", len(skipped))
         items = {k: v for k, v in items.items() if k not in skipped}
@@ -357,12 +484,16 @@ def fetch_public_url(target: str, seq: str, get: Callable) -> str:
 
 
 def fetch_detail(target: str, seq: str, get: Callable) -> dict:
-    """상세 JSON 의 본문. nlrc 는 본문이 비었는지로 저장하지 않기를 정하므로(기록이 남는다) 정상 응답인지 먼저 본다."""
+    """상세 JSON 의 본문. nlrc·nhrck·ppc 는 본문·범위로 저장하지 않기를 정하므로(기록이 남는다) 정상 응답인지 먼저 본다."""
     data = retry_detail_fetch(lambda: request_json(SERVICE_URL, {"target": target, "ID": seq}, get))
-    if target != "nlrc":
+    spec = TARGETS[target]
+    if target != "nlrc" and not spec.scoped:
         return next(iter(data.values()))
-    root = TARGETS[target].detail_root
+    root = spec.detail_root
     body = data.get(root)
+    if spec.inner_root and isinstance(body, dict):
+        body = body.get(spec.inner_root)
+        root = f"{root}.{spec.inner_root}"
     if not isinstance(body, dict) or not body:
         raise OpenApiError(f"law.go.kr Open API 상세에 {root} 가 없거나 비어 있음({target})")
     return body
@@ -386,6 +517,42 @@ def save_decision(decision: Decision, source_url: str, target: str, now=None) ->
     )
 
 
+def stored_scope_reason(collection: str, doc_id: str) -> Optional[str]:
+    """저장한 문서의 metadata.scope_reason(없으면 ''), 저장한 문서가 아니면 None. 읽기만 한다 — 조회 실패는 예외."""
+    from scripts.core.database.mongo_client import get_mongo_db
+    row = get_mongo_db()[collection].find_one({"doc_id": doc_id}, {"metadata.scope_reason": 1})
+    return None if row is None else str((row.get("metadata") or {}).get("scope_reason") or "")
+
+
+def is_stored(collection: str, doc_id: str) -> bool:
+    return stored_scope_reason(collection, doc_id) is not None
+
+
+def _scoped_outcome(target: str, seq: str, doc_id: str, body: dict, skips, save_to_db: bool, manual=None):
+    """인권위·개인정보위 상세 하나의 판정 처리. 판정 칸이 빈 응답은 EmptyJudgingFields 로 실패시킨다. 저장할 문서면 (칸, 판정)을, 끝난 결과가 있으면 결과 dict 를 돌려준다."""
+    field = scoped_fields(target, body)
+    if manual == MANUAL_IN:
+        return field, scope.Verdict(scope.KEEP, scope.REASON_MANUAL)
+    kept_reason = stored_scope_reason(TARGETS[target].collection, doc_id) if save_to_db else None
+    if kept_reason is not None:
+        # 이미 저장된 문서의 재수집(save_incomplete)은 판정 없이 채우기만 한다 — 저장된 문서는 다시 판정하지 않고, 기존 scope_reason 도 유지한다.
+        return field, scope.Verdict(scope.KEEP, kept_reason)
+    if judging_fields_empty(target, field):
+        raise EmptyJudgingFields(f"law.go.kr Open API 상세에 범위 판정에 쓰는 칸이 모두 비어 있음({target})")
+    verdict = scope_verdict(target, field)
+    if verdict.verdict == scope.EXCLUDE:
+        logger.info("%s 저장하지 않음: 범위 밖", doc_id)
+        if save_to_db:
+            skips.save_verdict(doc_id, scope.RECORD_EXCLUDED)
+        return {"doc_id": doc_id, "status": "success", "action": "no_change"}
+    if verdict.verdict == scope.REVIEW:
+        logger.info("%s 저장하지 않음: 검토 대기(%s)", doc_id, verdict.reason)
+        if save_to_db:
+            skips.save_verdict(doc_id, scope.RECORD_REVIEW, reason=verdict.reason, **review_info(target, field, seq))
+        return {"doc_id": doc_id, "status": "success", "action": "no_change", "review": True}
+    return field, verdict
+
+
 def scrape_one(item: dict, *, save_to_db: bool = True, get: Optional[Callable] = None,
                store: Optional[ScopeCheckStore] = None) -> dict:
     """목록 항목 하나를 받아 저장한다(동기). crawl.py 결과 모양으로 돌려준다."""
@@ -393,16 +560,32 @@ def scrape_one(item: dict, *, save_to_db: bool = True, get: Optional[Callable] =
     target, seq, doc_id = item["target"], item["seq"], item["doc_id"]
     spec = TARGETS[target]
     try:
-        body = fetch_detail(target, seq, get)
-        reason = skip_reason(target, body)
-        if reason:
-            logger.info("%s 저장하지 않음: %s", doc_id, reason)
-            if save_to_db:
-                (store or skip_store(spec.collection)).save({doc_id: False})
+        skips = store or skip_store(spec.collection)
+        # 사람이 정한 결정(검토 도구의 add·reject)은 판 번호와 무관하게 자동 판정보다 앞선다: out 은 상세도 받지 않고 건너뛰고,
+        # in 은 판정 없이 저장한다(save_incomplete 재수집이 사람 결정을 덮지 않게).
+        # collect_items 가 목록을 거를 때 읽어 둔 사람 결정을 item 에 실어 보낸다(직접 호출이면 여기서 한 번 읽는다).
+        manual = (item["manual"] if "manual" in item else skips.manual_verdict(doc_id)) if spec.scoped else None
+        if manual == MANUAL_OUT:
             return {"doc_id": doc_id, "status": "success", "action": "no_change"}
-        decision = parse_decision(target, body, seq)
+        body = fetch_detail(target, seq, get)
+        field = verdict = None
+        if spec.scoped:
+            outcome = _scoped_outcome(target, seq, doc_id, body, skips, save_to_db, manual=manual)
+            if isinstance(outcome, dict):
+                return outcome
+            field, verdict = outcome
+        else:
+            reason = skip_reason(target, body)
+            if reason:
+                logger.info("%s 저장하지 않음: %s", doc_id, reason)
+                if save_to_db:
+                    skips.save({doc_id: False})
+                return {"doc_id": doc_id, "status": "success", "action": "no_change"}
+        decision = parse_decision(target, body, seq, field=field, reason=verdict.reason if verdict else None)
         if not decision.sections:
             return {"doc_id": doc_id, "status": "failed", "error": "No sections parsed", "title": decision.title}
+        if field and field.get(SUMMARY_DROPPED_KEY):
+            logger.info("%s 결정요지 머리말이 꼴에 맞지 않아 결정요지 섹션을 뺌", doc_id)
         if save_to_db:
             source_url = fetch_public_url(target, seq, get)
             if not save_decision(decision, source_url, target):

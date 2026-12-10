@@ -132,6 +132,7 @@ EXTRACT_PROCESS_KILLED = "문서 추출 프로세스 종료"
 EXTRACT_BUSY = "문서 추출 대기열 포화"
 EXTRACT_PARTIAL = "문서 일부 미판독"
 LAWGOKR_API_ERROR = "국가법령 Open API 일시 오류"
+EMPTY_JUDGING = "판정 칸 빈 응답"
 TIMEOUT = "응답 시간 초과"
 OTHER = "기타 오류"
 
@@ -149,6 +150,8 @@ def classify_failure(reason) -> str:
         return EXTRACT_DOCUMENT_FAILED
     if any(k in text for k in ("chat-generation", "chat_generation", "extract-text", "추출 서버")):
         return EXTRACT_SERVER_DOWN
+    if "범위 판정에 쓰는 칸이 모두 비어" in text:   # 인권위·개인정보위 빈 응답 — 점검·장애 뒤 몰려 오는지 원인별 건수로 본다
+        return EMPTY_JUDGING
     if "law.go.kr" in text or "Open API" in text:
         return LAWGOKR_API_ERROR
     if "Timeout" in text or "timed out" in text:

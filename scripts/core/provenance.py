@@ -12,6 +12,7 @@ KST = timezone(timedelta(hours=9))
 OPENAPI = "openapi"
 OPENAPI_LIST_HTML_DETAIL = "openapi-list+html-detail"
 
+MANUAL_REVIEW_SOURCE = "manual_review"  # 사람이 검토 대기에서 골라 수동 저장한 행의 metadata.acquisition_source
 LICENSE_NOTE = "저작권법 제7조 비보호 저작물(판결·결정). 국가법령정보 공동활용 Open API 이용(OC 신청)"
 
 # 본문(섹션 글자 합)이 이보다 짧으면 AI 검색에 쓰지 않는다.

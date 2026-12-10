@@ -198,6 +198,10 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
             # 빈 본문을 저장하면 doc_id가 생겨 다음 날부터 재수집되지 않는다 → 실패로 돌려 재시도.
             logger.warning(f"⚠️  {doc_id}: 청크 파싱 결과가 비었습니다!")
             return {"doc_id": doc_id, "status": "failed", "error": "No chunks parsed"}
+        elif keyword_hit and keyword_hit.get("require_body") and all(
+                (c.get("metadata") or {}).get("is_metadata_only") for c in chunks):
+            # 수동 재판정·추가(scope:review)는 본문을 못 읽은 채 저장하지 않는다 — 실패로 돌려 다시 시도한다.
+            return {"doc_id": doc_id, "status": "failed", "error": "No body parsed"}
         elif any(chunk.get('metadata', {}).get('is_metadata_only') for chunk in chunks):
             logger.warning(f"⚠️  {doc_id}: 메타데이터 청크만 생성됨 (실제 콘텐츠 파싱 실패)")
 
@@ -205,12 +209,28 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
             doc_filename = os.path.join(output_dir, f'{output_name}_document.jsonl')
             save_to_file({"doc_id": doc_id, "title": doc_title, "subtitle": doc_subtitle, "source_url": url}, doc_filename)
 
+        manual = None
+        if save_to_db:
+            try:
+                manual = screened_out.manual_verdict(doc_id)
+            except Exception as exc:  # noqa: BLE001 - 사람 결정을 못 읽으면 저장·판정하지 않고 실패로 돌려 다시 시도한다
+                logger.error(f"{doc_id}: 사람 결정 읽기 실패: {type(exc).__name__}")
+                return {"doc_id": doc_id, "status": "failed", "error": "manual verdict read failed"}
+        if manual == "out" and (keyword_hit or {}).get("acquisition_source") != prov.MANUAL_REVIEW_SOURCE:
+            # 사람이 '넣지 않음'으로 닫은 판례(scope:review reject)는 재수집·기준 변경에도, 참조 법령 경로에서도
+            # 저장·재판정하지 않는다(다시 넣으려면 scope:review admit — 그 수동 저장만 이 건너뜀을 통과한다).
+            logger.info(f"✋ {doc_id}: 사람 결정(out)이 있어 저장·재판정하지 않습니다")
+            return {"doc_id": doc_id, "status": "success", "action": "no_change"}
         verdict = screen_keyword_hit(keyword_hit, chunks)
+        if verdict and verdict.excluded and manual == "in":
+            # 사람이 넣기로 한 판례(scope:review admit)는 재수집·규칙 판 변경에도 자동 거르기로 다시 빠지지 않는다.
+            logger.info(f"✋ {doc_id}: 사람 결정(in)이 있어 자동 거르기를 건너뜁니다")
+            verdict = None
         if verdict and verdict.excluded:
-            # 걸러진 판례는 case 에 저장하지 않고 가벼운 기록만 남겨 다음 날 새 건으로 다시 받지 않게 한다.
+            # 걸러진(제외·검토 대기) 판례는 case 에 저장하지 않고 가벼운 기록만 남겨 다음 날 새 건으로 다시 받지 않게 한다.
             if save_to_db and not screened_out.save(doc_id, url, keyword_hit, verdict):
                 return {"doc_id": doc_id, "status": "failed", "error": "screened-out record save failed"}
-            logger.info(f"🚫 {doc_id}: 거르기 제외({verdict.reason}, 점수 {verdict.score}/{verdict.threshold})")
+            logger.info(f"🚫 {doc_id}: 거르기 {'검토 대기' if verdict.review else '제외'}({verdict.reason}, 점수 {verdict.score}/{verdict.threshold})")
             return {"doc_id": doc_id, "status": "success", "action": "no_change"}
 
         if save_to_db:
@@ -239,7 +259,10 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
 
         # 본문 없이 메타데이터 줄만 다시 저장한 날(재확인)은 업데이트로 세지 않는다.
         metadata_only = bool(chunks) and all((c.get("metadata") or {}).get("is_metadata_only") for c in chunks)
-        return {"doc_id": doc_id, "status": "success", "action": "no_change" if metadata_only else "insert"}
+        result = {"doc_id": doc_id, "status": "success", "action": "no_change" if metadata_only else "insert"}
+        if verdict:
+            result["screen"] = verdict.record()  # 수동 재판정(scope:review migrate)이 통과 기록에 점수를 남기는 데 쓴다
+        return result
 
     except Exception as e:
         logger.error(f"스크레이핑 중 에러 발생: {e}", exc_info=True)
@@ -312,7 +335,11 @@ def screen_keyword_hit(keyword_hit: dict | None, chunks: list) -> "screening.Ver
         return None  # 본문을 못 읽은 건은 기존 재시도 경로로 저장한다(영구 제외로 남기지 않는다)
     text = case_full_text(chunks)
     verdicts = [screening.screen(s["rule"], text, s.get("phrase") or "") for s in screens]
-    return next((v for v in verdicts if not v.excluded), max(verdicts, key=lambda v: v.score / max(v.threshold, 1)))
+    for status in (screening.KEEP, screening.REVIEW):  # 저장 > 검토 대기 > 제외 순으로 좋은 판정을 쓴다
+        found = next((v for v in verdicts if v.status == status), None)
+        if found:
+            return found
+    return max(verdicts, key=lambda v: v.score / max(v.threshold, 1))
 
 def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict) -> tuple[dict, dict]:
     """키워드 보강분의 (모든 행 metadata, save_section_chunks 추가 인자): 출처 칸과 500자 미만 검색 제외."""
@@ -322,6 +349,8 @@ def keyword_case_meta(url: str, too_short: bool, keyword_hit: dict) -> tuple[dic
         data_provider=keyword_hit.get("data_provider"))
     always, insert_only = prov.split_insert_only(source)
     meta = {**always, **prov.search_exclusion_meta(too_short)}
+    if keyword_hit.get("acquisition_source"):  # 수동 도구(scope:review)로 저장한 건의 출처 표식
+        meta["acquisition_source"] = keyword_hit["acquisition_source"]
     return meta, {"insert_only_meta": insert_only, "refresh_meta": meta}
 
 async def save_case_chunks_to_mongodb_async(

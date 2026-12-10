@@ -23,7 +23,9 @@ def _coll(db=None):
 def load_ids(db=None) -> set:
     """기록된 판례일련번호 집합. 읽지 못하면 빈 집합(그날 한도를 더 쓸 뿐 수집은 계속된다)."""
     try:
-        return {str(d["doc_id"]) for d in _coll(db).find({}, {"doc_id": 1})}
+        # 사람이 넣은(in) 기록은 case 상태로 판단하므로 건너뛰기 집합에서 뺀다(save_incomplete 재수집이 막히지 않게).
+        return {str(d["doc_id"]) for d in _coll(db).find({}, {"doc_id": 1, "verdict": 1, "manual_verdict": 1})
+                if "in" not in (d.get("verdict"), d.get("manual_verdict"))}
     except Exception as exc:  # noqa: BLE001
         logger.warning("거르기 제외 기록 읽기 실패(건너뛰기 없이 진행): %s", type(exc).__name__)
         return set()
@@ -42,3 +44,9 @@ def save(doc_id: str, url: str, keyword_hit: dict, verdict, db=None, now=None) -
     except Exception as exc:  # noqa: BLE001
         logger.error("거르기 제외 기록 저장 실패(%s): %s", doc_id, exc)
         return False
+
+
+def manual_verdict(doc_id: str, db=None):
+    """사람이 남긴 결정('in'|'out'). 결정이 없으면 None. 읽기 실패는 그대로 올린다(호출자가 그 문서를 실패로 다룬다)."""
+    rec = _coll(db).find_one({"doc_id": str(doc_id)}, {"manual_verdict": 1})
+    return (rec or {}).get("manual_verdict")

@@ -34,26 +34,42 @@ class PartyRuleTest(unittest.TestCase):
         self.assertFalse(screening.screen("A", "【피고】 <span>근로복지공단</span> 【주문】 기각").excluded)
         self.assertFalse(screening.screen("A", "【피고】 근로<b>복지</b>공단<br/>【주문】 기각").excluded)
 
+    def test_old_industrial_accident_defendants_are_kept(self):
+        for party in ("노동청 영월지방사무소장", "노동부 태백지방사무소장", "노동부태백지방사무소장", "서울노동사무소장"):
+            self.assertFalse(screening.screen("A", f"【원고】 갑 【피고】 {party} 【주문】 기각").excluded, party)
+
+    def test_other_ministries_and_pension_offices_stay_excluded(self):
+        for party in ("지방고용노동청장", "서울지방고용노동청", "총무처장관", "공무원연금관리공단", "노동부장관", "보건복지부장관"):
+            self.assertTrue(screening.screen("A", f"【원고】 갑 【피고】 {party} 【주문】 기각").excluded, party)
+
     def test_without_an_order_only_the_first_1000_chars_count(self):
         self.assertFalse(screening.screen("A", "가" * 900 + "근로복지공단").excluded)
         self.assertTrue(screening.screen("A", "가" * 1000 + "근로복지공단").excluded)
 
 
 class BodyWordsRuleTest(unittest.TestCase):
-    def test_total_of_words_decides_with_the_start_value_three(self):
-        self.assertTrue(screening.screen("B", "피고인 근로자 입사").excluded)
+    def test_three_keep_one_or_two_wait_for_review_zero_is_excluded(self):
+        self.assertEqual(screening.screen("B", "피고인 갑").status, screening.EXCLUDE)
+        for text in ("근로자", "피고인 근로자 입사"):
+            v = screening.screen("B", text)
+            self.assertEqual((v.status, v.review, v.excluded, v.reason), (screening.REVIEW, True, True, screening.REASON_LABOR_WORDS_FEW))
         v = screening.screen("B", "피고인 근로자 입사 퇴직")
-        self.assertEqual((v.excluded, v.score, v.threshold), (False, 3, 3))
+        self.assertEqual((v.status, v.excluded, v.score, v.threshold), (screening.KEEP, False, 3, 3))
+
+    def test_review_record_says_review_and_carries_the_rules_version(self):
+        rec = screening.screen("B", "근로자").record()
+        self.assertEqual((rec["verdict"], rec["rules_version"]), ("review", 2))
+        self.assertEqual(screening.screen("B", "없음").record()["verdict"], "out")
 
     def test_each_listed_word_counts(self):
         self.assertEqual(screening.count_labor_words(" ".join(screening.LABOR_WORDS)), len(screening.LABOR_WORDS))
 
     def test_threshold_is_a_setting(self):
         with patch.object(screening, "LABOR_WORDS_MIN_TOTAL", 5):
-            self.assertTrue(screening.screen("B", "근로자 입사 퇴직").excluded)
+            self.assertEqual(screening.screen("B", "근로자 입사 퇴직").status, screening.REVIEW)
 
     def test_tags_do_not_split_words(self):
-        self.assertFalse(screening.screen("B", "근<b>로</b>자 근로자<br/>입사").excluded)
+        self.assertFalse(screening.screen("B", "근<b>로</b>자 근로자<br/>입사").excluded)  # 3회
 
 
 class PhraseRuleTest(unittest.TestCase):
@@ -71,7 +87,8 @@ class PhraseRuleTest(unittest.TestCase):
 class VerdictRecordTest(unittest.TestCase):
     def test_record_carries_rule_score_threshold_and_reason(self):
         out = screening.screen("B", "없음").record()
-        self.assertEqual(out, {"rule": "B", "score": 0, "threshold": 3, "reason": screening.REASON_LABOR_WORDS})
+        self.assertEqual(out, {"rule": "B", "score": 0, "threshold": 3, "reason": screening.REASON_LABOR_WORDS,
+                               "verdict": "out", "rules_version": 2})
         self.assertIsNone(screening.screen("B", "근로자 입사 퇴직").record()["reason"])
 
     def test_unknown_rule_is_an_error(self):
@@ -201,3 +218,20 @@ class ScreenedOutStoreTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewSaveTest(unittest.TestCase):
+    def test_review_case_is_not_stored_and_leaves_a_review_record(self):
+        hit = {"url": URL, "name": "x", "acquisition_query": "prec:query=영업비밀", "data_provider": "대법원",
+               "screens": [{"rule": "B", "phrase": "영업비밀"}]}
+        result, db = run(page(body=body("피고인 갑", extra="근로자 " + "가" * 600)), url=hit)
+        self.assertEqual(db["case"].docs, [])
+        self.assertEqual((result["status"], result["action"]), ("success", "no_change"))
+        (rec,) = db[screened_out.COLLECTION].docs
+        self.assertEqual((rec["verdict"], rec["score"], rec["rules_version"]), ("review", 1, 2))
+
+    def test_several_alternatives_prefer_keep_over_review_over_exclude(self):
+        from scripts.case.logic.scraper import screen_keyword_hit
+        chunks = [{"title": "이유", "text": "근로자 입사 직장 내 괴롭힘", "metadata": {}}]
+        hit = {"screens": [{"rule": "phrase", "phrase": "직장 내 성희롱"}, {"rule": "B", "phrase": "x"}]}
+        self.assertEqual(screen_keyword_hit(hit, chunks).status, screening.REVIEW)

@@ -201,8 +201,23 @@ class SaveTest(unittest.TestCase):
         db["case"].docs.append({"doc_id": "900", "metadata": {"is_active": True, "save_incomplete": True}})
         result, db = run(page(body=self.long("피고 국민건강보험공단")), db=db, url=self.hit("A", "요양"))
         self.assertEqual((result["status"], result["action"]), ("success", "insert"))
+        self.assertTrue(result["skipped_screening"])
         self.assertEqual(db[screened_out.COLLECTION].docs, [])
         self.assertTrue(len(db["case"].docs) > 1)
+
+    def test_case_lookup_happens_only_for_keyword_hits_with_screens(self):
+        with patch.object(screened_out, "in_case") as lookup:
+            result, db = run(page(body=self.long("피고 갑")), url=self.hit(None))     # 거르기 규칙 없음
+        lookup.assert_not_called()
+        self.assertNotIn("skipped_screening", result)
+
+    def test_load_ids_leaves_out_ids_that_already_have_an_active_case_row(self):
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.extend([{"doc_id": "1", "verdict": "out"}, {"doc_id": "2", "verdict": "review"},
+                                                 {"doc_id": "3", "verdict": "out"}])
+        db["case"].docs.extend([{"doc_id": "1", "metadata": {"is_active": True, "save_incomplete": True}},
+                                {"doc_id": "3", "metadata": {"is_active": False}}])
+        self.assertEqual(screened_out.load_ids(db), {"2", "3"})
 
     def test_a_missing_or_inactive_case_row_is_still_screened(self):
         db = FakeDB()
@@ -212,7 +227,7 @@ class SaveTest(unittest.TestCase):
         self.assertEqual(len(db[screened_out.COLLECTION].docs), 1)
 
     def test_unreadable_case_row_fails_the_document(self):
-        with patch.object(screened_out, "has_case_row", side_effect=RuntimeError("down")):
+        with patch.object(screened_out, "in_case", side_effect=RuntimeError("down")):
             result, db = run(page(body=self.long("피고 갑")), url=self.hit("B"))
         self.assertEqual((result["status"], db["case"].docs, db[screened_out.COLLECTION].docs), ("failed", [], []))
 

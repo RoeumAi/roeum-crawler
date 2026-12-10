@@ -146,15 +146,6 @@ def provider_from_api(doc_id: str, service=None) -> str:
         return ""
 
 
-def _in_case(doc_id: str, db=None) -> bool:
-    """활성(is_active 칸이 없는 옛 행 포함)이고 저장이 끝난 행이 있을 때만 '이미 있음'(옛 판본·저장 미완료 행은 다시 받는다)."""
-    if db is None:
-        from scripts.core.database.mongo_client import get_mongo_db
-        db = get_mongo_db()
-    return db["case"].find_one({"doc_id": str(doc_id), "metadata.is_active": {"$ne": False},
-                                "metadata.save_incomplete": {"$ne": True}}) is not None
-
-
 async def _pause(index: int, pause_seconds, sleep) -> None:
     """상세 페이지·API 호출 사이 간격(목록 검색과 같은 KEYWORD_PAUSE_SECONDS)."""
     seconds = KEYWORD_PAUSE_SECONDS if pause_seconds is None else pause_seconds
@@ -175,6 +166,10 @@ async def rejudge(records: list, scrape, db=None, provider=provider_from_api, pa
         if (res or {}).get("status") == "failed":
             out["failed"].append(rec["doc_id"])
             continue
+        if (res or {}).get("skipped_screening"):
+            # 이미 case 에 있어 거르기를 건너뛰고 채웠다: 점수 없이 이유만 남긴다.
+            (out["kept"] if set_verdict(rec["doc_id"], ADDED, db, reason="already_stored") else out["record_failed"]).append(rec["doc_id"])
+            continue
         now = _coll(db).find_one({"doc_id": rec["doc_id"]}) or {}
         if int(now.get("rules_version") or 1) >= screening.RULES_VERSION:
             out["review" if now.get("verdict") == REVIEW else "out"].append(rec["doc_id"])
@@ -191,7 +186,7 @@ async def add_cases(doc_ids: list, scrape, db=None, provider=provider_from_api, 
     for index, doc_id in enumerate(doc_ids):
         await _pause(index, pause_seconds, sleep)
         rec = _coll(db).find_one({"doc_id": str(doc_id)}) or {"doc_id": str(doc_id)}
-        if _in_case(doc_id, db):
+        if screened_out.in_case(doc_id, db, complete_only=True):  # 일부 저장·옛 판본은 다시 받는다
             (out["skipped"] if set_manual(doc_id, ADDED, db) else out["record_failed"]).append(doc_id)
             continue
         res = await scrape(_hit(rec, [], provider(doc_id), manual=True))
@@ -207,7 +202,7 @@ def reject_cases(doc_ids: list, db=None) -> dict:
     out = {"rejected": [], "skipped": [], "record_failed": []}
     for doc_id in doc_ids:
         rec = _coll(db).find_one({"doc_id": str(doc_id)}) or {}
-        if effective_verdict(rec) != REVIEW or screened_out.has_case_row(doc_id, db):
+        if effective_verdict(rec) != REVIEW or screened_out.in_case(doc_id, db):
             out["skipped"].append(doc_id)     # 검토 대기가 아니거나 case 에 이미 있는 판례(저장 문서는 reject 하지 않는다)
         else:
             (out["rejected"] if set_manual(doc_id, "out", db) else out["record_failed"]).append(doc_id)

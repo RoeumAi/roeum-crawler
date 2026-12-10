@@ -176,6 +176,19 @@ class ManualDecisionTest(unittest.TestCase):
         d = db[screened_out.COLLECTION].docs
         self.assertEqual((d[0]["manual_verdict"], d[1].get("manual_verdict"), d[2]["manual_verdict"]), ("out", None, "in"))
 
+    def test_rejudge_of_an_already_stored_case_records_in_without_a_score(self):
+        import asyncio
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.append(rec("1", "B", 2, verdict="out"))
+
+        async def scrape(hit):
+            return {"doc_id": "1", "status": "success", "action": "insert", "skipped_screening": True}
+        out = asyncio.run(rq.rejudge([db[screened_out.COLLECTION].docs[0]], scrape, db, provider=lambda d: "대법원",
+                                     pause_seconds=0))
+        self.assertEqual(out["kept"], ["1"])
+        stored = db[screened_out.COLLECTION].docs[0]
+        self.assertEqual((stored["verdict"], stored["reason"]), ("in", "already_stored"))
+
     def test_reject_refuses_a_case_already_in_case_even_when_partly_saved(self):
         db = FakeDB()
         db[screened_out.COLLECTION].docs.extend([rec("1", "B", 2, verdict="review", rules_version=2),
@@ -277,7 +290,7 @@ class ListSavedTest(unittest.TestCase):
         db["case"].docs.append({"doc_id": "1", "metadata": {"is_active": True}})
         buf = io.StringIO()
         with patch.object(rq, "_coll", lambda d=None: screened_out._coll(db)), \
-             patch.object(screened_out, "has_case_row", lambda doc_id, d=None: doc_id == "1"), \
+             patch.object(screened_out, "in_case", lambda doc_id, d=None: doc_id == "1"), \
              patch.object(rq, "fetch_review_rows", lambda recs: [{"doc_id": r["doc_id"], "score": r["score"]} for r in recs]), \
              redirect_stdout(buf):
             scope_review.main(["list", "--collection", "case"])

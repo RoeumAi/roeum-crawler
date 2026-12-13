@@ -64,6 +64,15 @@ class BodyWordsRuleTest(unittest.TestCase):
     def test_each_listed_word_counts(self):
         self.assertEqual(screening.count_labor_words(" ".join(screening.LABOR_WORDS)), len(screening.LABOR_WORDS))
 
+    def test_job_change_and_discipline_words_count(self):
+        for word in ("이직", "전직", "해고", "징계", "채용"):
+            self.assertEqual(screening.count_labor_words(word), 1, word)
+        self.assertEqual(screening.screen("B", "전직한 뒤 해고와 징계").status, screening.KEEP)
+        self.assertEqual(screening.screen("B", "채용 공고").status, screening.REVIEW)
+
+    def test_staff_work_and_breach_of_trust_are_not_labor_words(self):
+        self.assertEqual(screening.screen("B", "직원 근무 업무상배임 직원 근무").status, screening.EXCLUDE)
+
     def test_threshold_is_a_setting(self):
         with patch.object(screening, "LABOR_WORDS_MIN_TOTAL", 5):
             self.assertEqual(screening.screen("B", "근로자 입사 퇴직").status, screening.REVIEW)

@@ -85,8 +85,20 @@ class BodyWordsRuleTest(unittest.TestCase):
     def test_former_officials_and_all_staff_are_not_a_job_change(self):
         for text in ("전직 대통령", "전직 국회의원의", "전직 검찰공무원의 부탁", "전직원을 대상으로"):
             self.assertEqual(screening.count_labor_words(text), 0, text)
-        for text in ("전직금지약정", "경쟁회사로 전직한", "전직 시에는", "전직 직원"):
+        for text in ("경쟁회사로 전직한", "전직 시에는", "전직 직원"):
             self.assertEqual(screening.count_labor_words(text), 1, text)
+
+    def test_the_search_keyword_itself_is_not_a_labor_word(self):
+        verdict = screening.screen("B", "【사건명】전직금지가처분 ... 전직금지 의무 전직")
+        self.assertEqual((verdict.status, verdict.score), (screening.REVIEW, 1))
+        self.assertEqual(screening.screen("B", "전직금지가처분 전직 금지약정 전직금지").status, screening.EXCLUDE)
+
+    def test_no_screened_search_keyword_scores_by_itself(self):
+        # 검색어 문구 안에 노동 단어가 있으면 그 검색어로 잡힌 판례는 거르기 점수를 공짜로 얻는다.
+        from scripts.case.logic import keywords
+        for (word, _), rule in keywords.SCREEN_RULES.items():
+            if rule == screening.RULE_B:
+                self.assertEqual(screening.count_labor_words(word), 0, word)
 
     def test_staff_work_and_breach_of_trust_are_not_labor_words(self):
         self.assertEqual(screening.screen("B", "직원 근무 업무상배임 직원 근무").status, screening.EXCLUDE)

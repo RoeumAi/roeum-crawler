@@ -57,6 +57,27 @@ class RuleTest(unittest.TestCase):
         self.assertEqual(keywords.search_label("근로복지공단", 2), "prec:body=근로복지공단")
 
 
+class InventionKeywordTest(unittest.TestCase):
+    """'직무발명' 사건명으로 온 판례는 거르지 않는다(12-10 예은 님, roeum-work#82)."""
+
+    def items(self, by_query):
+        got = list_scraper.collect_keyword_items(set(), get=fake_get(by_query), pause_seconds=0)
+        return {i["url"].rsplit("=", 1)[1]: i for i in got}
+
+    def test_searched_by_case_name_without_a_screen_rule(self):
+        self.assertIn(("직무발명", keywords.SEARCH_BY_NAME), keywords.keyword_searches())
+        self.assertIsNone(keywords.screen_rule("직무발명", keywords.SEARCH_BY_NAME))
+        item = self.items({("직무발명", 1): [row("1", "직무발명보상금")]})["1"]
+        self.assertEqual((item["screens"], item["acquisition_query"]), ([], "prec:query=직무발명"))
+
+    def test_a_hit_also_found_by_a_screened_word_is_not_screened(self):
+        # 영업비밀([B])로 먼저 잡혀도 직무발명으로도 잡히면 거르기 대안을 비운다.
+        hit = row("1", "직무발명보상금 및 영업비밀침해금지")
+        item = self.items({("영업비밀", 1): [hit], ("직무발명", 1): [hit]})["1"]
+        self.assertEqual(item["screens"], [])
+        self.assertEqual(item["acquisition_query"], "prec:query=영업비밀")
+
+
 class KeywordListTest(unittest.TestCase):
     def test_new_court_judgments_only_with_first_matching_query(self):
         get = fake_get({

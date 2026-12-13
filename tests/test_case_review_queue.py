@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.case import review_queue as rq
-from scripts.case.logic import screened_out
+from scripts.case.logic import screened_out, screening
 from tests.fakes import FakeDB
 
 
@@ -29,32 +29,23 @@ def rec(doc_id, rule, score, **kw):
 
 
 class MigrationPlanTest(unittest.TestCase):
-    def test_splits_old_records_by_rule_and_score(self):
-        records = [rec("1", "B", 0), rec("2", "B", 1), rec("3", "B", 2), rec("4", "A", 0, keyword="요양"),
-                   rec("5", "phrase:직장내괴롭힘", 1, keyword="직장 내 괴롭힘"),
-                   rec("6", "B", 2, verdict="in", rules_version=2), rec("7", "B", 2, rules_version=2)]
+    def ids(self, records):
         plan = rq.migration_plan(records)
-        self.assertEqual([r["doc_id"] for r in plan["to_review"]], ["2", "3"])
-        self.assertEqual([r["doc_id"] for r in plan["rejudge"]], ["4"])
-        self.assertEqual(plan["unchanged"], 4)
+        return [r["doc_id"] for r in plan["rejudge"]], plan["unchanged"]
 
-    def test_mixed_keywords_are_rejudged_because_version_1_kept_only_one_verdict(self):
-        records = [rec("1", "B", 0, keyword="요양, 영업비밀"),            # 남은 판정은 B 0회지만 A 검색어도 있었다
-                   rec("2", "phrase:직장내괴롭힘", 1, keyword="직장 내 괴롭힘, 영업비밀"),  # B 판정이 가려졌을 수 있다
-                   rec("3", "B", 2, keyword="영업비밀, 개인정보"),         # B 검색어만 → 점수로 검토 대기
-                   rec("4", "A", 0, keyword="영업비밀, 요양")]
-        plan = rq.migration_plan(records)
-        self.assertEqual([r["doc_id"] for r in plan["rejudge"]], ["1", "2", "4"])
-        self.assertEqual([r["doc_id"] for r in plan["to_review"]], ["3"])
+    def test_every_old_b_record_is_rejudged_because_the_labor_words_changed(self):
+        records = [rec("1", "B", 0), rec("2", "B", 2),                      # 판 1
+                   rec("3", "B", 0, verdict="out", rules_version=2), rec("4", "B", 2, verdict="review", rules_version=2),
+                   rec("5", "B", 0, verdict="out", rules_version=3),        # 이미 새 판
+                   rec("6", "B", 2, verdict="in", rules_version=2),         # 통과
+                   rec("7", "B", 2, verdict="out", manual_verdict="out", rules_version=2)]
+        self.assertEqual(self.ids(records), (["1", "2", "3", "4"], 3))
 
-    def test_migrate_marks_only_the_review_group_and_sets_the_reason(self):
-        db = FakeDB()
-        db[screened_out.COLLECTION].docs.extend([rec("1", "B", 0), rec("2", "B", 2)])
-        rq.migrate_to_review(rq.migration_plan(db[screened_out.COLLECTION].docs), db)
-        by = {d["doc_id"]: d for d in db[screened_out.COLLECTION].docs}
-        self.assertEqual((by["2"]["verdict"], by["2"]["rules_version"], by["2"]["reason"]),
-                         ("review", 2, "labor_terms_few_review"))
-        self.assertNotIn("verdict", by["1"])
+    def test_a_and_phrase_records_of_version_2_are_left_alone(self):
+        records = [rec("1", "A", 0, keyword="요양"), rec("2", "A", 0, keyword="요양", verdict="out", rules_version=2),
+                   rec("3", "phrase:직장내괴롭힘", 1, keyword="직장 내 괴롭힘"),
+                   rec("4", "phrase:직장내괴롭힘", 1, keyword="직장 내 괴롭힘, 영업비밀", verdict="out", rules_version=2)]
+        self.assertEqual(self.ids(records), (["1", "4"], 2))
 
 
 class TableTest(unittest.TestCase):
@@ -164,7 +155,7 @@ class ManualDecisionTest(unittest.TestCase):
         self.assertEqual(rq.effective_verdict({"verdict": "out", "manual_verdict": "in"}), "in")
         self.assertEqual(rq.effective_verdict({"verdict": "review"}), "review")
         old = rec("1", "B", 2, manual_verdict="in")  # 판 1 기록이어도 사람 결정이 있으면 이전 대상이 아니다
-        self.assertEqual(rq.migration_plan([old]), {"to_review": [], "rejudge": [], "unchanged": 1})
+        self.assertEqual(rq.migration_plan([old]), {"rejudge": [], "unchanged": 1})
 
     def test_reject_closes_only_records_still_in_review(self):
         db = FakeDB()
@@ -238,9 +229,12 @@ class PacingAndWriteFailureTest(unittest.TestCase):
         db = FakeDB()
         db[screened_out.COLLECTION].docs.extend([rec("1", "B", 2), rec("2", "B", 2)])
         db[screened_out.COLLECTION].fail_update = lambda update, filter_: filter_.get("doc_id") == "1"
-        out = rq.migrate_to_review(rq.migration_plan(db[screened_out.COLLECTION].docs), db)
-        self.assertEqual(out, {"moved": 1, "record_failed": ["1"]})
-        self.assertEqual(db[screened_out.COLLECTION].docs[1]["verdict"], "review")
+
+        async def scrape(hit):
+            return {"status": "success", "screen": {"rule": "B", "score": 3, "threshold": 3, "reason": None}}
+        out = asyncio.run(rq.rejudge([dict(d) for d in db[screened_out.COLLECTION].docs], scrape, db,
+                                     provider=NO_PROVIDER, pause_seconds=0))
+        self.assertEqual((out["kept"], out["record_failed"]), (["2"], ["1"]))
 
 
 class Round5Test(unittest.TestCase):
@@ -332,14 +326,28 @@ class RejudgeTest(unittest.TestCase):
         async def scrape(hit):
             i = hit["url"][-1]
             if i == "2":
-                coll[1].update(rules_version=2, verdict="out")
+                coll[1].update(rules_version=screening.RULES_VERSION, verdict="out")
             if i == "3":
-                coll[2].update(rules_version=2, verdict="review")
+                coll[2].update(rules_version=screening.RULES_VERSION, verdict="review")
             return {"status": "failed" if i == "4" else "success"}
         out = asyncio.run(rq.rejudge([dict(r) for r in coll], scrape, db, provider=NO_PROVIDER))
         self.assertEqual(out, {"kept": ["1"], "review": ["3"], "out": ["2"], "failed": ["4"], "record_failed": []})
         self.assertEqual(coll[0]["verdict"], "in")
         self.assertNotIn("verdict", coll[3])
+
+    def test_a_version_2_b_record_is_rejudged_by_the_real_screen_with_the_new_words(self):
+        from tests.test_case_screening import page, run, body
+        url = "https://www.law.go.kr/LSW/precInfoP.do?mode=0&precSeq=900"
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.append(rec("900", "B", 0, verdict="out", rules_version=2, source_url=url))
+        plan = rq.migration_plan(db[screened_out.COLLECTION].docs)
+
+        async def scrape(hit):
+            result, _ = await asyncio.to_thread(run, page(body=body("피고인 갑", extra="해고 " * 3 + "가" * 600)), db=db, url=hit)
+            return result
+        out = asyncio.run(rq.rejudge(plan["rejudge"], scrape, db, provider=NO_PROVIDER))
+        self.assertEqual(out["kept"], ["900"])
+        self.assertTrue(db["case"].docs)
 
     def test_rejudge_uses_every_rule_from_the_keyword_column_and_requires_a_body(self):
         seen = []

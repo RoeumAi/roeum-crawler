@@ -76,14 +76,17 @@ def _merge_screen(item: dict, rule: str | None, word: str) -> None:
 
 def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get=None,
                           pause_seconds: float = KEYWORD_PAUSE_SECONDS, sleep=time.sleep,
-                          should_stop=time_budget_exhausted, skip_ids: set | None = None) -> list:
+                          should_stop=time_budget_exhausted, skip_ids: set | None = None,
+                          rejected_ids: set | None = None) -> list:
     """참조 법령 목록(known_urls)에 없는 노동 법원 판결. 항목에 잡은 검색 조건·원 제공처를 싣는다.
 
     skip_ids: 이미 거르기에서 제외돼 기록된 판례일련번호(다시 받지 않는다).
+    거르기 없는 검색어(직무발명)에 잡히면 skip_ids 여도 받는다. 단 rejected_ids(사람이 '넣지 않음')는 받지 않는다.
     시간 예산(should_stop)을 넘기면 다음 쪽을 받지 않고 그때까지 모은 것만 돌려준다.
     """
     items, seen = [], set(known_urls)
     skip_ids = skip_ids or set()
+    rejected_ids = rejected_ids or set()
     by_url = {}
     skipped = set()
     rejected = {"provider": set(), "public_discipline": set(), "non_labor": set()}
@@ -105,7 +108,8 @@ def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get
                     continue
                 if not item or item["url"] in seen:
                     continue
-                if str(row.get("판례일련번호")) in skip_ids:
+                seq = str(row.get("판례일련번호"))
+                if seq in skip_ids and (word not in keywords.NO_SCREEN_OVERRIDE_KEYWORDS or seq in rejected_ids):
                     skipped.add(item["url"])
                     continue
                 reason = keywords.rejection_reason(row)
@@ -124,6 +128,7 @@ def collect_keyword_items(known_urls: set, max_pages_arg: int | None = None, get
             record_failure(f"list-keyword:{mode}:{word}", e)
     if should_stop():
         logger.warning("판례 키워드 목록: 시간 예산을 넘겨 남은 검색·쪽은 이번 목록에서 뺍니다")
+    skipped -= {item["url"] for item in items}  # 거르기 없는 검색어로 다시 받은 건은 건너뛴 수에서 뺀다
     logger.info(f"판례 키워드 보강 {len(items)}건 (제외: 원 제공처 {len(rejected['provider'])} · "
                 f"거르기 제외 기록 {len(skipped)} · 공무원·교원 징계 {len(rejected['public_discipline'])} · 비노동 사건명 {len(rejected['non_labor'])})")
     return items
@@ -136,7 +141,8 @@ async def fetch_urls(start_url: str, max_pages_arg: int | None):
     if not items:
         return items  # 참조 법령 목록이 통째로 비면 목록 실패다. 키워드 결과로 가리지 않는다.
     skip_ids = await asyncio.to_thread(screened_out.load_ids)
+    rejected_ids = await asyncio.to_thread(screened_out.load_rejected_ids)
     items += await asyncio.to_thread(collect_keyword_items, {i["url"] for i in items}, max_pages_arg,
-                                     skip_ids=skip_ids)
+                                     skip_ids=skip_ids, rejected_ids=rejected_ids)
     logger.info(f"URL 수집 완료: {len(items)}건 unique")
     return items

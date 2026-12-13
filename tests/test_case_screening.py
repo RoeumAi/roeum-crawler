@@ -58,7 +58,7 @@ class BodyWordsRuleTest(unittest.TestCase):
 
     def test_review_record_says_review_and_carries_the_rules_version(self):
         rec = screening.screen("B", "근로자").record()
-        self.assertEqual((rec["verdict"], rec["rules_version"]), ("review", 2))
+        self.assertEqual((rec["verdict"], rec["rules_version"]), ("review", screening.RULES_VERSION))
         self.assertEqual(screening.screen("B", "없음").record()["verdict"], "out")
 
     def test_each_listed_word_counts(self):
@@ -69,6 +69,24 @@ class BodyWordsRuleTest(unittest.TestCase):
             self.assertEqual(screening.count_labor_words(word), 1, word)
         self.assertEqual(screening.screen("B", "전직한 뒤 해고와 징계").status, screening.KEEP)
         self.assertEqual(screening.screen("B", "채용 공고").status, screening.REVIEW)
+
+    def test_adopting_evidence_or_technology_is_not_hiring(self):
+        for text in ("원심이 그 채용 증거들을 종합하여", "그 채용증거에 의하여", "제1심이 채용한 증거들에 의하면",
+                     "원심이 채용하는 각 증거", "위 증거를 채용하여", "증인 갑의 증언은 믿기 어려워 채용하지 아니한다",
+                     "이에 반하는 진술은 선뜻 채용할 수 없고", "증거로 채용할 수 없다", "Direct 방식을 채용하였고",
+                     "Direct 방식이 채용되어", "제조 기술을 일부 채용하고"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+
+    def test_hiring_people_still_counts(self):
+        for text in ("직원으로 채용한 점", "연구원 10명을 채용하였다", "공무직 채용 면접", "원고를 채용하지 아니하였다",
+                     "인력 채용에 지원하였다", "채용 통지서", "기술 인력을 채용"):
+            self.assertEqual(screening.count_labor_words(text), 1, text)
+
+    def test_former_officials_and_all_staff_are_not_a_job_change(self):
+        for text in ("전직 대통령", "전직 국회의원의", "전직 검찰공무원의 부탁", "전직원을 대상으로"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+        for text in ("전직금지약정", "경쟁회사로 전직한", "전직 시에는", "전직 직원"):
+            self.assertEqual(screening.count_labor_words(text), 1, text)
 
     def test_staff_work_and_breach_of_trust_are_not_labor_words(self):
         self.assertEqual(screening.screen("B", "직원 근무 업무상배임 직원 근무").status, screening.EXCLUDE)
@@ -97,7 +115,7 @@ class VerdictRecordTest(unittest.TestCase):
     def test_record_carries_rule_score_threshold_and_reason(self):
         out = screening.screen("B", "없음").record()
         self.assertEqual(out, {"rule": "B", "score": 0, "threshold": 3, "reason": screening.REASON_LABOR_WORDS,
-                               "verdict": "out", "rules_version": 2})
+                               "verdict": "out", "rules_version": screening.RULES_VERSION})
         self.assertIsNone(screening.screen("B", "근로자 입사 퇴직").record()["reason"])
 
     def test_unknown_rule_is_an_error(self):
@@ -273,7 +291,7 @@ class ReviewSaveTest(unittest.TestCase):
         self.assertEqual(db["case"].docs, [])
         self.assertEqual((result["status"], result["action"]), ("success", "no_change"))
         (rec,) = db[screened_out.COLLECTION].docs
-        self.assertEqual((rec["verdict"], rec["score"], rec["rules_version"]), ("review", 1, 2))
+        self.assertEqual((rec["verdict"], rec["score"], rec["rules_version"]), ("review", 1, screening.RULES_VERSION))
 
     def test_several_alternatives_prefer_keep_over_review_over_exclude(self):
         from scripts.case.logic.scraper import screen_keyword_hit

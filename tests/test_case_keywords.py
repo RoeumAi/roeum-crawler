@@ -4,7 +4,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from scripts.case.logic import keywords, list_scraper
+from tests.fakes import FakeDB
+from scripts.case.logic import screened_out, keywords, list_scraper
 from scripts.core.run_report import start_run_report
 from tests.test_case_save_characterization import URL, page, run
 
@@ -76,6 +77,28 @@ class InventionKeywordTest(unittest.TestCase):
         item = self.items({("영업비밀", 1): [hit], ("직무발명", 1): [hit]})["1"]
         self.assertEqual(item["screens"], [])
         self.assertEqual(item["acquisition_query"], "prec:query=영업비밀")
+
+    def test_an_excluded_record_does_not_block_the_no_screen_search(self):
+        # 영업비밀([B])로 제외 기록이 남아 건너뛰어도 직무발명 검색에서는 거르기 없이 다시 받는다(검색 순서와 무관).
+        hit = row("1", "직무발명보상금 및 영업비밀침해금지")
+        other = row("2", "영업비밀침해금지")
+        got = list_scraper.collect_keyword_items(
+            set(), get=fake_get({("영업비밀", 1): [hit, other], ("직무발명", 1): [hit]}), pause_seconds=0,
+            skip_ids={"1", "2"})
+        self.assertEqual([(i["url"].rsplit("=", 1)[1], i["screens"], i["acquisition_query"]) for i in got],
+                         [("1", [], "prec:query=직무발명")])
+
+    def test_a_case_a_person_rejected_stays_skipped(self):
+        got = list_scraper.collect_keyword_items(
+            set(), get=fake_get({("직무발명", 1): [row("1", "직무발명보상금")]}), pause_seconds=0,
+            skip_ids={"1"}, rejected_ids={"1"})
+        self.assertEqual(got, [])
+
+    def test_rejected_ids_are_only_manual_out_records(self):
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.extend([{"doc_id": "1", "verdict": "out", "manual_verdict": "out"},
+                                                 {"doc_id": "2", "verdict": "out"}])
+        self.assertEqual(screened_out.load_rejected_ids(db), {"1"})
 
 
 class KeywordListTest(unittest.TestCase):
@@ -152,9 +175,10 @@ class KeywordListTest(unittest.TestCase):
     def test_fetch_urls_appends_keyword_items(self):
         with patch.object(list_scraper, "collect_items", return_value=[{"url": "a"}]), \
              patch.object(list_scraper, "collect_keyword_items", return_value=[{"url": "b"}]) as kw, \
-             patch.object(list_scraper.screened_out, "load_ids", return_value={"9"}):
+             patch.object(list_scraper.screened_out, "load_ids", return_value={"9"}), \
+             patch.object(list_scraper.screened_out, "load_rejected_ids", return_value={"8"}):
             self.assertEqual(asyncio.run(list_scraper.fetch_urls("", 1)), [{"url": "a"}, {"url": "b"}])
-        kw.assert_called_once_with({"a"}, 1, skip_ids={"9"})
+        kw.assert_called_once_with({"a"}, 1, skip_ids={"9"}, rejected_ids={"8"})
 
 
 HIT = {"url": URL, "name": "임금", "acquisition_query": "prec:query=임금", "data_provider": "대법원"}

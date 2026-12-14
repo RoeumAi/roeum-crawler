@@ -67,9 +67,12 @@ def notice_files(record: Optional[dict]) -> list[tuple[str, str]]:
     unit_files = {_file_id(unit.get(key)) for unit in dict_units(raw_units(_service(record))) if attachment_kind(unit)
                   for key in ("별표서식파일링크", "별표서식PDF파일링크")} - {""}
 
-    by_stem = adrule_attachment_files(record, lambda stem: not SUPPLEMENT_NAME.search(stem))
+    def readable(stem: str) -> bool:
+        return not SUPPLEMENT_NAME.search(stem)
+
     # 빼면 본문 파일이 하나도 남지 않으면 빼지 않는다.
-    by_stem = {stem: file for stem, file in by_stem.items() if _file_id(file[0]) not in unit_files} or by_stem
+    by_stem = (adrule_attachment_files(record, readable, lambda link: _file_id(link) in unit_files)
+               or adrule_attachment_files(record, readable))
     final = {stem: file for stem, file in by_stem.items() if not DRAFT_NAME.search(stem)}
     return list((final or by_stem).values())
 

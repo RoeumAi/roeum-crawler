@@ -157,6 +157,10 @@ class AttachmentUnitTest(unittest.TestCase):
         for units in ([unit("붙임", hwp=12, pdf=111)], [unit("붙임")], [unit("별표", hwp=11)], []):
             with self.subTest(units=units):
                 self.assertEqual(read([main, guide], *units), [main[0], guide[0]])
+        # 단위가 HWP 만 가리켜도 같은 이름의 PDF 사본까지 뺀다(순서와 무관)
+        pdf = ("[붙임 1] 정규직 전환 가이드라인.pdf", 12)
+        for files in ([main, guide, pdf], [main, pdf, guide]):
+            self.assertEqual(read(files, unit("붙임", hwp=11)), [main[0]])
         # 빼면 본문 파일이 남지 않으면 빼지 않는다
         self.assertEqual(read([guide], unit("붙임", hwp=11)), [guide[0]])
         self.assertEqual(read([guide, ("개정 이유서.hwp", 2)], unit("붙임", hwp=11)), [guide[0]])

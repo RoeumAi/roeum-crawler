@@ -44,26 +44,31 @@ def get_doc_id_from_url(url: str) -> str | None:
         return None
 
 # 날짜 뒤에 선고·자(결정·재정) 또는 사건번호가 바로 오는 것만 선고일로 본다("2004. 3. 25. 선고", "1991. 3. 27.자",
-# "25 선고", "2008. 8. 21. 2008두8239 처분청패소"). 괄호 속 재결일 같은 다른 날짜는 읽지 않는다.
-_DATE_PATTERN = r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})(?!\d)\.?"
-_ANY_DATE = re.compile(_DATE_PATTERN)
-_JUDGMENT_DATE = re.compile(_DATE_PATTERN + r"\s*(?=선고|자(?![가-힣])|\d{2,4}[가-힣]{1,4}\d)")
+# "25 선고", "2008. 8. 21. 2008두8239 처분청패소").
+_JUDGMENT_DATE = re.compile(
+    r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})(?!\d)\.?\s*(?=선고|자(?![가-힣])|\d{2,4}[가-힣]{1,4}\d)")
+# 가장 안쪽 괄호 한 쌍. 괄호 속 날짜(원심 선고일·재결일)는 이 문서의 선고일이 아니다.
+_PARENTHESIZED = re.compile(r"[(（][^()（）]*[)）]")
 
 
 def extract_judgment_date(subtitle: str) -> str | None:
     """
     판례 subtitle에서 선고(결정)일을 "YYYY-MM-DD" 로 추출합니다. 확실하지 않으면 None.
     예: "대법원 2004. 3. 25. 선고 2003다67359 판결" → "2004-03-25"
-    여러 심급의 날짜가 이어진 부제("…2025누695 기각][수원지방법원 2025. 1. 15. …")는 어느 것이 이 문서의 날짜인지
-    추측하지 않는다.
+    괄호 속 글(원심·재결 날짜)은 보지 않습니다. 괄호 밖에 선고·결정 날짜가 서로 다른 값으로 둘 이상이거나 "][" 로 여러
+    심급이 이어진 부제는 어느 것이 이 문서의 날짜인지 추측하지 않고 None 입니다.
     """
-    if not subtitle or len(set(_ANY_DATE.findall(subtitle))) > 1:
+    text = subtitle or ""
+    removed = 1
+    while removed:
+        text, removed = _PARENTHESIZED.subn(" ", text)
+    if "][" in text:
         return None
-    match = _JUDGMENT_DATE.search(subtitle)
-    if not match:
+    dates = {tuple(map(int, found)) for found in _JUDGMENT_DATE.findall(text)}
+    if len(dates) != 1:
         return None
     try:
-        return date(*map(int, match.groups())).isoformat()
+        return date(*dates.pop()).isoformat()
     except ValueError:
         return None
 

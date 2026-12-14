@@ -1,9 +1,5 @@
 """PDF 추출이 흩어 놓은 별표의 칸 안 줄바꿈 잇기."""
-from scripts.core.annex_wrapped_cells import (
-    rejoin_blocks,
-    rejoin_wrapped_cells,
-    wrapped_cells,
-)
+from scripts.core.annex_wrapped_cells import rejoin, wrapped_cells
 
 # 2024년도 사업종류별 산재보험료율 별지의 선 그림 일부(법령 API 원문 모양)
 LAYOUT = """━━━━━━━━━━━┯━━┯━━━━━━━━━━━━━━┯━━━
@@ -28,20 +24,40 @@ FIXED = """기타의 각종사업 13 시설관리 및 사업지원 서비스업 
 선박건조 및 수리업 24 부동산 및 임대업 7"""
 
 
+def _content(text, layout=LAYOUT):
+    return rejoin(text, [], layout)[0]
+
+
+def _text(value):
+    return {"kind": "text", "text": value}
+
+
 def test_wrapped_cell_row_is_rejoined():
-    assert rejoin_wrapped_cells(STORED, LAYOUT) == FIXED
+    assert _content(STORED) == FIXED  # 공백까지 그대로
+    assert _content(STORED.replace("\n", "\n\n")) == FIXED.replace("\n", "\n\n")
 
 
 def test_rejoin_is_idempotent_and_keeps_every_character():
-    fixed = rejoin_wrapped_cells(STORED, LAYOUT)
-    assert rejoin_wrapped_cells(fixed, LAYOUT) == fixed
+    fixed = _content(STORED)
+    assert _content(fixed) == fixed
     assert sorted("".join(fixed.split())) == sorted("".join(STORED.split()))
 
 
 def test_text_that_differs_from_the_drawing_is_left_alone():
     changed = STORED.replace("금속제련업 10 6", "금속제련업 11 6")
-    assert rejoin_wrapped_cells(changed, LAYOUT) == changed
-    assert rejoin_wrapped_cells(STORED, "") == STORED
+    assert _content(changed) == changed
+    assert _content(STORED, "") == STORED
+
+
+def test_row_without_spacing_evidence_is_left_alone():
+    # "도매 및 / 소매업" 은 낱말 사이에서 줄이 나뉜다. 붙일지 띄울지 글에 근거가 없으면 붙이지 않는다.
+    layout = LAYOUT.replace("전문·보건·교육·여가관련 서비스│6", "도매 및                       │6").replace(
+        "│업                          │", "│소매업                      │")
+    stored = "도매 및\n금속제련업 10 6\n소매업"
+    assert _content(stored, layout) == stored
+    # 같은 글에 띄어 쓴 근거가 있으면 띄어서 잇는다
+    evidence = stored + "\n도매 및 소매업 안내"
+    assert _content(evidence, layout) == "금속제련업 10 도매 및 소매업 6\n도매 및 소매업 안내"
 
 
 def test_rows_with_two_wrapped_cells_are_not_touched():
@@ -56,10 +72,26 @@ def test_long_or_multi_line_cells_are_not_joined():
     assert wrapped_cells(long_tail) == [] and wrapped_cells(three_lines) == []
 
 
-def test_text_blocks_are_rejoined_and_tables_are_left_alone():
+def test_content_and_blocks_change_together_across_split_blocks():
+    lines = STORED.split("\n")
     table = {"kind": "table", "cells": [{"row": 0, "column": 0, "text": STORED}]}
-    blocks = rejoin_blocks([{"kind": "text", "text": STORED}, table], LAYOUT)
-    assert blocks == [{"kind": "text", "text": FIXED}, table]
+    split = [_text(lines[0]), _text(lines[1]), _text(lines[2] + "\n" + lines[3]), _text(lines[4]), table]
+    content, blocks = rejoin(STORED, split, LAYOUT)
+    assert content == FIXED
+    fixed = FIXED.split("\n")
+    assert blocks == [_text(fixed[0]), _text(fixed[1]), _text(fixed[2]), table]
+
+
+def test_blocks_are_compared_after_the_same_cleanup():
+    content, blocks = rejoin(STORED, [_text(STORED.replace("\n", "<br>"))], LAYOUT)
+    assert content == FIXED and blocks == [_text(FIXED)]
+
+
+def test_nothing_changes_when_blocks_do_not_match():
+    lines = STORED.split("\n")
+    table = {"kind": "table", "cells": [{"row": 0, "column": 0, "text": "x"}]}
+    for blocks in ([_text(lines[1]), table, _text("\n".join(lines[2:4]))], [table], [_text("다른 글")]):
+        assert rejoin(STORED, blocks, LAYOUT) == (STORED, blocks)
 
 
 def test_fix_tool_previews_then_writes_history_row(tmp_path, monkeypatch):

@@ -20,10 +20,10 @@ project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(_
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from scripts.core.annex_audit import KINDS, document_seq
-from scripts.core.annex_wrapped_cells import rejoin_blocks, rejoin_wrapped_cells
-from scripts.core.database.source_versioning import enrich_source_document
-from scripts.core.lawgokr_stable_id import fetch_record
+from scripts.core.annex_audit import KINDS, document_seq  # noqa: E402
+from scripts.core.annex_wrapped_cells import rejoin  # noqa: E402
+from scripts.core.database.source_versioning import enrich_source_document  # noqa: E402
+from scripts.core.lawgokr_stable_id import fetch_record  # noqa: E402
 
 REQUEST_INTERVAL_SECONDS = 0.3
 # 현행과 연혁 판본. 그 밖의 꺼진 행(지난 저장본)은 대상이 아니다.
@@ -39,12 +39,12 @@ def planned_rows(collection, kind, doc_id, record: dict) -> list:
     changes = []
     for row in collection.find({"doc_id": doc_id, "metadata.is_annex": True, **NOT_CHILD, **SERVED}):
         layout = layouts.get(str(row.get("article_number")), "")
-        content = rejoin_wrapped_cells(row.get("content") or "", layout)
+        metadata = dict(row.get("metadata") or {})
+        content, blocks = rejoin(row.get("content") or "", metadata.get("document_blocks") or [], layout)
         if content == (row.get("content") or ""):
             continue
-        metadata = dict(row.get("metadata") or {})
         if metadata.get("document_blocks"):
-            metadata["document_blocks"] = rejoin_blocks(metadata["document_blocks"], layout)
+            metadata["document_blocks"] = blocks
         changes.append((row, enrich_source_document({**row, "content": content, "metadata": metadata},
                                                     kind.collection)))
     return changes

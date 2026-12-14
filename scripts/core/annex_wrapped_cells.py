@@ -7,8 +7,10 @@
 사라지고 낱말이 붙는다(2026-12-14 보호구 안전인증 고시 미리 보기).
 """
 import re
+from typing import Optional
 
 from scripts.core.annex_box_table import joint, spacing_corpus
+from scripts.utils.annex_text import clean_annex_text
 
 _RULE = re.compile(r"[─━┄┅┈┉╌╍═]")
 _SEPARATOR = re.compile(r"[│┃║]")
@@ -52,30 +54,92 @@ def wrapped_cells(layout: str) -> list:
     return found
 
 
-def rejoin_wrapped_cells(text: str, layout: str) -> str:
-    """`text` 에서 '칸 줄 … 다른 칸 … 칸 줄' 꼴로 흩어진 행을 한 줄로 잇는다. 없으면 그대로 돌려준다."""
+def _joined(pieces: list, corpus: str) -> Optional[str]:
+    """칸의 두 줄을 이은 글. 붙일지 띄울지를 글에서 확인하지 못하면 None(그 행은 건드리지 않는다).
+
+    줄 끝에 남은 칸(pad)은 근거로 쓰지 않는다 — 2024년 요율표는 3칸이 남았는데도 낱말 중간("서비스/업")이고,
+    낱말 사이("도매 및/소매업")도 같은 모양이다. `joint` 가 pad 에 따라 답을 바꾸면 글에 근거가 없는 것이다.
+    """
+    whole = pieces[0]
+    for piece in pieces[1:]:
+        tight, loose = joint(whole, piece, 0, corpus), joint(whole, piece, 99, corpus)
+        if tight != loose:
+            return None
+        whole += tight + piece
+    return whole
+
+
+def _matches(lines: list, expected: list) -> list:
+    """[(자리, 글)] 에서 `expected` 와 이어서 같은 구간의 시작 번호들(겹치지 않게)."""
+    found, index, size = [], 0, len(expected)
+    while index + size <= len(lines):
+        if [text for _, text in lines[index:index + size]] == expected:
+            found.append(index)
+            index += size
+        else:
+            index += 1
+    return found
+
+
+def _content_lines(content: list) -> list:
+    return [(number, _squash_spaces(line)) for number, line in enumerate(content) if line.strip()]
+
+
+def _block_lines(blocks: list, texts: dict) -> list:
+    """이어진 글 블록의 줄을 한 줄기로. 표·그림 블록 자리에는 어떤 글과도 맞지 않는 표시를 둔다."""
+    lines = []
+    for index in range(len(blocks)):
+        if index in texts:
+            lines += [((index, number), _squash_spaces(line))
+                      for number, line in enumerate(texts[index]) if line.strip()]
+        else:
+            lines.append((None, None))
+    return lines
+
+
+def rejoin(content: str, blocks: list, layout: str) -> tuple[str, list]:
+    """'칸 줄 … 다른 칸 … 칸 줄' 꼴로 흩어진 행을 `content` 와 `document_blocks` 에서 함께 잇는다.
+
+    화면은 blocks 를 쓰므로 한쪽만 고치지 않는다: blocks 가 있는데 content 와 같은 수만큼 맞지 않으면 그 행은 둘 다
+    그대로 둔다. blocks 는 content 와 같은 정리(`clean_annex_text`)를 거친 줄로 맞춘다.
+    """
+    original, blocks = str(content or ""), list(blocks or [])
     wrapped = wrapped_cells(layout)
     if not wrapped:
-        return text
-    corpus = spacing_corpus(_SEPARATOR.sub("\n", str(layout or "")), text)
-    lines = str(text or "").split("\n")
+        return original, blocks
+    corpus = spacing_corpus(_SEPARATOR.sub("\n", str(layout or "")), original)
+    lines = original.split("\n")
     for pieces, before, after in wrapped:
-        others = " ".join(before + after)
-        whole = pieces[0]
-        for piece in pieces[1:]:
-            whole += joint(whole, piece, 0, corpus) + piece
-        size = len(pieces) + 1
-        for at in range(1, len(pieces)):
-            expected = [*pieces[:at], others, *pieces[at:]]
-            index = 0
-            while index + size <= len(lines):
-                if [_squash_spaces(line) for line in lines[index:index + size]] == expected:
-                    lines[index:index + size] = [" ".join([*before, whole, *after])]
-                index += 1
-    return "\n".join(lines)
+        whole = _joined(pieces, corpus)
+        if whole is None:
+            continue
+        expected = [pieces[0], " ".join(before + after), pieces[1]]
+        merged = " ".join([*before, whole, *after])
+        in_content = _content_lines(lines)
+        found = _matches(in_content, expected)
+        if not found:
+            continue
+        texts = {index: clean_annex_text(block.get("text") or "").split("\n")
+                 for index, block in enumerate(blocks) if block.get("kind") == "text"}
+        in_blocks = _block_lines(blocks, texts)
+        found_in_blocks = _matches(in_blocks, expected)
+        if blocks and len(found_in_blocks) != len(found):
+            continue
+        for start in reversed(found):
+            first, last = in_content[start][0], in_content[start + 2][0]
+            lines[first:last + 1] = [merged]
+        for start in reversed(found_in_blocks):
+            _merge_in_blocks(texts, [spot for spot, _ in in_blocks[start:start + 3]], merged)
+        touched = {spot[0] for start in found_in_blocks for spot, _ in in_blocks[start:start + 3]}
+        blocks = [{**block, "text": "\n".join(texts[index])} if index in touched else block
+                  for index, block in enumerate(blocks) if index not in touched or any(t.strip() for t in texts[index])]
+    return "\n".join(lines), blocks
 
 
-def rejoin_blocks(blocks: list, layout: str) -> list:
-    """document_blocks 의 글 블록에 같은 처리를 한다(표 칸은 이미 칸이 나뉘어 있다)."""
-    return [{**block, "text": rejoin_wrapped_cells(block["text"], layout)}
-            if block.get("kind") == "text" and block.get("text") else block for block in blocks or []]
+def _merge_in_blocks(texts: dict, spots: list, merged: str) -> None:
+    """맞은 줄들(블록 번호, 줄 번호)을 지우고 첫 줄 자리에 이은 글을 둔다."""
+    first_block = spots[0][0]
+    for index in sorted({block for block, _ in spots}, reverse=True):
+        numbers = [number for block, number in spots if block == index]
+        replacement = [merged] if index == first_block else []
+        texts[index][min(numbers):max(numbers) + 1] = replacement

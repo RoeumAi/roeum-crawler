@@ -331,7 +331,8 @@ class RejudgeTest(unittest.TestCase):
                 coll[2].update(rules_version=screening.RULES_VERSION, verdict="review")
             return {"status": "failed" if i == "4" else "success"}
         out = asyncio.run(rq.rejudge([dict(r) for r in coll], scrape, db, provider=NO_PROVIDER))
-        self.assertEqual(out, {"kept": ["1"], "review": ["3"], "out": ["2"], "failed": ["4"], "record_failed": []})
+        self.assertEqual(out, {"kept": ["1"], "review": ["3"], "out": ["2"], "failed": ["4"], "fallback_review": [],
+                               "record_failed": []})
         self.assertEqual(coll[0]["verdict"], "in")
         self.assertNotIn("verdict", coll[3])
 
@@ -348,6 +349,22 @@ class RejudgeTest(unittest.TestCase):
         out = asyncio.run(rq.rejudge(plan["rejudge"], scrape, db, provider=NO_PROVIDER))
         self.assertEqual(out["kept"], ["900"])
         self.assertTrue(db["case"].docs)
+
+    def test_old_b_records_with_few_words_go_to_review_when_the_body_cannot_be_read(self):
+        db = FakeDB()
+        coll = db[screened_out.COLLECTION].docs
+        coll.extend([rec("1", "B", 2), rec("2", "B", 0), rec("3", "B", 1, keyword="영업비밀, 요양"),
+                     rec("4", "B", 2, verdict="out", rules_version=2)])
+
+        async def scrape(hit):
+            return {"status": "failed"}
+        out = asyncio.run(rq.rejudge([dict(r) for r in coll], scrape, db, provider=NO_PROVIDER))
+        self.assertEqual((out["failed"], out["fallback_review"]), (["1", "2", "3", "4"], ["1"]))
+        self.assertEqual((coll[0]["verdict"], coll[0]["rules_version"], coll[0]["reason"]),
+                         ("review", 2, "labor_terms_few_review"))
+        self.assertEqual([r.get("verdict") for r in coll[1:]], [None, None, "out"])
+        # 판을 낮게 둬서 다음 migrate 가 본문을 다시 읽는다.
+        self.assertIn("1", [r["doc_id"] for r in rq.migration_plan(coll)["rejudge"]])
 
     def test_rejudge_uses_every_rule_from_the_keyword_column_and_requires_a_body(self):
         seen = []

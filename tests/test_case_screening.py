@@ -82,6 +82,15 @@ class BodyWordsRuleTest(unittest.TestCase):
                      "인력 채용에 지원하였다", "채용 통지서", "기술 인력을 채용"):
             self.assertEqual(screening.count_labor_words(text), 1, text)
 
+    def test_hiring_next_to_evidence_words_still_counts(self):
+        for text in ("원고의 진술은 채용 당시 약속과 다르다", "증인 채용담당자 갑의 증언", "믿지 아니한다. 채용 공고에 따르면",
+                     "믿기 어렵다. 채용한 직원"):
+            self.assertEqual(screening.count_labor_words(text), 1, text)
+
+    def test_combined_non_compete_clause_is_not_a_job_change(self):
+        for text in ("전직 및 경업금지 약정", "전직·경업금지 약정", "전직ㆍ경업 금지", "전직, 경업금지"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+
     def test_former_officials_and_all_staff_are_not_a_job_change(self):
         for text in ("전직 대통령", "전직 국회의원의", "전직 검찰공무원의 부탁", "전직원을 대상으로"):
             self.assertEqual(screening.count_labor_words(text), 0, text)

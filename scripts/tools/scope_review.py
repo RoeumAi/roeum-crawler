@@ -34,6 +34,8 @@ def _case_migrate(apply: bool) -> int:
     print("재판정:", out)
     if out["failed"]:
         print("재판정 실패(다시 실행하면 이어서 한다):", ", ".join(out["failed"]), file=sys.stderr)
+    if out["fallback_review"]:
+        print("본문을 못 읽어 저장된 점수로 검토 대기에 올림:", ", ".join(out["fallback_review"]), file=sys.stderr)
     record_failed = out["record_failed"]
     if record_failed:
         print("판정 기록 저장 실패(다시 실행):", ", ".join(record_failed), file=sys.stderr)

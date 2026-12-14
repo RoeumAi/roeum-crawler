@@ -3,6 +3,8 @@
 두 단 요율표에서 한 칸만 두 줄이면 PDF 는 그 행의 다른 칸을 두 줄 사이 높이에 두고, 추출 결과가
 "전문·보건·교육·여가관련 서비스 / 금속제련업 10 6 / 업" 처럼 된다(2024년도 산재보험료율). 선 그림은 칸 경계가
 남아 있으므로, 선 그림의 칸 줄바꿈과 저장 글의 줄이 정확히 맞을 때만 고친다. 그 밖의 글은 건드리지 않는다.
+낱말 끝만 다음 줄로 넘어간 칸(두 줄, 둘째 줄 4자 이하)만 본다. 여러 줄짜리 설명 칸까지 이으면 항목 줄바꿈이
+사라지고 낱말이 붙는다(2026-12-14 보호구 안전인증 고시 미리 보기).
 """
 import re
 
@@ -10,6 +12,7 @@ from scripts.core.annex_box_table import joint, spacing_corpus
 
 _RULE = re.compile(r"[─━┄┅┈┉╌╍═]")
 _SEPARATOR = re.compile(r"[│┃║]")
+_MAX_TAIL = 4  # 다음 줄로 넘어간 낱말 끝의 글자 수 상한("업")
 
 
 def _squash_spaces(text: str) -> str:
@@ -44,7 +47,7 @@ def wrapped_cells(layout: str) -> list:
         pieces = [cells[column] for cells in row if cells[column]]
         before = [text for text in row[0][:column] if text]
         after = [text for text in row[0][column + 1:] if text]
-        if len(pieces) == len(row) and (before or after):
+        if len(row) == 2 and len(pieces) == 2 and len(pieces[1].replace(" ", "")) <= _MAX_TAIL and (before or after):
             found.append((pieces, before, after))
     return found
 

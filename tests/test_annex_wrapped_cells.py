@@ -50,6 +50,12 @@ def test_rows_with_two_wrapped_cells_are_not_touched():
     assert wrapped_cells(layout) == []
 
 
+def test_long_or_multi_line_cells_are_not_joined():
+    long_tail = LAYOUT.replace("│업                          │", "│업 및 기타 부대 사업        │")
+    three_lines = LAYOUT.replace("│    │업                          │", "│    │업                          │\n                      │    │등                          │")
+    assert wrapped_cells(long_tail) == [] and wrapped_cells(three_lines) == []
+
+
 def test_text_blocks_are_rejoined_and_tables_are_left_alone():
     table = {"kind": "table", "cells": [{"row": 0, "column": 0, "text": STORED}]}
     blocks = rejoin_blocks([{"kind": "text", "text": STORED}, table], LAYOUT)

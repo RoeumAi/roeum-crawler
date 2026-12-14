@@ -5,7 +5,7 @@
 파서로 읽어 표를 Markdown 표로 남긴다.
 
 - 법령(target=law&MST=)·행정규칙(target=admrul&ID=) 모두 응답의 `별표.별표단위`를 쓴다.
-  별표구분이 서식(별지)인 것은 빈 양식이라 뺀다. 파일은 PDF → HWP 순, 파일이 없으면 응답의 `별표내용` 글을 쓴다.
+  별표구분이 서식(별지)인 것은 빈 양식이라 뺀다(행정규칙의 `붙임`·`별첨`은 본문 자료라 넣는다). 파일은 PDF → HWP 순, 파일이 없으면 응답의 `별표내용` 글을 쓴다.
 - 행정규칙에 `별표` 항목이 없으면 `첨부파일` 중 이름에 '별표'가 있는 파일을 쓴다.
 
 파서 호출 속도 제한·멈춤은 document_extraction.call_extract_text 가 맡는다. 멈춘 동안 못 읽은 별표는
@@ -22,8 +22,9 @@ import requests
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
 from scripts.core.annex_wrapped_cells import rejoin
 from scripts.core.annex_units import (
-    DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, has_fill_in, is_annex_unit, is_blank_form,
-    has_text_beyond_title, is_data_form_unit,    is_deleted_title, is_form_annex_number, table_has_values,
+    DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, attachment_kind, has_fill_in, is_annex_unit, is_blank_form,
+    has_text_beyond_title, is_attachment_annex_number, is_data_form_unit,    is_deleted_title, is_form_annex_number,
+    is_unlisted_annex_number, table_has_values,
 )
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
@@ -62,18 +63,22 @@ def _flatten(value) -> str:
     return str(value or "").rstrip()
 
 
-def annexes_from_units(units, body: str = "") -> list[Annex]:
+def annexes_from_units(units, body: str = "", attachments: bool = False) -> list[Annex]:
     """body(행정규칙의 저장 본문)가 "별지와 같다"로 넘긴 자료 별지도 별표처럼 넣는다. 번호는 별지 번호를 살려
-    "별표-별지N"(번호 없으면 "별표-별지")이다."""
+    "별표-별지N"(번호 없으면 "별표-별지")이다. attachments(행정규칙)면 `붙임`·`별첨` 단위도 "별표-붙임N"·"별표-별첨N"
+    으로 넣는다."""
     units = _as_list(units)
     forms = sum(str(u.get("별표구분") or "").strip() == "별지" and not is_deleted_title(u.get("별표제목"))
                 for u in units if isinstance(u, dict))
-    selected = [(u, False) for u in units if is_annex_unit(u)]  # 그 밖의 서식은 빈 양식이라 넣지 않는다
-    selected += [(u, True) for u in units if is_data_form_unit(u, body, forms)]
+    # (단위, 제목 머리말, 저장 번호 머리). 그 밖의 서식은 빈 양식이라 넣지 않는다
+    selected = [(u, "별표", "별표") for u in units if is_annex_unit(u)]
+    selected += [(u, "별지", FORM_ANNEX_PREFIX) for u in units if is_data_form_unit(u, body, forms)]
+    if attachments:
+        selected += [(u, kind, f"별표-{kind}") for u in units
+                     if isinstance(u, dict) and (kind := attachment_kind(u))]
     annexes = []
-    for unit, is_form in selected:
+    for unit, label, prefix in selected:
         number = annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", ""))
-        label = "별지" if is_form else "별표"
         heading = f"[{label} {number}]".replace(f"[{label} ]", f"[{label}]")
         title = (unit.get("별표제목") or "").strip()
         pdf, hwp = unit.get("별표서식PDF파일링크"), unit.get("별표서식파일링크")
@@ -83,7 +88,7 @@ def annexes_from_units(units, body: str = "") -> list[Annex]:
         if not link and not text.strip():
             continue
         annexes.append(Annex(
-            article_number=f"{FORM_ANNEX_PREFIX if is_form else '별표'}{number}",
+            article_number=f"{prefix}{number}",
             title=f"{heading} {title}".strip(),
             url=(DOWNLOAD_BASE + link if link.startswith("/") else link),
             file_name=(unit.get("별표PDF파일명") if pdf else unit.get("별표HWP파일명")) or f"{label}{number}.{'pdf' if pdf else 'hwp'}",
@@ -106,21 +111,24 @@ def unique_numbers(annexes: list[Annex]) -> list[Annex]:
     return result
 
 
-def law_annexes(record: dict, body: str = "") -> list[Annex]:
-    """body 는 행정규칙 쪽과 호출 모양을 맞추기 위한 것이다(법령 서식은 넣지 않는다)."""
+def law_annexes(record: dict, body: str = "", attachments: bool = True) -> list[Annex]:
+    """body·attachments 는 행정규칙 쪽과 호출 모양을 맞추기 위한 것이다(법령 서식·붙임은 넣지 않는다)."""
     return annexes_from_units((((record or {}).get("법령") or {}).get("별표") or {}).get("별표단위"))
 
 
 ANNEX_NAME = re.compile(r"\[?\s*별표\s*(\d+)?(?:\s*의\s*(\d+))?\s*\]?")
 
 
-def adrule_attachment_files(record: Optional[dict], keep: Callable[[str], bool]) -> dict[str, tuple[str, str]]:
+def adrule_attachment_files(record: Optional[dict], keep: Callable[[str], bool],
+                            drop_link: Callable[[str], bool] = lambda link: False) -> dict[str, tuple[str, str]]:
     """행정규칙 `첨부파일` 중 읽을 수 있는(PDF·HWP·HWPX) 파일 {이름(확장자 뺀) → (https 주소, 파일 이름)}.
     keep(이름) 이 참인 것만, 첨부 순서대로 담는다. 같은 이름을 PDF·HWP 로 같이 올린 경우 PDF 하나만 남긴다.
+    drop_link(주소) 가 참인 파일이 하나라도 있는 이름은 PDF·HWP 를 합치기 전에 판단해 통째로 뺀다.
     별표 수집(adrule_annexes)과 본문 원문 고르기(scripts/adrule/logic/attachment_body.notice_files)가 함께 쓴다."""
     files = ((record or {}).get("AdmRulService") or {}).get("첨부파일") or {}
     links, names = _as_list(files.get("첨부파일링크")), _as_list(files.get("첨부파일명"))
     by_stem: dict[str, tuple[str, str]] = {}
+    dropped: set[str] = set()
     for link, name in zip(links, names):
         name = str(name)
         suffix = PurePosixPath(name).suffix.lower()
@@ -129,17 +137,20 @@ def adrule_attachment_files(record: Optional[dict], keep: Callable[[str], bool])
         stem = name[: -len(suffix)]
         if not keep(stem):
             continue
+        if drop_link(str(link)):
+            dropped.add(stem)
         if stem not in by_stem or suffix == ".pdf":
             by_stem[stem] = (str(link).replace("http://", "https://"), name)
-    return by_stem
+    return {stem: file for stem, file in by_stem.items() if stem not in dropped}
 
 
-def adrule_annexes(record: dict, body: str) -> list[Annex]:
-    """body 는 이 문서의 저장 본문(`annex_units.stored_body`) — 첨부 원문이 본문인 고시는 상세 응답 조문과 다르다."""
+def adrule_annexes(record: dict, body: str, attachments: bool = True) -> list[Annex]:
+    """body 는 이 문서의 저장 본문(`annex_units.stored_body`) — 첨부 원문이 본문인 고시는 상세 응답 조문과 다르다.
+    attachments=False 는 본문 없는 일일 별표 대조용이다(붙임·별첨은 저장 경로와 fix:annex 만 넣는다)."""
     service = (record or {}).get("AdmRulService") or {}
     units = (service.get("별표") or {}).get("별표단위") if isinstance(service.get("별표"), dict) else None
     if units:
-        return annexes_from_units(units, body)
+        return annexes_from_units(units, body, attachments=attachments)
     by_stem = adrule_attachment_files(record, lambda stem: "별표" in stem)
     annexes = []
     for stem, (link, name) in by_stem.items():
@@ -232,7 +243,7 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
             try:
                 document = download_and_extract(annex.url, annex.file_name, extract=extract)
             except EmptyDocumentText as e:
-                if not is_form_annex_number(annex.article_number):
+                if not is_unlisted_annex_number(annex.article_number):
                     raise
                 empty_status = e.status
         if document is not None:
@@ -261,7 +272,17 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
             # 원본 파일이 없는 별표: Open API 가 준 글(선 그림 표)을 그대로 쓴다. 글이 빈 자료 별지 파일도 여기로 온다
             # (`annex.text` 는 파일이 있으면 비어 있다).
             content, status, source, blocks, failed_pages, quality = annex.text.strip(), "api_text", "", [], [], {}
-            status = empty_status or status
+            if is_attachment_annex_number(annex.article_number):
+                # 파일에 글이 없는 붙임·별첨은 API 별표 글을 쓴다. 그것도 없으면 파일을 다 읽지 못한 경우는 문서
+                # 실패(다음 실행이 다시 받는다), 온전히 읽었는데 비었거나 파일이 없으면 이 단위만 뺀다.
+                content = annex.layout.strip() if has_text_beyond_title(annex.layout, annex.title) else ""
+                if not content:
+                    if empty_status in {"partial", "failed"}:
+                        raise ValueError(f"{annex.article_number}: 붙임·별첨 글을 읽지 못함({empty_status})")
+                    logger.warning("%s %s: 파일·API 글이 모두 없어 넣지 않음", annex.article_number, annex.title)
+                    continue
+            else:
+                status = empty_status or status
         if is_form_annex_number(annex.article_number):
             verdict = _form_verdict(annex, content, status)
             if verdict == "empty":

@@ -13,7 +13,7 @@ from typing import Dict, List, Optional
 from datetime import datetime
 
 from scripts.core.annex_compare import same_annex_text
-from scripts.core.annex_units import is_form_annex_number
+from scripts.core.annex_units import UNLISTED_ANNEX_PREFIXES
 from scripts.core.law_subtitle import strip_subtitle_noise
 
 
@@ -287,11 +287,12 @@ class ArticleDiffBuilder:
         """
         old_rows = {a["article_number"]: a for a in old_articles if a.get("article_number")}
         new_rows = {a["article_number"]: a for a in new_articles if a.get("article_number")}
-        # 자료 별지는 두 판본 모두에 행이 있을 때만 비교한다. 한쪽이 비면(별지를 저장하기 전 판본, 저장 실패)
-        # '신설'·'삭제'로 잘못 보이지 않게 양쪽에서 뺀다.
-        if not all(any(is_form_annex_number(n) for n in rows) for rows in (old_rows, new_rows)):
-            old_rows, new_rows = ({n: row for n, row in rows.items() if not is_form_annex_number(n)}
-                                  for rows in (old_rows, new_rows))
+        # 자료 별지·붙임·별첨은 두 판본 모두에 그 종류의 행이 있을 때만 비교한다. 한쪽이 비면(저장하기 전 판본,
+        # 저장 실패) '신설'·'삭제'로 잘못 보이지 않게 양쪽에서 뺀다.
+        for prefix in UNLISTED_ANNEX_PREFIXES:
+            if not all(any(str(n).startswith(prefix) for n in rows) for rows in (old_rows, new_rows)):
+                old_rows, new_rows = ({n: row for n, row in rows.items() if not str(n).startswith(prefix)}
+                                      for rows in (old_rows, new_rows))
 
         diffs = []
         for article_number in set(old_rows) | set(new_rows):

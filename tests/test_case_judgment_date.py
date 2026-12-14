@@ -1,0 +1,122 @@
+"""판례 선고일 읽기(부제 꼴 표본)와 fix:case-judgment-date (roeum-crawler#107)."""
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from bson import json_util
+
+from scripts.case.logic.scraper import extract_judgment_date
+from scripts.migrations.case_judgment_date import parse_args, run
+
+# 운영 case 에서 선고일이 비어 있던 부제 꼴(2026-12-14 조사)
+READABLE = [
+    ("대법원 1984. 11. 13. 선고 84다카414 판결", "1984-11-13"),
+    ("대법원 1982. 9. 14. 선고 82다174, 82다카390 판결", "1982-09-14"),
+    ("대법원 1992. 12. 22. 선고 91다45165 전원합의체 판결", "1992-12-22"),
+    ("대전고등법원 2011. 9. 28. 선고 (청주)2011누144 판결", "2011-09-28"),
+    ("대법원 2000. 2. 25 선고 98다16814 판결", "2000-02-25"),
+    ("대법원 1977. 9. 28. 선고 77다300 판결대법원 1977. 9. 28. 선고 77다300 판결", "1977-09-28"),
+    ("대법원 2006. 2. 23. 자 2005부4 결정", "2006-02-23"),
+    ("대법원 1991. 3. 27.자 90두24 결정", "1991-03-27"),
+    ("헌법재판소 2001. 7. 19.자 99헌마663 전원합의체 결정", "2001-07-19"),
+    ("대법원 2016. 6. 16. 자 2016초기318 전원합의체 결정", "2016-06-16"),
+    ("서울중앙지법 2010. 6. 4. 자 2010카합182 결정 : 확정", "2010-06-04"),
+    ("인천지법 부천지원 2001. 4. 13. 자 2001카합160 결정：항고기각, 확정", "2001-04-13"),
+    ("서울민사지법 1988. 10. 12. 자 88가합39479 제18부결정 : 확정", "1988-10-12"),
+    ("대법원 1979. 12. 7. 자 79초70 재정", "1979-12-07"),
+    ("대법원 1994. 3. 16. 자 93마1822, 1823 결정", "1994-03-16"),
+    ("대구고등법원 2012. 6. 22. 2011누281 항소취하", "2012-06-22"),
+    ("대법원 2017. 6. 15. 2017두36861 처분청승소", "2017-06-15"),
+    ("대법원 2008. 8. 21. 2008두8239 처분청패소", "2008-08-21"),
+    # 괄호 속 날짜(원심·재결)는 세지 않는다
+    ("대법원 2004. 3. 25. 선고 2003다67359 판결 (원심 서울고법 2003. 10. 1. 선고 2002나1234 판결)", "2004-03-25"),
+    ("대법원 2004. 3. 25. 선고 2003다67359 판결 (원심 (춘천)서울고법 2003. 10. 1. 선고 2002나1 판결)", "2004-03-25"),
+    ("서울행정법원 2003. 5. 2. 선고 2002구합1 판결 (재결 2002.09.18.)", "2003-05-02"),
+    # 같은 날짜의 다른 표기는 하나다
+    ("대법원 2004. 3. 25. 선고 2003다67359 판결대법원 2004. 03. 25. 선고 2003다67359 판결", "2004-03-25"),
+]
+
+UNREADABLE = [
+    # 여러 심급의 날짜가 섞인 부제(운영 618235·423464) — 추측하지 않는다
+    "대법원 2026. 3. 12. 2026두30056 기각][수원고등법원 2025. 12. 12. 2025누695 기각][수원지방법원 2025. 1. 15. 2024구합60672 처분청 일부 패소",
+    ("대법원 2022. 11. 17. 2022두50946 처분청 승소][서울고등법원 2022. 6. 21. 2021누36709 처분청 승소]"
+     "[서울행정법원 2021. 2. 10. 2020구단59072 처분청 패소"),
+    "대법원 2004. 3. 25. 선고 2003다1 판결, 2004. 4. 8. 선고 2003다2 판결",
+    "대법원 2004. 3. 25. 선고 2003다1 판결][서울고법 2004. 3. 25. 선고 2002나1 판결",
+    "서울행정법원 2009구합6780",
+    "광주고등법원-2016나10826",
+    "행정심판위원회-행정심판재결례-2000-05313 (2000.09.18.)",  # 선고일이 아니라 재결례 표기
+    "대법원 2001. 13. 40. 선고 2000다1 판결",
+    "",
+    None,
+]
+
+
+@pytest.mark.parametrize("subtitle,expected", READABLE)
+def test_reads_every_observed_shape(subtitle, expected):
+    assert extract_judgment_date(subtitle) == expected
+
+
+@pytest.mark.parametrize("subtitle", UNREADABLE)
+def test_leaves_uncertain_subtitle_empty(subtitle):
+    assert extract_judgment_date(subtitle) is None
+
+
+def row(_id, doc_id="84367", sub_title="대법원 2006. 2. 23. 자 2005부4 결정", **meta):
+    return {"_id": _id, "doc_id": doc_id, "sub_title": sub_title,
+            "metadata": {"effective": None, "updated_at": "2026-07-05T12:17:03", **meta}}
+
+
+def database(rows):
+    collection = MagicMock()
+    collection.find.return_value = rows
+    collection.update_one.return_value = MagicMock(modified_count=1)
+    return {"case": collection}, collection
+
+
+def args(backup=None):
+    return SimpleNamespace(apply=bool(backup), backup=backup, samples=5)
+
+
+def silent(_):
+    pass
+
+
+def test_preview_never_writes():
+    db, collection = database([row(1), row(2)])
+    stat = run(args(), db, out=silent, fetch=lambda _: "20060223", sleep=silent)
+    collection.update_one.assert_not_called()
+    assert (stat["docs"], stat["rows"], stat["written"]) == (1, 2, 0)
+
+
+def test_apply_backs_up_previous_values_then_sets_two_fields(tmp_path):
+    path = tmp_path / "backup.jsonl"
+    db, collection = database([row(1)])
+    seen = []
+    collection.update_one.side_effect = lambda *a, **k: seen.append(path.read_text()) or MagicMock(modified_count=1)
+    stat = run(args(str(path)), db, out=silent, fetch=lambda _: "20060223", sleep=silent)
+    assert stat["written"] == 1
+    line = json_util.loads(seen[0])
+    assert line["_id"] == 1
+    assert line["before"] == {"metadata.effective": None, "metadata.updated_at": "2026-07-05T12:17:03"}
+    query, update = collection.update_one.call_args.args
+    assert query == {"_id": 1, "metadata.effective": {"$in": [None, ""]}}
+    assert set(update["$set"]) == {"metadata.effective", "metadata.updated_at"}
+    assert update["$set"]["metadata.effective"] == "2006-02-23"
+
+
+def test_skips_mismatch_mixed_instances_and_counts_failures(tmp_path):
+    def fetch(doc_id):
+        if doc_id == "fail":
+            raise KeyError("선고일자")
+        return "00010101"
+
+    db, collection = database([row(1, "mismatch"), row(2, "fail"), row(3, "mixed", UNREADABLE[0])])
+    stat = run(args(str(tmp_path / "b.jsonl")), db, out=silent, fetch=fetch, sleep=silent)
+    collection.update_one.assert_not_called()
+    assert (stat["mismatched"], stat["failed"], stat["unreadable"], stat["docs"]) == (1, 1, 1, 0)
+
+
+def test_apply_requires_backup():
+    with pytest.raises(SystemExit):
+        parse_args(["--apply"])

@@ -20,6 +20,7 @@ from typing import Callable, Collection, Optional
 import requests
 
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
+from scripts.core.annex_wrapped_cells import rejoin_blocks, rejoin_wrapped_cells
 from scripts.core.annex_units import (
     DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, has_fill_in, is_annex_unit, is_blank_form,
     has_text_beyond_title, is_data_form_unit,    is_deleted_title, is_form_annex_number, table_has_values,
@@ -252,7 +253,8 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
             elif table.status == HELD:
                 logger.warning("%s %s: 표가 깨진 것으로 보이나 복원 보류(%s)", annex.article_number, annex.title, table.reason)
                 note_annex("table_held")
-            content = clean_annex_text(content)
+            content = rejoin_wrapped_cells(clean_annex_text(content), annex.layout)
+            blocks = rejoin_blocks(blocks, annex.layout)
             if private_use_count(content):
                 logger.warning("%s %s: 깨진 글자(사용자 정의 영역 문자) %d개 — 원본 PDF 의 글꼴 문제라 그대로 저장",
                                annex.article_number, annex.title, private_use_count(content))

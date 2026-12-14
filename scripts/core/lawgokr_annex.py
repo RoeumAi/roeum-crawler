@@ -187,18 +187,30 @@ def stored_unrestored_annexes(collection, doc_id) -> set[str]:
             != TABLE_RESTORED_QUALITY["table_source"]}
 
 
-def _form_verdict(annex: Annex, content: str, status: Optional[str]) -> Optional[str]:
-    """자료 별지를 저장할 글로 한 번 더 본다. 빈 서식(작성 빈칸, 또는 온전히 읽었는데 데이터 칸이 빔)이면 None,
-    "api"(API 글을 저장)는 파일 글이 비었고 API 글이 빈 서식이 아니거나(줄 글 포함), 파일 표가 비었는데 API 표에 값이
-    있을 때. 글이 없고 API 글도 쓸 수 없으면 "empty", 그 밖은 "file"(읽힌 글을 저장, 품질은 상태에 남는다)."""
-    if not content.strip():
-        return "api" if annex.layout.strip() and not is_blank_form(annex.layout) else "empty"
+def _form_verdict(annex: Annex, content: str, status: Optional[str]) -> str:
+    """자료 별지 판정(content·status 는 파일 추출 결과, 파일이 없으면 API 글). "API 글 있음" = `annex.layout` 이
+    비지 않고 빈 서식(`is_blank_form`)이 아니다.
+
+    | 파일 결과                 | API 글 있음     | API 글 없음           |
+    |---------------------------|-----------------|-----------------------|
+    | 작성 빈칸(서명·귀하 등)    | "rejected"      | "rejected"            |
+    | partial·failed 인데 글 0   | "api"           | "failed"(재시도)      |
+    | 온전히 읽었는데 글 0       | "api"           | "empty"(`form_empty`) |
+    | 표의 데이터 칸이 모두 빔   | "api"           | "rejected"(서식)      |
+    | 그 밖                     | "file"          | "file"                |
+
+    "api" 는 API 글을 `api_text` 로, "file" 은 읽힌 글을 저장한다(partial 이면 품질 경고). 내려받기·서버·추출 오류는
+    파일 결과가 아니라서 여기 오지 않고 문서 실패다."""
     if has_fill_in(content):
-        return None
-    blank = table_has_values(content) is False
-    if blank and table_has_values(annex.layout):
-        return "api"
-    return None if blank and status not in {"partial", "failed"} else "file"
+        return "rejected"
+    api = bool(annex.layout.strip()) and not is_blank_form(annex.layout)
+    if not content.strip():
+        if api:
+            return "api"
+        return "failed" if status in {"partial", "failed"} else "empty"
+    if table_has_values(content) is False:
+        return "api" if api else "rejected"
+    return "file"
 
 
 def _skip_empty_form(annex: Annex) -> None:
@@ -214,13 +226,14 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
     extract = extract or call_extract_text
     articles = []
     for annex in annexes:
-        document = None
+        document, empty_status = None, None
         if annex.url:
             try:
                 document = download_and_extract(annex.url, annex.file_name, extract=extract)
-            except EmptyDocumentText:
+            except EmptyDocumentText as e:
                 if not is_form_annex_number(annex.article_number):
                     raise
+                empty_status = e.status
         if document is not None:
             content, status, source = document["structured_text"].strip(), document.get("extraction_status"), annex.file_name
             blocks = document.get("document_blocks") or []
@@ -245,14 +258,17 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
                                annex.article_number, annex.title, private_use_count(content))
         else:
             # 원본 파일이 없는 별표: Open API 가 준 글(선 그림 표)을 그대로 쓴다. 글이 빈 자료 별지 파일도 여기로 온다
-            # (`annex.text` 는 파일이 있으면 비어 있어, 아래에서 API 표를 쓸지 뺄지 정한다).
+            # (`annex.text` 는 파일이 있으면 비어 있다).
             content, status, source, blocks, failed_pages, quality = annex.text.strip(), "api_text", "", [], [], {}
+            status = empty_status or status
         if is_form_annex_number(annex.article_number):
             verdict = _form_verdict(annex, content, status)
             if verdict == "empty":
                 _skip_empty_form(annex)
                 continue
-            if verdict is None:
+            if verdict == "failed":
+                raise ValueError(f"{annex.article_number}: 별지 글을 읽지 못함({status})")
+            if verdict == "rejected":
                 note_annex("form_rejected")
                 logger.warning("%s %s: 빈 서식인 별지라 넣지 않음", annex.article_number, annex.title)
                 continue

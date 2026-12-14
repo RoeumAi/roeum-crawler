@@ -14,7 +14,7 @@ from scripts.core.annex_units import data_form_references, is_blank_form, is_dat
 from scripts.core.database.change_detector import ArticleDiffBuilder
 from scripts.core.database.memory_db import MemoryDB
 from scripts.core.flows.refresh_current_status_flow import comparable_articles
-from scripts.core.lawgokr_annex import adrule_annexes, annex_articles, collect_annex_articles, law_annexes
+from scripts.core.lawgokr_annex import Annex, _form_verdict, adrule_annexes, annex_articles, collect_annex_articles, law_annexes
 from scripts.core.run_report import start_run_report
 from scripts.migrations import annex_reextract
 from scripts.notify.daily_summary import annex_lines
@@ -86,15 +86,17 @@ class DataFormAnnexTest(unittest.TestCase):
             self.assertEqual(is_blank_form(head + rows), blank, rows)
         self.assertFalse(is_blank_form("표 없는 글"))
 
-    def test_heading_only_api_text_is_checked_on_file_text(self):
+    def test_heading_only_api_text_replaces_a_blank_file_table(self):
+        # 제목뿐인 API 글도 작성 빈칸·빈 표가 아니면 'API 글 있음'이다(`_form_verdict` 의 표).
         record = _with_units(_form(text="[별지]\n사고 현황"))
         blank = "| 연번 | 사업장명 |\n| --- | --- |\n|  |  |"
         with patch("scripts.core.lawgokr_annex.requests.get"):
-            self.assertEqual(annex_articles(_annexes(record), extract=_parsed(blank)), [])
+            (row,) = annex_articles(_annexes(record), extract=_parsed(blank))
+        self.assertEqual((row["content"], row["annex"]["pdf_extraction_status"]), ("[별지]\n사고 현황", "api_text"))
 
     def test_readable_text_is_saved_with_partial_quality(self):
         head = "| 업종 | 요율 |\n| --- | --- |"
-        cases = (("머리줄만 partial", _form(text=""), "partial", head),
+        cases = (("머리줄과 값 partial", _form(text=""), "partial", head + "\n| 광업 | 35 |"),
                  ("글만 failed", _form(text=""), "failed", "머리글만"))
         for name, unit, status, text in cases:
             with self.subTest(name):
@@ -140,13 +142,43 @@ class DataFormAnnexTest(unittest.TestCase):
 
     def test_empty_file_text_is_replaced_by_the_api_table(self):
         api = _annexes(RECORDS["rate_2026"])[0].layout.strip()
-        for text, status in (("", "complete"), ("<br>", "complete")):
+        for text, status in (("", "complete"), ("<br>", "complete"), ("", "partial"), ("", "failed")):
             with self.subTest(f"{text!r} {status}"):
                 report = start_run_report("adrule")
                 with patch("scripts.core.lawgokr_annex.requests.get"):
                     (row,) = annex_articles(_annexes(RECORDS["rate_2026"]), extract=_parsed(text, status))
                 self.assertEqual((row["content"], row["annex"]["pdf_extraction_status"]), (api, "api_text"))
                 self.assertEqual(report.annex_counts["form_empty"], 0)
+
+    def test_form_verdict_table(self):
+        data = "| 업종 | 요율 |\n| --- | --- |\n| 광업 | 35 |"
+        blank = "| 업종 | 요율 |\n| --- | --- |\n|  |  |"
+        api = Annex("별표-별지", "[별지] 요율", "u", "f.pdf", layout="광업 35")   # 줄 글(2021 모양)
+        no_api = Annex("별표-별지", "[별지] 요율", "u", "f.pdf", layout="")
+        blank_api = Annex("별표-별지", "[별지] 요율", "u", "f.pdf", layout=blank)  # 빈 서식인 API 글은 '없음'
+        table = (  # (파일 글, 상태, API 글 있음, API 글 없음)
+            ("신청인 (서명 또는 인)", "complete", "rejected", "rejected"),
+            ("신청인 (서명 또는 인)", "partial", "rejected", "rejected"),
+            ("", "partial", "api", "failed"),
+            ("", "failed", "api", "failed"),
+            ("", "complete", "api", "empty"),
+            (blank, "complete", "api", "rejected"),
+            (blank, "partial", "api", "rejected"),
+            (data, "complete", "file", "file"),
+            (data, "partial", "file", "file"),
+            ("표 없는 글", "complete", "file", "file"),
+            ("표 없는 글", "failed", "file", "file"),
+        )
+        for content, status, with_api, without in table:
+            with self.subTest(f"{content!r} {status}"):
+                self.assertEqual([_form_verdict(a, content, status) for a in (api, no_api, blank_api)],
+                                 [with_api, without, without])
+
+    def test_blank_file_table_uses_plain_line_api_text(self):
+        (annex,) = _annexes(RECORDS["rate_2021"])
+        with patch("scripts.core.lawgokr_annex.requests.get"):
+            (row,) = annex_articles([annex], extract=_parsed("| 업종 | 요율 |\n| --- | --- |\n|  |  |"))
+        self.assertEqual((row["content"], row["annex"]["pdf_extraction_status"]), (annex.layout.strip(), "api_text"))
 
     def test_empty_file_text_is_replaced_by_plain_line_api_text(self):
         # 2021년 요율 고시의 API 글은 선 그림 표가 아닌 줄 글이다.

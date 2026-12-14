@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -50,9 +51,8 @@ def run(args, db, out=print, fetch=fetch_api_date, sleep=time.sleep) -> dict:
 
     stat = {"empty_docs": len(docs), "unreadable": 0, "docs": 0, "rows": 0, "mismatched": 0, "failed": 0,
             "written": 0}
-    backup = open(args.backup, "x", encoding="utf-8") if args.apply else None
     called = shown = 0
-    try:
+    with open(args.backup, "x", encoding="utf-8") if args.apply else contextlib.nullcontext() as backup:
         for doc_id, rows in sorted(docs.items()):
             dates = {extract_judgment_date(row.get("sub_title") or "") for row in rows}
             judged = dates.pop() if len(dates) == 1 else None
@@ -86,9 +86,6 @@ def run(args, db, out=print, fetch=fetch_api_date, sleep=time.sleep) -> dict:
                 stat["written"] += collection.update_one(
                     {"_id": row["_id"], "metadata.effective": EMPTY},
                     {"$set": {"metadata.effective": judged, "metadata.updated_at": now}}).modified_count
-    finally:
-        if backup:
-            backup.close()
     out(f"{'적용' if args.apply else '미리 보기'}: {stat}")
     if not args.apply:
         out("미리 보기만 했다. 저장하려면 --apply --backup <새 파일>")

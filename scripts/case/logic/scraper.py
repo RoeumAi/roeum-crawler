@@ -7,6 +7,7 @@ import os
 from urllib.parse import urlparse, parse_qs
 import sys
 from collections import defaultdict
+from datetime import date
 
 # --- 프로젝트 루트 경로 설정 ---
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
@@ -42,21 +43,29 @@ def get_doc_id_from_url(url: str) -> str | None:
     except Exception:
         return None
 
+# 날짜 뒤에 선고·자(결정·재정) 또는 사건번호가 바로 오는 것만 선고일로 본다("2004. 3. 25. 선고", "1991. 3. 27.자",
+# "25 선고", "2008. 8. 21. 2008두8239 처분청패소"). 괄호 속 재결일 같은 다른 날짜는 읽지 않는다.
+_DATE_PATTERN = r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})(?!\d)\.?"
+_ANY_DATE = re.compile(_DATE_PATTERN)
+_JUDGMENT_DATE = re.compile(_DATE_PATTERN + r"\s*(?=선고|자(?![가-힣])|\d{2,4}[가-힣]{1,4}\d)")
+
+
 def extract_judgment_date(subtitle: str) -> str | None:
     """
-    판례 subtitle에서 판결 선고 날짜를 추출합니다.
-    예: "[대법원 2004. 3. 25. 선고 2003다67359 판결]" → "2004-03-25"
+    판례 subtitle에서 선고(결정)일을 "YYYY-MM-DD" 로 추출합니다. 확실하지 않으면 None.
+    예: "대법원 2004. 3. 25. 선고 2003다67359 판결" → "2004-03-25"
+    여러 심급의 날짜가 이어진 부제("…2025누695 기각][수원지방법원 2025. 1. 15. …")는 어느 것이 이 문서의 날짜인지
+    추측하지 않는다.
     """
-    if not subtitle:
+    if not subtitle or len(set(_ANY_DATE.findall(subtitle))) > 1:
         return None
-    
-    # YYYY. MM. DD. 선고 패턴 찾기 (선고 앞에 날짜가 옴)
-    match = re.search(r'(\d{4})\.\s+(\d{1,2})\.\s+(\d{1,2})\.\s+선고', subtitle)
-    if match:
-        year, month, day = match.groups()
-        return f"{year}-{month.zfill(2)}-{day.zfill(2)}"
-    
-    return None
+    match = _JUDGMENT_DATE.search(subtitle)
+    if not match:
+        return None
+    try:
+        return date(*map(int, match.groups())).isoformat()
+    except ValueError:
+        return None
 
 def parse_case_law_content(html: str, doc_id: str, url: str, doc_title: str):
     """판례 상세 페이지의 HTML을 파싱하여 의미 단위의 청크(Chunks)로 분할합니다."""

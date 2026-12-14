@@ -100,14 +100,18 @@ def statute_edges(text: str, resolve: Callable[[str], Optional[str]], decided_at
             law_id = None  # 그 법 제정 전 선고
         elif law_id and not decided_at and (found.full_revisions or not is_official(law_id, ref["name"])):
             law_id = None  # 언제 판결인지 몰라 옛 번호·옛 법인지 가릴 수 없다
+        # 전부개정 전 선고의 조 번호는 당시 법의 것이라 "구"가 없어도 현행 조문에 잇지 않는다.
+        dates = found.full_revisions if law_id else []
+        pre_full_revision = bool(dates and decided_at and decided_at < dates[-1])
+        if pre_full_revision:
+            law_id = None
         key = keys.article_key(law_id, ref["article"]) if law_id else keys.lawname_key(ref["name"], ref["article"])
         to = {"key": key, "article": ref["article"], "paragraph": ref["paragraph"], "item": ref["item"],
               "name": ref["name"]}
-        dates = found.full_revisions if law_id else []
         if law_id:
             to["law_id"] = law_id
         edge = {"type": "법령", "to": to, "old_law": ref["old_law"], "text": ref["text"],
-                "pre_full_revision": bool(dates and decided_at and decided_at < dates[-1]) if law_id else None}
+                "pre_full_revision": True if pre_full_revision else (False if law_id else None)}
         if no_history:
             edge["no_history"] = True
         if ref["version_note"]:

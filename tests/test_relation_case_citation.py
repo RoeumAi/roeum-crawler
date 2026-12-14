@@ -69,9 +69,12 @@ def test_document_shape_and_pre_full_revision():
     built = _build(_rows())
     assert built["_id"] == "case_citation:doc:case:1"
     assert built["owner"]["case_key"] == "casenum:대법원|96도1050" and built["owner"]["decided_at"] == "1996-06-28"
-    assert built["to_keys"] == ["casenum:대법원|92다31668", "law:001872:30"]
+    # 1996년 선고 → 2007년 전부개정 전: "구"가 없어도 현행 조문에 잇지 않는다
+    assert built["to_keys"] == ["casenum:대법원|92다31668", "lawname:근로기준법:30"]
     statute = next(e for e in built["edges"] if e["type"] == "법령")
-    assert statute["pre_full_revision"] is True
+    assert statute["pre_full_revision"] is True and "law_id" not in statute["to"]
+    (current,) = [e for e in _build(_rows(), dates=("1990-01-01",))["edges"] if e["type"] == "법령"]
+    assert current["to"]["key"] == "law:001872:30" and current["pre_full_revision"] is False
     assert built["source"]["hash"].startswith("sha256:") and built["source"]["resolver_version"] == "v1"
 
 
@@ -92,7 +95,7 @@ def test_abbreviation_is_not_linked_to_an_older_law():
     current = _rows(statute="노동조합법 제39조")
     for row in current:
         row["metadata"] = {"effective": "2001-05-08"}
-    assert "law:001872:39" in _build(current, official=False, enacted="1997-03-13")["to_keys"]
+    assert "law:001872:39" in _build(current, official=False, enacted="1997-03-13", dates=())["to_keys"]
     # 공식 이름이어도 제정 전 선고면 잇지 않는다
     assert "lawname:근로기준법:30" in _build(_rows(), enacted="1997-03-13")["to_keys"]
 

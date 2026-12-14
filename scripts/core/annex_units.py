@@ -58,6 +58,10 @@ def is_annex_unit(unit: dict) -> bool:
 FORM_OPEN, FORM_CLOSE = r"\[<【〔「", r"\]>】〕」"  # 별지를 감싸는 괄호
 # 자료 별지 행의 번호 머리("별표-별지", "별표-별지2"). "별표" 접두어라 별표로 읽히고, 진짜 별표 번호와 겹치지 않는다.
 FORM_ANNEX_PREFIX = "별표-별지"
+# 행정규칙의 `붙임`·`별첨` 단위(가이드라인·기관 목록 같은 본문 자료). 저장 번호는 "별표-붙임1"·"별표-별첨1"이다.
+ATTACHMENT_KINDS = ("붙임", "별첨")
+# 별표 목록 API(`knd=1`)에 없는 저장 번호의 머리. 목록과의 개수 대조에서는 뺀다.
+UNLISTED_ANNEX_PREFIXES = (FORM_ANNEX_PREFIX, *(f"별표-{kind}" for kind in ATTACHMENT_KINDS))
 # "별지" 뒤의 번호("1", "제1호", "제1호의2", "1의2"). 묶음 1 = 번호, 묶음 2 = 가지 번호
 FORM_NUMBER = r"(?:\s*(?:제\s*)?(\d+)(?:\s*호)?(?:\s*의\s*(\d+))?(?:\s*호)?)?"
 # 빈 양식을 부르는 말
@@ -81,8 +85,22 @@ _FILL_IN = re.compile("|".join(rf"(?<![가-힣]){token}(?![가-힣])" for token 
 
 
 def is_form_annex_number(article_number) -> bool:
-    """저장 번호가 자료 별지 행인가. 별표 목록과의 개수 대조에서는 뺀다(목록은 진짜 별표만 센다)."""
+    """저장 번호가 자료 별지 행인가."""
     return str(article_number or "").startswith(FORM_ANNEX_PREFIX)
+
+
+def is_unlisted_annex_number(article_number) -> bool:
+    """별표 목록에 없는 행(자료 별지·붙임·별첨)의 저장 번호인가. 개수 대조에서는 뺀다(목록은 진짜 별표만 센다)."""
+    return str(article_number or "").startswith(UNLISTED_ANNEX_PREFIXES)
+
+
+def attachment_kind(unit: dict) -> str:
+    """`붙임`·`별첨` 단위면 그 구분, 아니면 "". 삭제 자리는 넣지 않는다.
+
+    별표처럼 항상 넣고 별지의 빈 서식 판정(`is_blank_form`·`_form_verdict`)은 쓰지 않는다. 본문이 가리키는 자료이고,
+    긴 자료는 안에 섞인 작성 빈칸 말 하나로 전체가 빠질 수 있다."""
+    kind = str(unit.get("별표구분") or "").strip()
+    return kind if kind in ATTACHMENT_KINDS and not is_deleted_title(unit.get("별표제목")) else ""
 
 
 _BOX = re.compile(r"[\u2500-\u257F]")

@@ -42,7 +42,7 @@ from urllib.parse import parse_qs, urlparse
 
 from scripts.core.annex_search_chunks import search_documents
 from scripts.core.identifiers import article_chunk_id
-from scripts.core.annex_units import annex_number, is_form_annex_number, stored_body
+from scripts.core.annex_units import annex_number, is_unlisted_annex_number, stored_body
 from scripts.core.lawgokr_annex import (
     adrule_annexes, annex_articles, annex_metadata, law_annexes, record_reference_text,
 )
@@ -160,20 +160,20 @@ def fetch_listed_annexes(kind: Kind, get=None, pause_seconds: float = LIST_PAUSE
 
 def missing_count(expected: Counter, stored_numbers: set) -> int:
     """목록에는 있는데 저장 행에 없는 별표 수. 저장에만 있는 별표는 세지 않는다(지우지 않으므로 매일 다시 잡힌다)."""
-    return sum((expected - Counter(base_number(n) for n in stored_numbers if not is_form_annex_number(n))).values())
+    return sum((expected - Counter(base_number(n) for n in stored_numbers if not is_unlisted_annex_number(n))).values())
 
 
 def absent_annexes(annexes: list, stored_numbers: set) -> list:
     """상세 응답의 별표 중 저장에 빠진 것. 누락 판정과 채우기가 함께 쓰는 기준이다.
 
     번호(순번 `-2` 를 뗀)별로 저장 행이 응답보다 적은 만큼만 고른다. 순번이 어느 별표에 붙었는지가 달라도
-    개수가 맞으면 빠진 것이 아니다. 자료 별지(`별표-별지…`)는 개수에서 빼고 그 번호가 저장에 없는지만 본다."""
-    short = (Counter(base_number(a.article_number) for a in annexes if not is_form_annex_number(a.article_number))
-             - Counter(base_number(n) for n in stored_numbers if not is_form_annex_number(n)))
+    개수가 맞으면 빠진 것이 아니다. 목록에 없는 행(자료 별지·붙임·별첨)은 개수에서 빼고 그 번호가 저장에 없는지만 본다."""
+    short = (Counter(base_number(a.article_number) for a in annexes if not is_unlisted_annex_number(a.article_number))
+             - Counter(base_number(n) for n in stored_numbers if not is_unlisted_annex_number(n)))
     picked = []
     for annex in annexes:
         number = base_number(annex.article_number)
-        if is_form_annex_number(annex.article_number):
+        if is_unlisted_annex_number(annex.article_number):
             if annex.article_number not in stored_numbers:
                 picked.append(annex)
         elif short[number] and annex.article_number not in stored_numbers:
@@ -449,7 +449,7 @@ def find_gaps(kind: Kind, documents: list, upcoming_ids: set, listed: Optional[d
                 continue
         checked += 1
         if count:
-            numbering_only = record is None and sum(not is_form_annex_number(n) for n in document.annex_numbers) >= sum(listed[seq].values())
+            numbering_only = record is None and sum(not is_unlisted_annex_number(n) for n in document.annex_numbers) >= sum(listed[seq].values())
             gaps.append(Gap(document, count, record, numbering_only))
     return gaps, checked, unreadable
 

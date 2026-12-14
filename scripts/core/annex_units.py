@@ -61,6 +61,7 @@ FORM_ANNEX_PREFIX = "별표-별지"
 # "별지" 뒤의 번호("1", "제1호", "제1호의2", "1의2"). 묶음 1 = 번호, 묶음 2 = 가지 번호
 FORM_NUMBER = r"(?:\s*(?:제\s*)?(\d+)(?:\s*호)?(?:\s*의\s*(\d+))?(?:\s*호)?)?"
 # 빈 양식을 부르는 말
+_FORM_MARK = re.compile(rf"^\s*[{FORM_OPEN}]\s*별지{FORM_NUMBER}[^{FORM_CLOSE}\n]{{0,10}}[{FORM_CLOSE}]")
 _FORM_WORD = (r"(?:서식|양식|대장|명부|위촉장|확인증|"
               r"(?:신청|청구|신고|보고|확인|통지|통보|증명|계획|동의|명세|결정|확약|위임)서)")
 # 본문이 표를 별지로 넘기는 말("별지와 같다"·"별지 제1호와 같다"). "…호 서식과 같다", "…와 같은 신청서"는 빈 양식을 가리키므로
@@ -128,6 +129,13 @@ def _markdown_data(lines: list) -> Optional[bool]:
 def has_fill_in(text: str) -> bool:
     """작성자가 채우는 빈칸(서명·귀하 등)이 있는가."""
     return bool(_FILL_IN.search(str(text or "")))
+
+
+def has_text_beyond_title(text: str, title: str) -> bool:
+    """`[별지 …]` 머리표와 별지 제목 줄을 빼고도 글이 남는가. title 은 단위 제목(머리표가 붙어 있어도 된다)."""
+    def bare(line: str) -> str:
+        return re.sub(r"\s", "", _FORM_MARK.sub("", line))
+    return any(bare(line) not in ("", bare(title)) for line in str(text or "").splitlines())
 
 
 def table_has_values(text: str) -> Optional[bool]:

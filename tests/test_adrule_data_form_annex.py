@@ -86,13 +86,11 @@ class DataFormAnnexTest(unittest.TestCase):
             self.assertEqual(is_blank_form(head + rows), blank, rows)
         self.assertFalse(is_blank_form("표 없는 글"))
 
-    def test_heading_only_api_text_replaces_a_blank_file_table(self):
-        # 제목뿐인 API 글도 작성 빈칸·빈 표가 아니면 'API 글 있음'이다(`_form_verdict` 의 표).
-        record = _with_units(_form(text="[별지]\n사고 현황"))
+    def test_heading_only_api_text_is_checked_on_file_text(self):
+        record = _with_units(_form(title="사고 현황", text="[별지]\n사고 현황"))
         blank = "| 연번 | 사업장명 |\n| --- | --- |\n|  |  |"
         with patch("scripts.core.lawgokr_annex.requests.get"):
-            (row,) = annex_articles(_annexes(record), extract=_parsed(blank))
-        self.assertEqual((row["content"], row["annex"]["pdf_extraction_status"]), ("[별지]\n사고 현황", "api_text"))
+            self.assertEqual(annex_articles(_annexes(record), extract=_parsed(blank)), [])
 
     def test_readable_text_is_saved_with_partial_quality(self):
         head = "| 업종 | 요율 |\n| --- | --- |"
@@ -156,6 +154,7 @@ class DataFormAnnexTest(unittest.TestCase):
         api = Annex("별표-별지", "[별지] 요율", "u", "f.pdf", layout="광업 35")   # 줄 글(2021 모양)
         no_api = Annex("별표-별지", "[별지] 요율", "u", "f.pdf", layout="")
         blank_api = Annex("별표-별지", "[별지] 요율", "u", "f.pdf", layout=blank)  # 빈 서식인 API 글은 '없음'
+        title_only = Annex("별표-별지1", "[별지 1] 산재 요율", "u", "f.pdf", layout="[별지 제1호]\n\n 산재요율 \n〔별지〕 산재 요율")
         table = (  # (파일 글, 상태, API 글 있음, API 글 없음)
             ("신청인 (서명 또는 인)", "complete", "rejected", "rejected"),
             ("신청인 (서명 또는 인)", "partial", "rejected", "rejected"),
@@ -171,8 +170,8 @@ class DataFormAnnexTest(unittest.TestCase):
         )
         for content, status, with_api, without in table:
             with self.subTest(f"{content!r} {status}"):
-                self.assertEqual([_form_verdict(a, content, status) for a in (api, no_api, blank_api)],
-                                 [with_api, without, without])
+                self.assertEqual([_form_verdict(a, content, status) for a in (api, no_api, blank_api, title_only)],
+                                 [with_api, without, without, without])
 
     def test_blank_file_table_uses_plain_line_api_text(self):
         (annex,) = _annexes(RECORDS["rate_2021"])

@@ -22,7 +22,7 @@ import requests
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
 from scripts.core.annex_units import (
     DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, has_fill_in, is_annex_unit, is_blank_form,
-    is_data_form_unit,    is_deleted_title, is_form_annex_number, table_has_values,
+    has_text_beyond_title, is_data_form_unit,    is_deleted_title, is_form_annex_number, table_has_values,
 )
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
@@ -188,8 +188,8 @@ def stored_unrestored_annexes(collection, doc_id) -> set[str]:
 
 
 def _form_verdict(annex: Annex, content: str, status: Optional[str]) -> str:
-    """자료 별지 판정(content·status 는 파일 추출 결과, 파일이 없으면 API 글). "API 글 있음" = `annex.layout` 이
-    비지 않고 빈 서식(`is_blank_form`)이 아니다.
+    """자료 별지 판정(content·status 는 파일 추출 결과, 파일이 없으면 API 글). "API 글 있음" = `annex.layout` 에
+    `[별지 …]` 머리표와 별지 제목 줄 말고도 글이 있고, 빈 서식(`is_blank_form`)이 아니다. 제목뿐이면 "없음" 이다.
 
     | 파일 결과                 | API 글 있음     | API 글 없음           |
     |---------------------------|-----------------|-----------------------|
@@ -203,7 +203,7 @@ def _form_verdict(annex: Annex, content: str, status: Optional[str]) -> str:
     파일 결과가 아니라서 여기 오지 않고 문서 실패다."""
     if has_fill_in(content):
         return "rejected"
-    api = bool(annex.layout.strip()) and not is_blank_form(annex.layout)
+    api = has_text_beyond_title(annex.layout, annex.title) and not is_blank_form(annex.layout)
     if not content.strip():
         if api:
             return "api"

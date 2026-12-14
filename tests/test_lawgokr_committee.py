@@ -57,6 +57,22 @@ class ParseTest(unittest.TestCase):
         self.assertEqual((d.metadata["registered_at"], d.metadata["dept_name"]), ("2025-03-27", "전북지방노동위원회"))
         self.assertNotIn("OOO", d.title + d.sub_title)
 
+    def test_nlrc_swaps_back_when_department_and_case_number_are_exchanged(self):
+        body = dict(load("nlrc_decision"), 담당부서="2026교섭○○○", 사건번호="서울지방노동위원회", 기관명="노동위원회")
+        d = com.parse_decision("nlrc", body, "420561")
+        self.assertEqual((d.metadata["committee"], d.metadata["dept_name"]), ("서울지방노동위원회",) * 2)
+        self.assertEqual(d.metadata["masked_case_number"], "2026교섭○○○")
+        self.assertTrue(d.sub_title.startswith("서울지방노동위원회 2025-03-27 등록 · "), d.sub_title)
+        self.assertNotIn("○", d.sub_title)
+
+    def test_nlrc_leaves_committee_empty_when_department_is_a_number_and_no_name_is_given(self):
+        body = dict(load("nlrc_decision"), 담당부서="2026단위○○○", 사건번호="", 기관명="노동위원회")
+        d = com.parse_decision("nlrc", body, "1")
+        self.assertNotIn("committee", d.metadata)
+        self.assertNotIn("dept_name", d.metadata)
+        self.assertEqual(d.metadata["masked_case_number"], "2026단위○○○")
+        self.assertTrue(d.sub_title.startswith("2025-03-27 등록 · "), d.sub_title)
+
     def test_nlrc_length_rule_follows_total_section_text(self):
         body = load("nlrc_decision")
         self.assertFalse(com.parse_decision("nlrc", body, "1").body_excluded)  # 표본 요지는 500자를 넘는다

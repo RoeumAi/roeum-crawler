@@ -215,6 +215,16 @@ def skip_reason(target: str, body: dict) -> Optional[str]:
 SUMMARY_DROPPED_KEY = "_summary_dropped"
 
 
+def nlrc_committee_and_number(department: str, number: str, organization: str = "") -> tuple:
+    """노동위원회 (위원회 이름, 가려진 사건번호). 원본이 담당부서에 번호(`2026교섭○○○`)를, 사건번호에 위원회 이름을
+    바꿔 주는 결정이 있다. 위원회 이름을 알 수 없으면 비운다 — 번호를 위원회로 저장하지 않는다."""
+    if number.endswith("노동위원회") and not department.endswith("노동위원회"):
+        return number, department
+    if re.match(r"\d{4}", department):
+        return "", number or department
+    return department or organization, number
+
+
 def scoped_fields(target: str, body: dict) -> dict:
     """범위 판정·저장에 쓰는 칸(HTML 흔적·'null' 정리). 저장하지 않는 당사자 조각은 여기서 지운다."""
     field = {key: scope.clean_null(clean_field(value)) for key, value in body.items() if isinstance(value, str)}
@@ -298,7 +308,10 @@ def parse_decision(target: str, body: dict, seq: str, field: Optional[dict] = No
         if text:
             sections.append((name, text))
 
-    committee = spec.committee_name or field.get("담당부서", "") or field.get("기관명", "")
+    committee, masked_number = spec.committee_name, ""
+    if target == "nlrc":
+        committee, masked_number = nlrc_committee_and_number(
+            field.get("담당부서", ""), field.get("사건번호", ""), field.get("기관명", ""))
     title = field.get(spec.title_key, "") or f"{committee} 결정 {seq}".strip()
     if spec.scoped and not field.get(spec.title_key):
         # 개인정보보호위원회는 안건명이 비어 있는 결정이 있다. 날짜까지 넣어 목록에서 구분되게 한다.
@@ -310,9 +323,9 @@ def parse_decision(target: str, body: dict, seq: str, field: Optional[dict] = No
         registered = parse_date(field.get("등록일"))
         kind, result = field.get("자료구분", ""), field.get("판정결과", "")
         # 노동위 사건번호는 일련번호가 가려져 있다. 사건번호처럼 보이게 지어내거나 부제에 넣지 않는다.
-        parts = [f"{committee} {registered} 등록" if registered else committee, kind, result]
+        parts = [f"{committee} {registered} 등록".strip() if registered else committee, kind, result]
         metadata.update({"registered_at": registered, "category": kind, "result": result,
-                         "masked_case_number": field.get("사건번호", "")})
+                         "masked_case_number": masked_number})
         excluded = prov.is_body_too_short(text for _, text in sections)
     elif spec.scoped:
         sections = drop_repeated_summaries(sections)    # 본문 길이 판정 전에: 되풀이 요약이 길이를 부풀리지 않게

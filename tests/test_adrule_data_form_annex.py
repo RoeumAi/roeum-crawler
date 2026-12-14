@@ -91,25 +91,21 @@ class DataFormAnnexTest(unittest.TestCase):
         with patch("scripts.core.lawgokr_annex.requests.get"):
             self.assertEqual(annex_articles(_annexes(record), extract=_parsed(blank)), [])
 
-    def test_blank_file_table_with_values_in_api_table_is_an_extraction_failure(self):
-        blank = "| 업종 | 요율 |\n| --- | --- |\n|  |  |"
-        record = _with_units(_form(text="| 업종 | 요율 |\n| --- | --- |\n| 광업 | 35 |"))
-        report = start_run_report("adrule")
-        with patch("scripts.core.lawgokr_annex.requests.get"):
-            rows, failed = collect_annex_articles("adrule", record, Mock(), extract=_parsed(blank),
-                                                  body="요율은 별지와 같다.")
-        self.assertEqual((rows, failed, report.annex_counts["form_rejected"]), ([], 1, 0))
-
-    def test_incomplete_extraction_without_api_text_is_retried_not_dropped(self):
-        record = _with_units(_form(text=""))
+    def test_readable_text_is_saved_with_partial_quality(self):
         head = "| 업종 | 요율 |\n| --- | --- |"
-        for status, text in (("partial", head), ("failed", head), ("partial", "머리글만"), ("partial", head + "\n| 광업 | 35 |")):
-            with self.subTest(f"{status} {text}"):
+        api = _form(text=head + "\n| 광업 | 35 |")
+        cases = (("API 표엔 값, 파일 표만 빔", api, "complete", head + "\n|  |  |"),
+                 ("머리줄만 partial", _form(text=""), "partial", head),
+                 ("글만 failed", _form(text=""), "failed", "머리글만"))
+        for name, unit, status, text in cases:
+            with self.subTest(name):
                 report = start_run_report("adrule")
                 with patch("scripts.core.lawgokr_annex.requests.get"):
-                    rows, failed = collect_annex_articles("adrule", record, Mock(), body="요율은 별지와 같다.",
+                    rows, failed = collect_annex_articles("adrule", _with_units(unit), Mock(), body="요율은 별지와 같다.",
                                                           extract=_parsed(text, status))
-                self.assertEqual((rows, failed, report.annex_counts["form_rejected"]), ([], 1, 0))
+                self.assertEqual(([r["annex"]["pdf_extraction_status"] in {"partial", "failed"} for r in rows], failed),
+                                 ([True], 0))
+                self.assertEqual((report.annex_counts["partial"], report.annex_counts["form_rejected"]), (1, 0))
 
     def test_fill_in_form_is_dropped_even_when_partial(self):
         with patch("scripts.core.lawgokr_annex.requests.get"):

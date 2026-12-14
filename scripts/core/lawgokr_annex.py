@@ -185,16 +185,16 @@ def stored_unrestored_annexes(collection, doc_id) -> set[str]:
             != TABLE_RESTORED_QUALITY["table_source"]}
 
 
-def _is_rejected_form(annex: Annex, content: str, status: Optional[str]) -> bool:
-    """자료 별지를 저장할 글로 한 번 더 본다. 버리는 것은 작성 빈칸이 있거나, 온전히 읽었는데 데이터 칸이 빈 경우뿐이다.
-    추출이 온전하지 않아 비었는지 알 수 없으면 예외로 올려 다음 실행이 다시 받는다(`save_incomplete`)."""
+def _form_status(annex: Annex, content: str, status: Optional[str]) -> Optional[str]:
+    """자료 별지를 저장할 글로 한 번 더 보고 추출 상태를 돌려준다. 빈 서식(작성 빈칸, 또는 온전히 읽었는데 데이터 칸이
+    빔)이면 None. 읽힌 글이 있으면 일반 별표처럼 저장하고 부족한 품질만 `partial` 로 남긴다. 글이 비었을 때만 실패다."""
+    if not content.strip():
+        raise ValueError(f"{annex.article_number}: 별지 글을 읽지 못함({status})")
     if has_fill_in(content):
-        return True
-    blank = table_has_values(content) is False
-    incomplete = status in {"partial", "failed"}
-    if (incomplete and (blank or not annex.layout.strip())) or (blank and table_has_values(annex.layout)):
-        raise ValueError(f"{annex.article_number}: 별지 표의 값을 추출하지 못함({status})")
-    return blank or not content.strip()
+        return None
+    if status in {"partial", "failed"} or table_has_values(content) is not False:
+        return status
+    return "partial" if table_has_values(annex.layout) else None  # API 표에는 값이 있는데 파일 표만 빔
 
 
 def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str], dict]] = None,
@@ -230,10 +230,12 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
         else:
             # 원본 파일이 없는 별표: Open API 가 준 글(선 그림 표)을 그대로 쓴다.
             content, status, source, blocks, failed_pages, quality = annex.text.strip(), "api_text", "", [], [], {}
-        if is_form_annex_number(annex.article_number) and _is_rejected_form(annex, content, status):
-            note_annex("form_rejected")
-            logger.warning("%s %s: 빈 서식인 별지라 넣지 않음", annex.article_number, annex.title)
-            continue
+        if is_form_annex_number(annex.article_number):
+            status = _form_status(annex, content, status)
+            if status is None:
+                note_annex("form_rejected")
+                logger.warning("%s %s: 빈 서식인 별지라 넣지 않음", annex.article_number, annex.title)
+                continue
         articles.append({
             "article_number": annex.article_number,
             "article_number_numeric": None,

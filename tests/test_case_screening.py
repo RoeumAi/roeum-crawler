@@ -106,6 +106,13 @@ class BodyWordsRuleTest(unittest.TestCase):
         for text in ("믿기 어렵고 채용한 직원", "진술은 채용한 직원"):
             self.assertEqual(screening.count_labor_words(text), 1, text)
 
+    def test_hiring_that_looks_like_evidence_wording_still_counts(self):
+        for text in ("면접 결과 채용하지 아니하였다", "채용된 감정평가사", "채용한 검증된 인력", "채용한 갑 제약회사",
+                     "채용한 을 제조회사", "시험 결과로 채용한 직원", "추천 결과로 채용되었다"):
+            self.assertEqual(screening.count_labor_words(text), 1, text)
+        for text in ("채용한 감정결과를", "채용한 감정서에", "채용한 검증 결과", "감정 결과를 채용하여", "채용한 갑 제1호증"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+
     def test_every_non_compete_wording_is_not_a_job_change(self):
         for text in ("전직 또는 경업을 금지", "전직을 금지하는 약정", "전직·겸업금지", "전직제한약정"):
             self.assertEqual(screening.count_labor_words(text), 0, text)

@@ -29,7 +29,7 @@ class AnnexListTest(unittest.TestCase):
         self.assertEqual(found[0].title, "[별표 1] 과태료의 부과기준(제22조 관련)")
 
     def test_adrule_annexes_only_annex_files_one_per_name(self):
-        found = annex.adrule_annexes(ADRULE_RECORD)
+        found = annex.adrule_annexes(ADRULE_RECORD, "")
         self.assertEqual([(a.article_number, a.file_name) for a in found], [("별표1", "[별표 1] 요율표.pdf")])
         self.assertTrue(found[0].url.startswith("https://"))
 
@@ -38,7 +38,7 @@ class AnnexListTest(unittest.TestCase):
             {"별표번호": "0001", "별표제목": "선정 기준", "별표내용": [["┏━┓", "┃기준┃"]]},
             {"별표번호": "0002", "별표제목": "검사항목", "별표서식PDF파일링크": "/LSW/flDownload.do?flSeq=9"},
         ]}, "첨부파일": ADRULE_RECORD["AdmRulService"]["첨부파일"]}}
-        found = annex.adrule_annexes(record)
+        found = annex.adrule_annexes(record, "")
         self.assertEqual([a.article_number for a in found], ["별표1", "별표2"])
         self.assertEqual((found[0].url, found[0].text), ("", "┏━┓\n┃기준┃"))
         rows = annex.annex_articles(found[:1])
@@ -52,7 +52,7 @@ class AnnexListTest(unittest.TestCase):
 
     def test_no_annex_section(self):
         self.assertEqual(annex.law_annexes({"법령": {}}), [])
-        self.assertEqual(annex.adrule_annexes({}), [])
+        self.assertEqual(annex.adrule_annexes({}, ""), [])
 
 
 class CollectTest(unittest.TestCase):

@@ -56,30 +56,50 @@ def is_annex_unit(unit: dict) -> bool:
 
 
 FORM_OPEN, FORM_CLOSE = r"\[<【〔「", r"\]>】〕」"  # 별지를 감싸는 괄호
+# 자료 별지 행의 번호 머리("별표-별지", "별표-별지2"). "별표" 접두어라 별표로 읽히고, 진짜 별표 번호와 겹치지 않는다.
+FORM_ANNEX_PREFIX = "별표-별지"
+# "별지" 뒤의 번호("1", "제1호", "제1호의2", "1의2"). 묶음 1 = 번호, 묶음 2 = 가지 번호
+FORM_NUMBER = r"(?:\s*(?:제\s*)?(\d+)(?:\s*호)?(?:\s*의\s*(\d+))?(?:\s*호)?)?"
 # 빈 양식을 부르는 말
 _FORM_WORD = (r"(?:서식|양식|대장|명부|위촉장|확인증|"
               r"(?:신청|청구|신고|보고|확인|통지|통보|증명|계획|동의|명세|결정|확약|위임)서)")
 # 본문이 표를 별지로 넘기는 말("별지와 같다"·"별지 제1호와 같다"). "…호 서식과 같다", "…와 같은 신청서"는 빈 양식을 가리키므로
 # 해당하지 않는다.
 FORM_REFERENCE = re.compile(
-    r"별지(?:\s*(?:제\s*)?(\d+)\s*호?)?\s*[)" + FORM_CLOSE + r"]?\s*[와과]\s*같"
+    r"별지" + FORM_NUMBER + r"\s*[)" + FORM_CLOSE + r"]?\s*[와과]\s*같"
     r"(?![은이][^.,\n]{0,20}?" + _FORM_WORD + ")")
 # "…서식은 별지와 같다"처럼 별지 앞의 주어가 빈 양식인 경우
-_FORM_SUBJECT = re.compile(_FORM_WORD + r"[은는이가]\s*[\[<(【]?\s*$")
+_FORM_SUBJECT = re.compile(_FORM_WORD + r"[은는이가]\s*[(" + FORM_OPEN + r"]?\s*$")
 # 작성자가 채우는 빈칸 — 자료 표에는 없다
 _FILL_IN = re.compile(r"서명\s*또는\s*(?:날\s*)?인|\(\s*서명|\(\s*인\s*\)|귀\s*하|귀\s*중|접수\s*번호|년\s{2,}월\s{2,}일")
 
 
+def is_form_annex_number(article_number) -> bool:
+    """저장 번호가 자료 별지 행인가. 별표 목록과의 개수 대조에서는 뺀다(목록은 진짜 별표만 센다)."""
+    return str(article_number or "").startswith(FORM_ANNEX_PREFIX)
+
+
+def has_fill_in(text: str) -> bool:
+    return bool(_FILL_IN.search(str(text or "")))
+
+
+def stored_body(rows) -> str:
+    """저장하는(저장된) 본문 글 — 별표 행을 뺀 행의 content. 별지 참조는 이 글로만 판단한다."""
+    return "\n".join(str(r.get("content") or "") for r in rows
+                     if not str(r.get("article_number") or "").startswith("별표"))
+
+
 def data_form_references(body: str) -> set[str]:
-    """본문이 "…와 같다"로 내용을 넘긴 별지 번호(번호 없으면 ""). 서식을 가리키는 문장은 뺀다."""
+    """본문이 "…와 같다"로 내용을 넘긴 별지 번호(번호 없으면 "", 가지 번호는 "1의2"). 서식을 가리키는 문장은 뺀다."""
     text = str(body or "")
-    return {m.group(1) or "" for m in FORM_REFERENCE.finditer(text)
+    return {annex_number(m.group(1) or "", m.group(2) or "") for m in FORM_REFERENCE.finditer(text)
             if not _FORM_SUBJECT.search(text[max(0, m.start() - 20):m.start()])}
 
 
 def is_data_form_unit(unit: dict, body: str, form_count: int) -> bool:
-    """`별지` 단위가 빈 서식이 아니라 본문 자료(요율표 등)인가: 본문이 그 별지로 내용을 넘기고, 제목이 서식·삭제가
-    아니며, 글에 작성자가 채우는 빈칸이 없다. form_count 는 같은 문서의 별지 단위 수다."""
+    """`별지` 단위가 빈 서식이 아니라 본문 자료(요율표 등)인가: 저장 본문이 그 별지로 내용을 넘기고, 제목이 서식·삭제가
+    아니며, `별표내용` 에 작성자 빈칸이 없다(`별표내용` 이 비면 저장 전에 파일 글로 다시 본다). form_count 는 같은 문서의
+    삭제되지 않은 별지 단위 수다."""
     if str(unit.get("별표구분") or "").strip() != "별지":
         return False
     referred = data_form_references(body)
@@ -92,8 +112,8 @@ def is_data_form_unit(unit: dict, body: str, form_count: int) -> bool:
         return False
     content = unit.get("별표내용")
     lines = content if isinstance(content, list) else [content]
-    text = "\n".join(str(line) for part in lines for line in (part if isinstance(part, list) else [part]) if line)
-    return not _FILL_IN.search(text)
+    return not has_fill_in("\n".join(
+        str(line) for part in lines for line in (part if isinstance(part, list) else [part]) if line))
 
 
 def annex_number(number: str, branch: str = "") -> str:

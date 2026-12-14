@@ -45,7 +45,9 @@ from scripts.core.lawgokr_openapi import search
 from bson import json_util
 
 from scripts.core.adrule_history_chain import STORED_PROJECTION, plan_chain, relink_update, version_sort_key
-from scripts.core.annex_units import FORM_CLOSE, FORM_OPEN, data_form_references
+from scripts.core.annex_units import (
+    FORM_CLOSE, FORM_NUMBER, FORM_OPEN, annex_number, data_form_references, stored_body,
+)
 from scripts.core.database.memory_db import MemoryDB
 from scripts.core.lawgokr_stable_id import iso_date
 from scripts.migrations.adrule_history_to_adrule import (
@@ -63,9 +65,10 @@ ANNUAL_SINCE_YEAR = 2015  # 법령 과거 시행본(import:law-history)과 같�
 ANNUAL_GAP_LIMIT_DAYS = 397  # 1년 + 한 달(해를 넘겨 늦게 시행한 고시)
 FORM_REJECT = "본문이 가리키는"  # 설계상 거절(보류) 사유의 머리말
 # 저장 글 안의 별지 제목 줄("[별지 1]"·"<별지 제1호>"). 본문의 "[별지]와 같다" 는 제목이 아니다.
-FORM_HEADING = re.compile(rf"(?m)^\s*[{FORM_OPEN}]\s*별지(?:\s*(?:제\s*)?(\d+)\s*호?)?[^{FORM_CLOSE}\n]{{0,10}}[{FORM_CLOSE}]"
+FORM_HEADING = re.compile(rf"(?m)^\s*[{FORM_OPEN}]\s*별지{FORM_NUMBER}[^{FORM_CLOSE}\n]{{0,10}}[{FORM_CLOSE}]"
                           r"(?!\s*[와과]\s*같)")
-FORM_ARTICLE = re.compile(r"^별지\s*(?:제\s*)?(\d+)?")  # 행의 article_number 가 별지인 경우("별지1"·"별지 제1호")
+# 행의 article_number 가 별지인 경우("별표-별지1"·"별지1"·"별지 제1호")
+FORM_ARTICLE = re.compile(r"^(?:별표-)?별지" + FORM_NUMBER)
 # 결정 전 공고("2026년 적용 최저임금안 고시")는 확정 고시가 아니다.
 DRAFT_TITLE = re.compile(r"안\s*고시\s*$")
 
@@ -314,10 +317,10 @@ def reject_reason(status: str, rows: list[dict], version: dict, adrule_id: str) 
 def missing_form_tables(rows: list[dict]) -> list[str]:
     """본문이 "…와 같다"로 넘긴 별지 가운데 저장 행에 제목이 없는 것. 번호 없는 "별지"는 아무 별지 제목이면 된다."""
     texts = [str(r.get("content") or "") for r in rows]
-    referred = {number for text in texts for number in data_form_references(text)}
-    titles = [str(r.get("article_title") or "") for r in rows]  # 별지 자료 행은 제목이 "[별지] …"
-    present = {m.group(1) or "" for text in texts + titles for m in FORM_HEADING.finditer(text)}
-    present |= {m.group(1) or "" for r in rows if (m := FORM_ARTICLE.match(str(r.get("article_number") or "")))}
+    referred = data_form_references(stored_body(rows))
+    found = [m for text in texts for m in FORM_HEADING.finditer(text)]
+    found += [m for r in rows if (m := FORM_ARTICLE.match(str(r.get("article_number") or "")))]
+    present = {annex_number(m.group(1) or "", m.group(2) or "") for m in found}
     if "" in present and referred <= {"", "1"}:
         return []  # 본문이 가리키는 별지가 하나뿐이면 번호 없는 "[별지]" 제목이 그 표다
     return [f"별지 {n}".strip() for n in sorted(referred) if n not in present and not (n == "" and present)]

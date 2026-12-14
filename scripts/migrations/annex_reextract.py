@@ -22,7 +22,7 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from scripts.core.annex_audit import KINDS, document_seq  # noqa: E402
+from scripts.core.annex_audit import KINDS, document_seq, stored_documents  # noqa: E402
 from scripts.core.annex_reextract import (  # noqa: E402
     EST_USD_PER_PAGE, apply_reextract, estimated_pages, judge, needs_review, pick_annex, reasons,
 )
@@ -106,7 +106,11 @@ def run(db, args, *, fetch: Optional[Callable] = None, extract: Optional[Callabl
                 if interval:
                     time.sleep(interval)
             record = records[doc_id]
-            annex = pick_annex(kind.annexes(record), number) if record else None
+            annex = None
+            if record:
+                stored = (stored_documents(collection, {"doc_id": row["doc_id"]}, with_content=True)
+                          if name == "adrule" else [])
+                annex = pick_annex(kind.annexes(record, stored[0].body if stored else ""), number)
             if annex is None:
                 stat["errors"] += 1
                 out(f"    ! 원본을 찾지 못함({'상세 API 조회 실패' if record is None else '상세 응답에 이 별표 없음'})")

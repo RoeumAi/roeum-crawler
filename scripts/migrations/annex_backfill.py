@@ -71,7 +71,7 @@ def plan_document(collection, kind, document, record: Optional[dict], only: str)
     if record is None:
         plan.error = "상세 API 조회 실패"
         return plan
-    annexes = kind.annexes(record)
+    annexes = kind.annexes(record, document.body)
     stored = document.annex_numbers
     if only in ("all", "missing"):
         plan.missing = [(a.article_number, a.file_name) for a in absent_annexes(annexes, stored)]
@@ -124,7 +124,7 @@ def run(db, collections: list, *, only: str = "all", doc_ids: Optional[set] = No
         kind = KINDS[name]
         collection = db[name]
         query = {"doc_id": {"$in": sorted(doc_ids)}} if doc_ids else {}
-        documents = sorted(stored_documents(collection, query), key=lambda d: str(d.doc_id))
+        documents = sorted(stored_documents(collection, query, with_content=name == "adrule"), key=lambda d: str(d.doc_id))
         repo = None
         for document in documents:
             totals["documents"] += 1
@@ -161,6 +161,8 @@ def run(db, collections: list, *, only: str = "all", doc_ids: Optional[set] = No
                 outcome = repair_document(repo, kind, plan.document, plan.record, extract=extract)
                 totals["filled"] += len(outcome.filled)
                 totals["failed"] += len(outcome.failures)
+                if outcome.rejected:
+                    out(f"  ? 넣지 않음(글이 없거나 작성 빈칸이 있는 별지): {', '.join(outcome.rejected)}")
                 if outcome.unmatched:
                     out("  ! 번호 불일치: 상세 응답에는 빠진 별표가 없음")
                 for reason, detail in outcome.failures:

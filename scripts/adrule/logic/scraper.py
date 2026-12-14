@@ -19,6 +19,7 @@ from scripts.core.database.unified_repository import UnifiedDocumentRepository
 from scripts.core.lawgokr_markup import SUBTITLE_LOCATOR, TITLE_LOCATOR
 from scripts.core.identifiers import article_chunk_id, normalize_article_number
 from scripts.adrule.logic.attachment_body import POINTER, attachment_need, notice_files, stated_period
+from scripts.core.annex_units import stored_body
 from scripts.core.lawgokr_annex import annex_metadata, collect_annex_articles, download_and_extract, stored_unrestored_annexes
 from scripts.core.lawgokr_document_saver import (  # noqa: F401 - split_articles_by_number 는 기존 import 경로 유지
     run_in_executor_with_context, save_articles, save_to_file as save_json_lines, split_articles_by_number,
@@ -330,7 +331,7 @@ def save_to_mongodb(chunks: list, doc_title: str, doc_id: str, url: str, dept_co
             lawgokr_record = fetch_record("admrul", doc_id)
         annex_rows, annex_failed = collect_annex_articles(
             "adrule", lawgokr_record, logger, doc_id=doc_id, title=doc_title,
-            keep_pdf_tables=stored_unrestored_annexes(repo.collection, doc_id))
+            keep_pdf_tables=stored_unrestored_annexes(repo.collection, doc_id), body=stored_body(articles))
         articles = articles + annex_rows
         
         period = stated_period(unified_content)

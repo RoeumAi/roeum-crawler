@@ -189,7 +189,10 @@ def stored_unrestored_annexes(collection, doc_id) -> set[str]:
 
 def _form_verdict(annex: Annex, content: str, status: Optional[str]) -> Optional[str]:
     """자료 별지를 저장할 글로 한 번 더 본다. 빈 서식(작성 빈칸, 또는 온전히 읽었는데 데이터 칸이 빔)이면 None,
-    파일 표는 비었는데 API 표에 값이 있으면 "api"(API 글을 저장), 그 밖은 "file"(읽힌 글을 저장, 품질은 상태에 남는다)."""
+    파일 글이나 표는 비었는데 API 표에 값이 있으면 "api"(API 글을 저장), 글이 없고 API 에도 값이 없으면 "empty",
+    그 밖은 "file"(읽힌 글을 저장, 품질은 상태에 남는다)."""
+    if not content.strip():
+        return "api" if table_has_values(annex.layout) else "empty"
     if has_fill_in(content):
         return None
     blank = table_has_values(content) is False
@@ -211,14 +214,14 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
     extract = extract or call_extract_text
     articles = []
     for annex in annexes:
+        document = None
         if annex.url:
             try:
                 document = download_and_extract(annex.url, annex.file_name, extract=extract)
             except EmptyDocumentText:
                 if not is_form_annex_number(annex.article_number):
                     raise
-                _skip_empty_form(annex)
-                continue
+        if document is not None:
             content, status, source = document["structured_text"].strip(), document.get("extraction_status"), annex.file_name
             blocks = document.get("document_blocks") or []
             metadata = document.get('extraction_metadata') or {}
@@ -241,19 +244,20 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
                 logger.warning("%s %s: 깨진 글자(사용자 정의 영역 문자) %d개 — 원본 PDF 의 글꼴 문제라 그대로 저장",
                                annex.article_number, annex.title, private_use_count(content))
         else:
-            # 원본 파일이 없는 별표: Open API 가 준 글(선 그림 표)을 그대로 쓴다.
+            # 원본 파일이 없는 별표: Open API 가 준 글(선 그림 표)을 그대로 쓴다. 글이 빈 자료 별지 파일도 여기로 온다
+            # (`annex.text` 는 파일이 있으면 비어 있어, 아래에서 API 표를 쓸지 뺄지 정한다).
             content, status, source, blocks, failed_pages, quality = annex.text.strip(), "api_text", "", [], [], {}
         if is_form_annex_number(annex.article_number):
-            if not content.strip():
+            verdict = _form_verdict(annex, content, status)
+            if verdict == "empty":
                 _skip_empty_form(annex)
                 continue
-            verdict = _form_verdict(annex, content, status)
             if verdict is None:
                 note_annex("form_rejected")
                 logger.warning("%s %s: 빈 서식인 별지라 넣지 않음", annex.article_number, annex.title)
                 continue
             if verdict == "api":
-                logger.warning("%s %s: 파일 표의 값이 비어 API 별표 글을 저장", annex.article_number, annex.title)
+                logger.warning("%s %s: 파일에서 값을 읽지 못해 API 별표 글을 저장", annex.article_number, annex.title)
                 content, status, source, blocks, failed_pages, quality = annex.layout.strip(), "api_text", "", [], [], {}
         articles.append({
             "article_number": annex.article_number,

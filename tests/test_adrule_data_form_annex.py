@@ -138,6 +138,16 @@ class DataFormAnnexTest(unittest.TestCase):
                 self.assertEqual((row["annex"]["pdf_extraction_status"], row["annex"]["source_file"]), ("api_text", ""))
                 self.assertIn("석탄광업 및 채석업                        │185", row["content"])
 
+    def test_empty_file_text_is_replaced_by_the_api_table(self):
+        api = _annexes(RECORDS["rate_2026"])[0].layout.strip()
+        for text, status in (("", "complete"), ("  ", "partial"), ("<br>", "complete")):
+            with self.subTest(f"{text!r} {status}"):
+                report = start_run_report("adrule")
+                with patch("scripts.core.lawgokr_annex.requests.get"):
+                    (row,) = annex_articles(_annexes(RECORDS["rate_2026"]), extract=_parsed(text, status))
+                self.assertEqual((row["content"], row["annex"]["pdf_extraction_status"]), (api, "api_text"))
+                self.assertEqual(report.annex_counts["form_empty"], 0)
+
     def test_reextract_reports_a_rejected_form_instead_of_crashing(self):
         db = MemoryDB()
         meta = {"is_active": True, "source_url": "https://x?admRulSeq=d"}

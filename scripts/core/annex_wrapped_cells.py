@@ -9,7 +9,7 @@
 import re
 from typing import Optional
 
-from scripts.core.annex_box_table import joint, spacing_corpus
+from scripts.core.annex_box_table import HANGUL_ORDER, joint, marker_of, spacing_corpus
 from scripts.utils.annex_text import clean_annex_text
 
 _RULE = re.compile(r"[─━┄┅┈┉╌╍═]")
@@ -19,6 +19,15 @@ _MAX_TAIL = 4  # 다음 줄로 넘어간 낱말 끝의 글자 수 상한("업")
 
 def _squash_spaces(text: str) -> str:
     return " ".join(str(text or "").split())
+
+
+# `marker_of` 가 보지 않는 글머리표와, 뒤를 띄우지 않고 붙여 쓴 번호("2.가산").
+_BULLET = re.compile(rf"(?:[-–—·ㆍ•○●◦▪□■※*(（<〈\[【]|(?:\d{{1,2}}|[{HANGUL_ORDER}])[.)](?!\d))")
+
+
+def _starts_item(piece: str) -> bool:
+    """둘째 줄이 항목 머리표로 시작하면 넘어간 낱말 꼬리가 아니라 새 항목이다."""
+    return bool(marker_of(piece) or _BULLET.match(piece.lstrip()))
 
 
 def _rows(layout: str) -> list:
@@ -49,7 +58,8 @@ def wrapped_cells(layout: str) -> list:
         pieces = [cells[column] for cells in row if cells[column]]
         before = [text for text in row[0][:column] if text]
         after = [text for text in row[0][column + 1:] if text]
-        if len(row) == 2 and len(pieces) == 2 and len(pieces[1].replace(" ", "")) <= _MAX_TAIL and (before or after):
+        if len(row) == 2 and len(pieces) == 2 and len(pieces[1].replace(" ", "")) <= _MAX_TAIL and (before or after) \
+                and not _starts_item(pieces[1]):
             found.append((pieces, before, after))
     return found
 

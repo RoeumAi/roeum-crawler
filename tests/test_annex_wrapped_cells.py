@@ -49,6 +49,13 @@ def test_text_that_differs_from_the_drawing_is_left_alone():
     assert _content(STORED, "") == STORED
 
 
+def test_second_line_starting_an_item_is_not_a_wrapped_tail():
+    for first, second in (("1. 기본 수당", "2. 가산"), ("가. 기본", "나.가산"), ("수당 지급", "- 가산"), ("수당 지급", "(가산)")):
+        layout = LAYOUT.replace("전문·보건·교육·여가관련 서비스│6", f"{first}                       │6").replace(
+            "│업                          │", f"│{second}                      │")
+        assert wrapped_cells(layout) == []
+
+
 def test_row_without_spacing_evidence_is_left_alone():
     # "도매 및 / 소매업" 은 낱말 사이에서 줄이 나뉜다. 붙일지 띄울지 글에 근거가 없으면 붙이지 않는다.
     layout = LAYOUT.replace("전문·보건·교육·여가관련 서비스│6", "도매 및                       │6").replace(

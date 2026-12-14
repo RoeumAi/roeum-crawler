@@ -52,8 +52,24 @@ class TableTest(unittest.TestCase):
     def test_table_has_case_number_name_court_date_count_and_link(self):
         out = rq.review_table([{"doc_id": "167717", "case_no": "2012노170", "name": "업무상배임|영업비밀", "court": "서울중앙지방법원",
                                 "date": "2012-05-18", "score": 2}])
-        self.assertIn("| 2012노170 | 업무상배임/영업비밀 | 서울중앙지방법원 | 2012-05-18 | 2 | [167717](", out)
+        self.assertIn("| 2012노170 | 업무상배임/영업비밀 | 서울중앙지방법원 | 2012-05-18 | 2 |  | [167717](", out)
         self.assertIn("precSeq=167717)", out)
+
+    def test_table_says_why_a_case_is_waiting(self):
+        base = {"case_no": "c", "name": "n", "court": "", "date": ""}
+        out = rq.review_table([{**base, "doc_id": "1", "score": 0, "reason": screening.REASON_BREACH_OF_TRUST},
+                               {**base, "doc_id": "2", "score": 2, "reason": screening.REASON_LABOR_WORDS_FEW},
+                               {**base, "doc_id": "3", "score": 1}])
+        lines = out.splitlines()
+        self.assertIn("| 검토 사유 |", lines[0])
+        self.assertIn("| 업무상배임 |", lines[2])
+        self.assertIn("| 노동 단어 1~2회 |", lines[3])
+        self.assertEqual(lines[4].count("|"), lines[0].count("|"))
+
+    def test_rows_carry_the_record_reason(self):
+        rows = rq.fetch_review_rows([rec("1", "B", 0, reason=screening.REASON_BREACH_OF_TRUST)],
+                                    service=lambda target, **p: {}, pause_seconds=0)
+        self.assertEqual(rows[0]["reason"], screening.REASON_BREACH_OF_TRUST)
 
     def test_rows_use_the_detail_api_and_survive_one_failure(self):
         def service(target, **p):

@@ -5,11 +5,12 @@
 
 판정은 세 가지다: keep(저장) · review(저장하지 않고 '검토 대기'로 보관 — 예은 님이 직접 고른다) · exclude(제외).
 규칙 판(RULES_VERSION)은 옛 기록을 `scope:review migrate` 로 다시 판정할지 가르는 기준이다. 12-10 에 2(B 의 1~2회가
-exclude 에서 review 로, A 의 당사자 조건 확장), 12-14 에 3(B 노동 단어 추가·'채용'/'전직' 문맥 제외).
+exclude 에서 review 로, A 의 당사자 조건 확장), 12-14 에 3(B 노동 단어 추가·'채용'/'전직' 문맥 제외·업무상배임 검토 대기).
 
 - A(산재 키워드): 【주문】 앞 당사자 표시 영역에 근로복지공단, 또는 옛 산재 피고(노동청·노동사무소·노동부 ○○지방사무소)가
   있으면 남긴다. 【주문】이 없으면 앞 1,000자로 판단한다.
-- B(형사·민사 키워드): 본문에 노동 단어가 합계 3회 이상이면 남기고, 1~2회면 검토 대기, 0회면 제외한다.
+- B(형사·민사 키워드): 본문에 노동 단어가 합계 3회 이상이면 남기고, 1~2회면 검토 대기, 0회면 제외한다. 0회라도 '업무상배임'이 있으면
+  검토 대기다(죄명이라 노동 단어로 세지는 않는다).
 - PHRASE(본문 검색 '직장 내 괴롭힘'·'직장 내 성희롱'): 공백을 모두 지운 본문에 그 낱말이 2회 이상이면 남긴다.
 """
 import re
@@ -57,16 +58,21 @@ NON_LABOR_USES = tuple(re.compile(p) for p in _COMPOUNDS + (
     r"(?:방식|기술|구조|공법|설계)(?:을|를|이|가)\s*(?:일부\s*)?채용",                  # 'Direct 방식을 채용'
     # 전직 금지·제한(경업·겸업과 묶인 형태 포함). 검색어가 '전직금지'라 세면 그 검색어의 거르기가 꺼진다.
     r"전직(?=(?:\([^)]*\))?\s*(?:(?:및|또는|이나|·|ㆍ|‧|・|･|,)\s*(?:경업|겸업)(?:을)?\s*)?(?:을\s*)?(?:금지|제한))",
+    # 개인정보를 빼내려고 채용을 구실로 댄 것('직원채용을 가장하여', '채용과 관련하여 … 조회하는 것처럼').
+    r"직원\s*채용(?=(?:을|를)?\s*가장(?:하|해|한|했|할)|과\s*관련하여[^.]{0,30}것처럼)",
     r"전직(?=원)",                                                                # '전직원'
     r"전직(?=\s*(?:대통령|국회의원|의원|장관|총리|시장|군수|구청장|도지사|검찰|경찰|검사|판사|국정원|안기부|국가안전기획부))",
 ))
 LABOR_WORDS_MIN_TOTAL = 3
 LABOR_WORDS_REVIEW_MIN = 1  # 이 횟수 이상 ~ MIN_TOTAL 미만은 검토 대기
 PHRASE_MIN_COUNT = 2
+# 노동 단어로 세지 않는다(죄명이라 되풀이돼 혼자 3회를 채운다). 0회일 때 제외 대신 검토 대기로 올리기만 한다(12-14 예은 님).
+_BREACH_OF_TRUST = re.compile(r"업무상\s*배임")
 
 REASON_NOT_PARTY = "not_workers_comp_party"
 REASON_LABOR_WORDS = "labor_terms_below_threshold"
 REASON_LABOR_WORDS_FEW = "labor_terms_few_review"
+REASON_BREACH_OF_TRUST = "breach_of_trust_review"
 REASON_PHRASE = "harassment_phrase_below_threshold"
 
 _TAG = re.compile(r"<[^>]*>")
@@ -145,6 +151,8 @@ def screen(rule: str, body: str, phrase: str = "") -> Verdict:
             return Verdict(KEEP, rule, score, LABOR_WORDS_MIN_TOTAL)
         if score >= LABOR_WORDS_REVIEW_MIN:
             return Verdict(REVIEW, rule, score, LABOR_WORDS_MIN_TOTAL, REASON_LABOR_WORDS_FEW)
+        if _BREACH_OF_TRUST.search(text):
+            return Verdict(REVIEW, rule, score, LABOR_WORDS_MIN_TOTAL, REASON_BREACH_OF_TRUST)
         return Verdict(EXCLUDE, rule, score, LABOR_WORDS_MIN_TOTAL, REASON_LABOR_WORDS)
     if rule == RULE_PHRASE:
         score = count_phrase(text, phrase)

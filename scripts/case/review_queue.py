@@ -33,6 +33,7 @@ ADDED = "in"  # 판정 값은 in(저장)·review(검토 대기)·out(제외) —
 DETAIL_URL = "https://www.law.go.kr/LSW/precInfoP.do?mode=0&precSeq={}"
 # scrape_and_save 가 '상세 페이지에 본문이 없다'고 돌려주는 실패. 이것만 다시 해도 같다고 보고 옛 점수로 대체한다.
 NO_BODY_ERRORS = ("No body parsed", "No chunks parsed")
+REVIEW_REASONS = {screening.REASON_LABOR_WORDS_FEW: "노동 단어 1~2회", screening.REASON_BREACH_OF_TRUST: "업무상배임"}
 
 
 def is_review(rec: dict) -> bool:
@@ -82,12 +83,13 @@ def migration_plan(records: list) -> dict:
 
 
 def review_table(rows: list) -> str:
-    """검토 대기 md 표. rows: {doc_id, case_no, name, court, date, score}."""
-    lines = ["| 사건번호 | 사건명 | 법원 | 선고일 | 노동 단어 횟수 | 법제처 링크 |", "|---|---|---|---|---|---|"]
+    """검토 대기 md 표. rows: {doc_id, case_no, name, court, date, score, reason}."""
+    lines = ["| 사건번호 | 사건명 | 법원 | 선고일 | 노동 단어 횟수 | 검토 사유 | 법제처 링크 |", "|---|---|---|---|---|---|---|"]
     for r in sorted(rows, key=lambda r: (r.get("date") or "", r["doc_id"])):
         name = str(r.get("name") or "").replace("|", "/")
         lines.append(f"| {r.get('case_no') or ''} | {name} | {r.get('court') or ''} | {r.get('date') or ''} "
-                     f"| {r.get('score')} | [{r['doc_id']}]({DETAIL_URL.format(r['doc_id'])}) |")
+                     f"| {r.get('score')} | {REVIEW_REASONS.get(r.get('reason'), '')} "
+                     f"| [{r['doc_id']}]({DETAIL_URL.format(r['doc_id'])}) |")
     return "\n".join(lines)
 
 
@@ -231,11 +233,11 @@ def fetch_review_rows(records: list, service=None, pause_seconds: float = KEYWOR
         except Exception as exc:  # noqa: BLE001 - 한 건 실패가 목록 전체를 막지 않게
             logger.warning("검토 대기 상세 조회 실패(%s): %s", rec["doc_id"], type(exc).__name__)
             rows.append({"doc_id": rec["doc_id"], "case_no": "조회 실패", "name": "", "court": "", "date": "",
-                         "score": rec.get("score")})
+                         "score": rec.get("score"), "reason": rec.get("reason")})
             continue
         date = re.sub(r"(\d{4})(\d{2})(\d{2})", r"\1-\2-\3", str(body.get("선고일자") or ""))
         rows.append({"doc_id": rec["doc_id"], "case_no": body.get("사건번호"), "name": body.get("사건명"),
-                     "court": body.get("법원명"), "date": date, "score": rec.get("score")})
+                     "court": body.get("법원명"), "date": date, "score": rec.get("score"), "reason": rec.get("reason")})
     return rows
 
 

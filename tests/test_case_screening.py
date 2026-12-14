@@ -140,7 +140,31 @@ class BodyWordsRuleTest(unittest.TestCase):
                 self.assertEqual(screening.count_labor_words(word), 0, word)
 
     def test_staff_work_and_breach_of_trust_are_not_labor_words(self):
-        self.assertEqual(screening.screen("B", "직원 근무 업무상배임 직원 근무").status, screening.EXCLUDE)
+        self.assertEqual(screening.count_labor_words("직원 근무 업무상배임 직원 근무"), 0)
+        self.assertEqual(screening.screen("B", "직원 근무 직원 근무").status, screening.EXCLUDE)
+
+    def test_breach_of_trust_sends_a_zero_score_to_review(self):
+        for text in ("업무상배임", "업무상 배임", "업무상\n배임", "업무상<br/>배임"):
+            v = screening.screen("B", f"피고인의 {text} 죄")
+            self.assertEqual((v.status, v.score, v.reason), (screening.REVIEW, 0, screening.REASON_BREACH_OF_TRUST), text)
+            self.assertEqual(v.record()["verdict"], "review")
+        self.assertEqual(screening.screen("B", "업무상횡령 배임").status, screening.EXCLUDE)
+
+    def test_breach_of_trust_does_not_change_a_scored_verdict(self):
+        few = screening.screen("B", "근로자 업무상배임 업무상배임 업무상배임")
+        self.assertEqual((few.status, few.score, few.reason), (screening.REVIEW, 1, screening.REASON_LABOR_WORDS_FEW))
+        many = screening.screen("B", "근로자 입사 퇴직 업무상배임")
+        self.assertEqual((many.status, many.score, many.reason), (screening.KEEP, 3, None))
+
+    def test_hiring_as_a_pretext_is_not_a_labor_word(self):
+        for text in ("직원채용을 가장하여 개인정보를 입수", "직원 채용을 가장한 전화",
+                     "직원채용과 관련하여 공소외 1의 학적을 조회하는 것처럼 작성한"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+
+    def test_hiring_disputes_near_the_pretext_wording_still_count(self):
+        for text in ("직원 채용을 가장 중요하게 여겼다", "직원채용과 관련하여 금품을 받았다", "직원채용과 관련하여 다투었다. 조회하는 것처럼",
+                     "공무직 채용 면접위원", "공무직 채용 면접응시자"):
+            self.assertEqual(screening.count_labor_words(text), 1, text)
 
     def test_threshold_is_a_setting(self):
         with patch.object(screening, "LABOR_WORDS_MIN_TOTAL", 5):

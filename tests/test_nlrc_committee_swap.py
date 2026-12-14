@@ -10,11 +10,13 @@ from bson import ObjectId, json_util
 from scripts.migrations import nlrc_committee_swap as mig
 
 
-def row(committee, masked, sub_title=None, **meta):
-    return {"_id": ObjectId(), "doc_id": "nlrc_1", "title": "교섭단위 분리 결정 신청",
+def row(committee, masked, sub_title=None, title="교섭단위 분리 결정 신청", **meta):
+    metadata = {"committee": committee, "dept_name": committee, "masked_case_number": masked, "chapter": title,
+                "registered_at": "2026-11-03", "category": "단위", "result": "기각",
+                "updated_at": "2026-11-30T00:00:00", **meta}
+    return {"_id": ObjectId(), "doc_id": "nlrc_1", "title": title,
             "sub_title": sub_title if sub_title is not None else f"{committee} 2026-11-03 등록 · 단위 · 기각",
-            "metadata": {"committee": committee, "dept_name": committee, "masked_case_number": masked,
-                         "updated_at": "2026-11-30T00:00:00", **meta}}
+            "metadata": {k: v for k, v in metadata.items() if v is not None}}
 
 
 class Collection:
@@ -46,7 +48,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(change["set"], {"sub_title": "2026-11-03 등록 · 단위 · 기각"})
 
     def test_emptied_sub_title_has_no_leading_separator_without_a_registration_date(self):
-        change = mig.planned(row("2026단위○○○", "2026단위OOO", sub_title="2026단위○○○ · 단위 · 기각"))
+        change = mig.planned(row("2026단위○○○", "2026단위OOO", registered_at=None))
         self.assertEqual(change["set"], {"sub_title": "단위 · 기각"})
 
     def test_generic_committee_with_a_name_in_the_number_field_is_restored(self):
@@ -54,6 +56,21 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(change["set"], {
             "metadata.committee": "서울지방노동위원회", "metadata.dept_name": "서울지방노동위원회",
             "sub_title": "서울지방노동위원회 2026-11-03 등록 · 단위 · 기각"})
+        self.assertEqual(change["unset"], ["metadata.masked_case_number"])
+
+    def test_title_and_chapter_made_from_the_old_value_are_rebuilt(self):
+        for old, masked, title in (("2026교섭○○○", "중앙노동위원회", "중앙노동위원회 결정 1"),
+                                   ("2026교섭○○○", "2026교섭OOO", "결정 1")):
+            with self.subTest(masked=masked):
+                change = mig.planned(row(old, masked, title=f"{old} 결정 1"))
+                self.assertEqual((change["set"]["title"], change["set"]["metadata.chapter"]), (title, title))
+
+    def test_row_without_a_stored_committee_is_judged_too(self):
+        change = mig.planned(row(None, "중앙노동위원회", sub_title="2026-11-03 등록 · 단위 · 기각", title="결정 1"))
+        self.assertEqual(change["set"], {
+            "metadata.committee": "중앙노동위원회", "metadata.dept_name": "중앙노동위원회",
+            "sub_title": "중앙노동위원회 2026-11-03 등록 · 단위 · 기각",
+            "title": "중앙노동위원회 결정 1", "metadata.chapter": "중앙노동위원회 결정 1"})
         self.assertEqual(change["unset"], ["metadata.masked_case_number"])
 
     def test_correct_and_already_emptied_rows_are_left_alone(self):
@@ -79,7 +96,8 @@ class RunTest(unittest.TestCase):
             saved = [json_util.loads(line) for line in backup.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(totals["written"], 1)
         self.assertEqual(saved, [{"_id": original["_id"], "before": {
-            "sub_title": original["sub_title"], "metadata.committee": "2026교섭○○○",
+            "sub_title": original["sub_title"], "title": original["title"], "metadata.chapter": original["title"],
+            "metadata.committee": "2026교섭○○○",
             "metadata.dept_name": "2026교섭○○○", "metadata.masked_case_number": "중앙노동위원회",
             "metadata.updated_at": "2026-11-30T00:00:00"}}])
         query, update = collection.updates[0]

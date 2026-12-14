@@ -79,6 +79,27 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(d.metadata["committee"], "서울지방노동위원회")
         self.assertNotIn("masked_case_number", d.metadata)
 
+    def test_nlrc_committee_and_number_table(self):
+        seoul, central = "서울지방노동위원회", "중앙노동위원회"
+        cases = [  # (담당부서, 사건번호, 기관명) -> (위원회, 사건번호)
+            ((seoul, "2024부해OOO", "노동위원회"), (seoul, "2024부해OOO")),
+            (("2026교섭○○○", seoul, "노동위원회"), (seoul, "2026교섭○○○")),
+            (("", seoul, "노동위원회"), (seoul, "")),
+            (("노동위원회", seoul, ""), (seoul, "")),
+            ((seoul, "노동위원회", ""), (seoul, "")),
+            (("2026교섭○○○", "노동위원회", "노동위원회"), ("", "2026교섭○○○")),
+            (("2026단위○○○", "", "노동위원회"), ("", "2026단위○○○")),
+            (("중앙2026부해○○○", central, "노동위원회"), (central, "중앙2026부해○○○")),
+            (("2026교섭○○○", "", central), (central, "2026교섭○○○")),
+            (("2026단위○○○", "2024부해OOO", ""), ("", "2024부해OOO")),
+            (("심판1과", "2024BUHAOOO", seoul), (seoul, "2024BUHAOOO")),
+            ((seoul, "2024부해○○○OOO", ""), (seoul, "2024부해○○○OOO")),
+            (("", "", "노동위원회"), ("", "")),
+        ]
+        for given, expected in cases:
+            with self.subTest(given=given):
+                self.assertEqual(com.nlrc_committee_and_number(*given), expected)
+
     def test_nlrc_length_rule_follows_total_section_text(self):
         body = load("nlrc_decision")
         self.assertFalse(com.parse_decision("nlrc", body, "1").body_excluded)  # 표본 요지는 500자를 넘는다
@@ -290,6 +311,15 @@ class ScrapeSaveTest(unittest.TestCase):
         for r in self.db["nlrc_decision"].docs:
             self.assertNotIn("committee", r["metadata"])
             self.assertNotIn("dept_name", r["metadata"])
+
+    def test_nlrc_recollection_removes_a_stored_number_field_that_is_now_empty(self):
+        body = dict(load("nlrc_decision"), 담당부서="", 사건번호="서울지방노동위원회", 기관명="노동위원회")
+        self.db["nlrc_decision"].docs.append({"_id": 1, "doc_id": "nlrc_9", "doc_type": "판정요지", "chunk_seq": 1,
+                                              "metadata": {"masked_case_number": "서울지방노동위원회"}})
+        self.assertEqual(self.scrape("nlrc", "9", body)["status"], "success")
+        for r in self.db["nlrc_decision"].docs:
+            self.assertNotIn("masked_case_number", r["metadata"])
+            self.assertEqual(r["metadata"]["committee"], "서울지방노동위원회")
 
     def test_rows_carry_provenance_and_public_page_url(self):
         result = self.scrape("iaciac", "12699", load("iaciac_decision"))

@@ -215,17 +215,28 @@ def skip_reason(target: str, body: dict) -> Optional[str]:
 SUMMARY_DROPPED_KEY = "_summary_dropped"
 
 
-def nlrc_committee_and_number(department: str, number: str, organization: str = "") -> tuple:
-    """노동위원회 (위원회 이름, 가려진 사건번호). 원본이 담당부서에 번호(`2026교섭○○○`)를, 사건번호에 위원회 이름을
-    바꿔 주는 결정이 있다. 위원회 이름을 알 수 없으면 비운다 — 번호를 위원회로 저장하지 않는다."""
-    def named(value: str) -> bool:   # '노동위원회'(기관명 대체값)는 어느 위원회인지 알 수 없다
-        return value.endswith("노동위원회") and value != "노동위원회"
+# 가려진 사건번호: (지역) + 연도 4자리 + 사건 부호(한글, 옛 자료는 로마자 `2024BUHAOOO`)
+_NLRC_CASE_NUMBER = re.compile(r"(?:[가-힣]{1,4}\s*)?(?:19|20)\d{2}\s*[가-힣A-Z]+")
 
-    if named(number) and not named(department):
-        return number, "" if department == "노동위원회" else department
-    if re.match(r"\d{4}", department):
-        return "", number or department
-    return department or organization, number
+
+def nlrc_committee_and_number(department: str, number: str, organization: str = "") -> tuple:
+    """노동위원회 (위원회 이름, 가려진 사건번호). 원본이 담당부서와 사건번호를 바꿔 주는 결정이 있어, 칸 이름이 아니라
+    값의 꼴로 고른다. 위원회 이름은 담당부서→사건번호→기관명, 사건번호는 사건번호→담당부서 순서의 첫째이고,
+    없으면 빈 문자열이다. '노동위원회'뿐인 값은 어느 위원회인지 알 수 없어 둘 다 아니다. 수집기와 정비 도구가 같이 쓴다."""
+    committee = next((v for v in (department, number, organization)
+                      if v.endswith("노동위원회") and v != "노동위원회"), "")
+    masked = next((v for v in (number, department) if _NLRC_CASE_NUMBER.match(v)), "")
+    return committee, masked
+
+
+def nlrc_sub_title(committee: str, registered: Optional[str], kind: str, result: str) -> str:
+    head = f"{committee} {registered} 등록".strip() if registered else committee
+    return " · ".join(p for p in (head, kind, result) if p)
+
+
+def fallback_title(committee: str, seq: str) -> str:
+    """제목 칸이 빈 결정의 제목."""
+    return f"{committee} 결정 {seq}".strip()
 
 
 def scoped_fields(target: str, body: dict) -> dict:
@@ -315,7 +326,7 @@ def parse_decision(target: str, body: dict, seq: str, field: Optional[dict] = No
     if target == "nlrc":
         committee, masked_number = nlrc_committee_and_number(
             field.get("담당부서", ""), field.get("사건번호", ""), field.get("기관명", ""))
-    title = field.get(spec.title_key, "") or f"{committee} 결정 {seq}".strip()
+    title = field.get(spec.title_key, "") or fallback_title(committee, seq)
     if spec.scoped and not field.get(spec.title_key):
         # 개인정보보호위원회는 안건명이 비어 있는 결정이 있다. 날짜까지 넣어 목록에서 구분되게 한다.
         decided_text = parse_date(field.get("의결일자") or field.get("의결연월일"))
@@ -326,7 +337,7 @@ def parse_decision(target: str, body: dict, seq: str, field: Optional[dict] = No
         registered = parse_date(field.get("등록일"))
         kind, result = field.get("자료구분", ""), field.get("판정결과", "")
         # 노동위 사건번호는 일련번호가 가려져 있다. 사건번호처럼 보이게 지어내거나 부제에 넣지 않는다.
-        parts = [f"{committee} {registered} 등록".strip() if registered else committee, kind, result]
+        parts = [nlrc_sub_title(committee, registered, kind, result)]
         metadata.update({"registered_at": registered, "category": kind, "result": result,
                          "masked_case_number": masked_number})
         excluded = prov.is_body_too_short(text for _, text in sections)
@@ -525,11 +536,12 @@ def save_decision(decision: Decision, source_url: str, target: str, now=None) ->
     excluded = prov.search_exclusion_meta(decision.body_excluded)
     chunks = [{"title": name, "text": text, "metadata": {"chapter": decision.title}}
               for name, text in decision.sections]
-    if target == "nlrc" and "committee" not in decision.metadata:
-        # 저장은 $set 만 하므로, 위원회를 알 수 없게 된 문서에 옛 값(번호)이 남지 않게 먼저 지운다.
+    empty = [k for k in ("committee", "dept_name", "masked_case_number") if k not in decision.metadata]
+    if target == "nlrc" and empty:
+        # 저장은 $set 만 하므로, 이번에 비게 된 칸에 옛 값(뒤바뀐 값)이 남지 않게 먼저 지운다.
         from scripts.core.database.mongo_client import get_mongo_db
         get_mongo_db()[spec.collection].update_many(
-            {"doc_id": decision.doc_id}, {"$unset": {"metadata.committee": "", "metadata.dept_name": ""}})
+            {"doc_id": decision.doc_id}, {"$unset": {f"metadata.{k}": "" for k in empty}})
     return save_section_chunks(
         spec.collection, decision.doc_id, decision.title, decision.sub_title, always["source_url"], chunks,
         extra_chunk_meta={**decision.metadata, **always, **excluded},

@@ -3,6 +3,8 @@ import types
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from scripts.core.identifiers import article_chunk_id
+from scripts.core.run_report import start_run_report
 from scripts.adrule.logic import attachment_body as ab
 from scripts.adrule.logic import scraper as adrule
 from scripts.adrule.logic.scraper import SaveTarget
@@ -118,14 +120,14 @@ class ParseRoutingTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SaveRowsTest(unittest.TestCase):
-    def save(self, text, target=SaveTarget(), db=None):
+    def save(self, text, target=SaveTarget(), db=None, lawgokr_record=None):
         db = db if db is not None else FakeDB()
         with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=db), \
              patch.object(adrule, "collect_annex_articles", return_value=([], 0)), \
              patch("scripts.core.database.unified_repository.UnifiedDocumentRepository._ensure_indexes",
                    create=True, return_value=None):
             action = adrule.save_to_mongodb([{"title": "", "text": text}], "2027년 적용 최저임금 고시", "2100000283564",
-                                            "u", effective_date="2027-01-01", lawgokr_record={}, target=target)
+                                            "u", effective_date="2027-01-01", lawgokr_record=lawgokr_record or {}, target=target)
         return action, db
 
     def active(self, db, name="adrule"):
@@ -139,6 +141,22 @@ class SaveRowsTest(unittest.TestCase):
         _, db = self.save("적용 기간: 2027. 1. 1. ~ 2027. 12. 31.",
                           SaveTarget("adrule_history", {"effective_to": "2027-06-30"}))
         self.assertEqual({"2027-06-30"}, {d["metadata"]["effective_to"] for d in self.active(db, "adrule_history")})
+
+    def test_replace_rows_keeps_the_stored_form_that_was_skipped(self):
+        # 고른 자료 별지를 이번에 못 만들면(빈 서식·빈 글) 저장돼 있는 행은 끄지 않는다.
+        unit = {"별표구분": "별지", "별표번호": "0000", "별표제목": "요율표", "별표서식PDF파일링크": "/x"}
+        db = FakeDB()
+        for _id, chunk_id in ((98, article_chunk_id("adrule", "2100000283564", "별표-별지")), (99, "old:article_7")):
+            db["adrule"].docs.append({"_id": _id, "doc_id": "2100000283564", "chunk_id": chunk_id,
+                                      "metadata": {"is_active": True}})
+        report = start_run_report("adrule")
+        action, db = self.save("요율은 별지와 같다.", SaveTarget(replace_rows=True), db,
+                               {"AdmRulService": {"별표": {"별표단위": unit}}})
+        active = [d["chunk_id"] for d in self.active(db)]
+        self.assertTrue(action)
+        self.assertIn(article_chunk_id("adrule", "2100000283564", "별표-별지"), active)
+        self.assertNotIn("old:article_7", active)
+        self.assertEqual(report.annex_counts["form_kept"], 1)
 
     def test_replace_rows_retires_rows_not_written_this_time(self):
         db = FakeDB()

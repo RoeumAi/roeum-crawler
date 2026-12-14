@@ -10,7 +10,7 @@ from scripts.adrule.history_import import missing_form_tables
 from scripts.core.annex_audit import (
     KINDS, PROJECTION, StoredDocument, absent_annexes, document_body, find_gaps, missing_count, repair_document, stored_documents,
 )
-from scripts.core.annex_units import data_form_references, is_blank_form, is_data_form_unit, stored_body, table_has_values
+from scripts.core.annex_units import data_form_references, has_fill_in, is_blank_form, is_data_form_unit, stored_body, table_has_values
 from scripts.core.database.change_detector import ArticleDiffBuilder
 from scripts.core.database.memory_db import MemoryDB
 from scripts.core.flows.refresh_current_status_flow import comparable_articles
@@ -85,6 +85,16 @@ class DataFormAnnexTest(unittest.TestCase):
                             ("| 광업 | 35 |", False)):
             self.assertEqual(is_blank_form(head + rows), blank, rows)
         self.assertFalse(is_blank_form("표 없는 글"))
+
+    def test_fill_in_words_are_standalone_tokens_within_a_line(self):
+        for text in ("고용노동부장관 귀하", "○○ 귀  중", "귀\u3000하", "접수 번호", "(서명 또는 인)", "서명 또는 날인",
+                     "신청인 ( 인 )", "20  년    월    일", "│귀하│"):
+            with self.subTest(text):
+                self.assertTrue(has_fill_in(text))
+        for text in ("직장에 복귀하는 근로자", "귀중품 보관", "귀하의 사업장", "원인 규명 후 복귀\n하역업", "요율 귀\n중장비",
+                     "서명 또는 인증", "접수번호를 부여", "(서명란 삭제)", "당해 년\n\n월\n\n일"):
+            with self.subTest(text):
+                self.assertFalse(has_fill_in(text))
 
     def test_heading_only_api_text_is_checked_on_file_text(self):
         record = _with_units(_form(title="사고 현황", text="[별지]\n사고 현황"))

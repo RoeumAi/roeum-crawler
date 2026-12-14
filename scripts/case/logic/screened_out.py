@@ -42,6 +42,16 @@ def load_ids(db=None) -> set:
         return set()
 
 
+def load_rejected_ids(db=None) -> set:
+    """사람이 '넣지 않음'(manual_verdict='out')으로 닫은 판례일련번호. 읽지 못하면 빈 집합(수집 단계가 사람 결정을 다시 확인한다)."""
+    try:
+        return {str(d["doc_id"]) for d in _coll(db).find({"manual_verdict": "out"}, {"doc_id": 1, "manual_verdict": 1})
+                if d.get("manual_verdict") == "out"}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("사람 결정(out) 기록 읽기 실패: %s", type(exc).__name__)
+        return set()
+
+
 def save(doc_id: str, url: str, keyword_hit: dict, verdict, db=None, now=None) -> bool:
     """제외 기록 한 건을 doc_id 기준으로 덮어쓴다. 실패하면 False."""
     try:

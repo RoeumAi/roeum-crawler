@@ -58,11 +58,113 @@ class BodyWordsRuleTest(unittest.TestCase):
 
     def test_review_record_says_review_and_carries_the_rules_version(self):
         rec = screening.screen("B", "근로자").record()
-        self.assertEqual((rec["verdict"], rec["rules_version"]), ("review", 2))
+        self.assertEqual((rec["verdict"], rec["rules_version"]), ("review", screening.RULES_VERSION))
         self.assertEqual(screening.screen("B", "없음").record()["verdict"], "out")
 
     def test_each_listed_word_counts(self):
         self.assertEqual(screening.count_labor_words(" ".join(screening.LABOR_WORDS)), len(screening.LABOR_WORDS))
+
+    def test_job_change_and_discipline_words_count(self):
+        for word in ("이직", "전직", "해고", "징계", "채용"):
+            self.assertEqual(screening.count_labor_words(word), 1, word)
+        self.assertEqual(screening.screen("B", "전직한 뒤 해고와 징계").status, screening.KEEP)
+        self.assertEqual(screening.screen("B", "채용 공고").status, screening.REVIEW)
+
+    def test_adopting_evidence_or_technology_is_not_hiring(self):
+        for text in ("원심이 그 채용 증거들을 종합하여", "그 채용증거에 의하여", "제1심이 채용한 증거들에 의하면",
+                     "원심이 채용하는 각 증거", "위 증거를 채용하여", "증인 갑의 증언은 믿기 어려워 채용하지 아니한다",
+                     "이에 반하는 진술은 선뜻 채용할 수 없고", "증거로 채용할 수 없다", "Direct 방식을 채용하였고",
+                     "Direct 방식이 채용되어", "제조 기술을 일부 채용하고"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+
+    def test_hiring_people_still_counts(self):
+        for text in ("직원으로 채용한 점", "연구원 10명을 채용하였다", "공무직 채용 면접", "원고를 채용하지 아니하였다",
+                     "인력 채용에 지원하였다", "채용 통지서", "기술 인력을 채용"):
+            self.assertEqual(screening.count_labor_words(text), 1, text)
+
+    def test_hiring_next_to_evidence_words_still_counts(self):
+        for text in ("원고의 진술은 채용 당시 약속과 다르다", "증인 채용담당자 갑의 증언", "믿지 아니한다. 채용 공고에 따르면",
+                     "믿기 어렵다. 채용한 직원"):
+            self.assertEqual(screening.count_labor_words(text), 1, text)
+
+    def test_combined_non_compete_clause_is_not_a_job_change(self):
+        for text in ("전직 및 경업금지 약정", "전직·경업금지 약정", "전직ㆍ경업 금지", "전직, 경업금지"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+
+    def test_the_word_inside_another_word_is_not_counted(self):
+        for text in ("피해고객에게", "피해고소인", "침해고의", "상해고의", "남해고속도로", "동해고령토광산", "장해고정판정",
+                     "버스운전직", "기전직", "안전직영반장", "보안전직", "본인이직접", "베이직"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+        for text in ("통상해고의", "피해고자의", "자동해고", "공동해고", "징계해고", "영업직 이직"):
+            self.assertGreaterEqual(screening.count_labor_words(text), 1, text)
+
+    def test_evidence_adoption_forms(self):
+        for text in ("원심이 채용한 갑 제1호증", "원심이 채용하고 있는 증거", "원심이 채용한 위 각 증거", "원심이 채용한 감정결과",
+                     "원심이 채용한 피의자신문조서", "원심이 채용한 증언", "채용한 제1심 증인", "채용한 1심증인", "채용한 아래의 증거",
+                     "피고의 주장은 채용할 수 없다", "진술은 믿기 어렵고 채용하지 아니한다"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+        for text in ("믿기 어렵고 채용한 직원", "진술은 채용한 직원"):
+            self.assertEqual(screening.count_labor_words(text), 1, text)
+
+    def test_hiring_that_looks_like_evidence_wording_still_counts(self):
+        for text in ("면접 결과 채용하지 아니하였다", "채용된 감정평가사", "채용한 검증된 인력", "채용한 갑 제약회사",
+                     "채용한 을 제조회사", "시험 결과로 채용한 직원", "추천 결과로 채용되었다"):
+            self.assertEqual(screening.count_labor_words(text), 1, text)
+        for text in ("채용한 감정결과를", "채용한 감정서에", "채용한 검증 결과", "감정 결과를 채용하여", "채용한 갑 제1호증"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+
+    def test_every_non_compete_wording_is_not_a_job_change(self):
+        for text in ("전직 또는 경업을 금지", "전직을 금지하는 약정", "전직·겸업금지", "전직제한약정"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+
+    def test_accepted_limit_hiring_a_person_called_a_witness_is_dropped(self):
+        # '증인을 채용한 것'은 사람을 고용했다는 증언일 수 있지만 증거 채택과 모양이 같아 세지 않는다.
+        self.assertEqual(screening.count_labor_words("증인을 채용한 것이다"), 0)
+
+    def test_former_officials_and_all_staff_are_not_a_job_change(self):
+        for text in ("전직 대통령", "전직 국회의원의", "전직 검찰공무원의 부탁", "전직원을 대상으로"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+        for text in ("경쟁회사로 전직한", "전직 시에는", "전직 직원"):
+            self.assertEqual(screening.count_labor_words(text), 1, text)
+
+    def test_the_search_keyword_itself_is_not_a_labor_word(self):
+        verdict = screening.screen("B", "【사건명】전직금지가처분 ... 전직금지 의무 전직")
+        self.assertEqual((verdict.status, verdict.score), (screening.REVIEW, 1))
+        self.assertEqual(screening.screen("B", "전직금지가처분 전직 금지약정 전직금지").status, screening.EXCLUDE)
+
+    def test_no_screened_search_keyword_scores_by_itself(self):
+        # 검색어 문구 안에 노동 단어가 있으면 그 검색어로 잡힌 판례는 거르기 점수를 공짜로 얻는다.
+        from scripts.case.logic import keywords
+        for (word, _), rule in keywords.SCREEN_RULES.items():
+            if rule == screening.RULE_B:
+                self.assertEqual(screening.count_labor_words(word), 0, word)
+
+    def test_staff_work_and_breach_of_trust_are_not_labor_words(self):
+        self.assertEqual(screening.count_labor_words("직원 근무 업무상배임 직원 근무"), 0)
+        self.assertEqual(screening.screen("B", "직원 근무 직원 근무").status, screening.EXCLUDE)
+
+    def test_breach_of_trust_sends_a_zero_score_to_review(self):
+        for text in ("업무상배임", "업무상 배임", "업무상\n배임", "업무상<br/>배임"):
+            v = screening.screen("B", f"피고인의 {text} 죄")
+            self.assertEqual((v.status, v.score, v.reason), (screening.REVIEW, 0, screening.REASON_BREACH_OF_TRUST), text)
+            self.assertEqual(v.record()["verdict"], "review")
+        self.assertEqual(screening.screen("B", "업무상횡령 배임").status, screening.EXCLUDE)
+
+    def test_breach_of_trust_does_not_change_a_scored_verdict(self):
+        few = screening.screen("B", "근로자 업무상배임 업무상배임 업무상배임")
+        self.assertEqual((few.status, few.score, few.reason), (screening.REVIEW, 1, screening.REASON_LABOR_WORDS_FEW))
+        many = screening.screen("B", "근로자 입사 퇴직 업무상배임")
+        self.assertEqual((many.status, many.score, many.reason), (screening.KEEP, 3, None))
+
+    def test_hiring_as_a_pretext_is_not_a_labor_word(self):
+        for text in ("직원채용을 가장하여 개인정보를 입수", "직원 채용을 가장한 전화",
+                     "직원채용과 관련하여 공소외 1의 학적을 조회하는 것처럼 작성한"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+
+    def test_hiring_disputes_near_the_pretext_wording_still_count(self):
+        for text in ("직원 채용을 가장 중요하게 여겼다", "직원채용과 관련하여 금품을 받았다", "직원채용과 관련하여 다투었다. 조회하는 것처럼",
+                     "공무직 채용 면접위원", "공무직 채용 면접응시자"):
+            self.assertEqual(screening.count_labor_words(text), 1, text)
 
     def test_threshold_is_a_setting(self):
         with patch.object(screening, "LABOR_WORDS_MIN_TOTAL", 5):
@@ -88,7 +190,7 @@ class VerdictRecordTest(unittest.TestCase):
     def test_record_carries_rule_score_threshold_and_reason(self):
         out = screening.screen("B", "없음").record()
         self.assertEqual(out, {"rule": "B", "score": 0, "threshold": 3, "reason": screening.REASON_LABOR_WORDS,
-                               "verdict": "out", "rules_version": 2})
+                               "verdict": "out", "rules_version": screening.RULES_VERSION})
         self.assertIsNone(screening.screen("B", "근로자 입사 퇴직").record()["reason"])
 
     def test_unknown_rule_is_an_error(self):
@@ -264,7 +366,7 @@ class ReviewSaveTest(unittest.TestCase):
         self.assertEqual(db["case"].docs, [])
         self.assertEqual((result["status"], result["action"]), ("success", "no_change"))
         (rec,) = db[screened_out.COLLECTION].docs
-        self.assertEqual((rec["verdict"], rec["score"], rec["rules_version"]), ("review", 1, 2))
+        self.assertEqual((rec["verdict"], rec["score"], rec["rules_version"]), ("review", 1, screening.RULES_VERSION))
 
     def test_several_alternatives_prefer_keep_over_review_over_exclude(self):
         from scripts.case.logic.scraper import screen_keyword_hit

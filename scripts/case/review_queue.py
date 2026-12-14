@@ -31,6 +31,8 @@ REVIEW = "review"
 MANUAL_SOURCE = prov.MANUAL_REVIEW_SOURCE
 ADDED = "in"  # 판정 값은 in(저장)·review(검토 대기)·out(제외) — 위원회 범위 기록(lawgokr_scope_checks)과 같은 이름
 DETAIL_URL = "https://www.law.go.kr/LSW/precInfoP.do?mode=0&precSeq={}"
+# scrape_and_save 가 '상세 페이지에 본문이 없다'고 돌려주는 실패. 이것만 다시 해도 같다고 보고 옛 점수로 대체한다.
+NO_BODY_ERRORS = ("No body parsed", "No chunks parsed")
 
 
 def is_review(rec: dict) -> bool:
@@ -165,7 +167,9 @@ async def rejudge(records: list, scrape, db=None, provider=provider_from_api, pa
                                 provider(rec["doc_id"])))
         if (res or {}).get("status") == "failed":
             out["failed"].append(rec["doc_id"])
-            if is_old_few(rec):
+            # 저장 실패·사람 결정 읽기 실패·네트워크 오류는 새 규칙으로 남길 건일 수 있어 기록을 그대로 두고 다음에 다시 한다.
+            # 옛 점수로 검토 대기에 올린 뒤 사람이 빼면 manual_verdict='out' 이라 영영 재판정되지 않는다.
+            if is_old_few(rec) and res.get("error") in NO_BODY_ERRORS:
                 moved = set_verdict(rec["doc_id"], REVIEW, db, reason=screening.REASON_LABOR_WORDS_FEW,
                                     rules_version=screening.A_RULES_VERSION)
                 out["fallback_review" if moved else "record_failed"].append(rec["doc_id"])

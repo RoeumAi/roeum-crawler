@@ -357,7 +357,7 @@ class RejudgeTest(unittest.TestCase):
                      rec("4", "B", 2, verdict="out", rules_version=2)])
 
         async def scrape(hit):
-            return {"status": "failed"}
+            return {"status": "failed", "error": "No body parsed"}
         out = asyncio.run(rq.rejudge([dict(r) for r in coll], scrape, db, provider=NO_PROVIDER))
         self.assertEqual((out["failed"], out["fallback_review"]), (["1", "2", "3", "4"], ["1"]))
         self.assertEqual((coll[0]["verdict"], coll[0]["rules_version"], coll[0]["reason"]),
@@ -365,6 +365,49 @@ class RejudgeTest(unittest.TestCase):
         self.assertEqual([r.get("verdict") for r in coll[1:]], [None, None, "out"])
         # 판을 낮게 둬서 다음 migrate 가 본문을 다시 읽는다.
         self.assertIn("1", [r["doc_id"] for r in rq.migration_plan(coll)["rejudge"]])
+
+    def rejudge_real(self, html, **patches):
+        """실제 scrape_and_save 로 판 1 B 2회 기록 하나를 재판정한다."""
+        from tests.test_case_screening import run
+        url = "https://www.law.go.kr/LSW/precInfoP.do?mode=0&precSeq=900"
+        db = FakeDB()
+        db[screened_out.COLLECTION].docs.append(rec("900", "B", 2, source_url=url))
+        before = dict(db[screened_out.COLLECTION].docs[0])
+
+        async def scrape(hit):
+            result, _ = await asyncio.to_thread(run, html, db=db, url=hit)
+            return result
+        out = asyncio.run(rq.rejudge([dict(before)], scrape, db, provider=NO_PROVIDER))
+        return out, before, db[screened_out.COLLECTION].docs[0]
+
+    def test_a_page_without_a_body_falls_back_to_the_stored_score(self):
+        from tests.test_case_screening import page
+        out, _, after = self.rejudge_real(page(body=""))
+        self.assertEqual((out["failed"], out["fallback_review"]), (["900"], ["900"]))
+        self.assertEqual(after["verdict"], "review")
+
+    def test_a_failed_save_leaves_the_record_for_the_next_migrate(self):
+        from unittest.mock import AsyncMock
+        from scripts.case.logic import scraper
+        from tests.test_case_screening import page, body
+        html = page(body=body("피고인 갑", extra="해고 " * 3 + "가" * 600))
+        with patch.object(scraper, "save_case_chunks_to_mongodb_async", AsyncMock(return_value=False)):
+            out, before, after = self.rejudge_real(html)
+        self.assertEqual((out["failed"], out["fallback_review"]), (["900"], []))
+        self.assertEqual(after, before)
+        self.assertEqual([r["doc_id"] for r in rq.migration_plan([after])["rejudge"]], ["900"])
+
+    def test_other_failures_do_not_fall_back(self):
+        for res in ({"status": "failed", "error": "manual verdict read failed"},
+                    {"status": "failed", "error": "ConnectionError: x"}, {"status": "failed"}):
+            db = FakeDB()
+            db[screened_out.COLLECTION].docs.append(rec("1", "B", 2))
+
+            async def scrape(hit, res=res):
+                return res
+            out = asyncio.run(rq.rejudge([rec("1", "B", 2)], scrape, db, provider=NO_PROVIDER))
+            self.assertEqual((out["failed"], out["fallback_review"]), (["1"], []))
+            self.assertNotIn("verdict", db[screened_out.COLLECTION].docs[0])
 
     def test_rejudge_uses_every_rule_from_the_keyword_column_and_requires_a_body(self):
         seen = []

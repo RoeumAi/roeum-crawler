@@ -21,8 +21,8 @@ import requests
 
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
 from scripts.core.annex_units import (
-    DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, has_fill_in, is_annex_unit, is_data_form_unit, is_deleted_title,
-    is_form_annex_number, stored_body,
+    DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, is_annex_unit, is_blank_form, is_data_form_unit,
+    is_deleted_title, is_form_annex_number,
 )
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
@@ -218,10 +218,9 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
         else:
             # 원본 파일이 없는 별표: Open API 가 준 글(선 그림 표)을 그대로 쓴다.
             content, status, source, blocks, failed_pages, quality = annex.text.strip(), "api_text", "", [], [], {}
-        # 자료 별지는 글이 있어야 넣는다. `별표내용` 이 없던 별지는 파일 글에서 처음 빈칸을 본다.
-        if is_form_annex_number(annex.article_number) and (
-                not content.strip() or (not annex.layout.strip() and has_fill_in(content))):
-            logger.warning("%s %s: 글이 없거나 작성 빈칸이 있는 별지라 넣지 않음", annex.article_number, annex.title)
+        # 자료 별지는 저장할 글로 한 번 더 본다(`별표내용` 이 없거나 제목뿐이면 여기서 처음 판정된다).
+        if is_form_annex_number(annex.article_number) and (not content.strip() or is_blank_form(content)):
+            logger.warning("%s %s: 글이 없거나 빈 서식인 별지라 넣지 않음", annex.article_number, annex.title)
             continue
         articles.append({
             "article_number": annex.article_number,

@@ -23,7 +23,7 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 from scripts.core.annex_audit import (  # noqa: E402
-    KINDS, absent_annexes, document_seq, repair_document, stored_documents,
+    KINDS, absent_annexes, document_body, document_seq, repair_document, stored_documents,
 )
 from scripts.core.annex_box_table import HELD, RESTORED, TableRestore, restore_broken_table  # noqa: E402
 from scripts.core.annex_restore import apply_restore, restored_rows  # noqa: E402
@@ -45,6 +45,7 @@ class DocumentPlan:
     record: Optional[dict] = None
     document: object = None
     error: str = ""
+    body: str = ""     # 저장 본문(자료 별지 판정)
 
     @property
     def empty(self) -> bool:
@@ -71,7 +72,8 @@ def plan_document(collection, kind, document, record: Optional[dict], only: str)
     if record is None:
         plan.error = "상세 API 조회 실패"
         return plan
-    annexes = kind.annexes(record, document.body)
+    plan.body = document_body(collection, kind, document.doc_id)
+    annexes = kind.annexes(record, plan.body)
     stored = document.annex_numbers
     if only in ("all", "missing"):
         plan.missing = [(a.article_number, a.file_name) for a in absent_annexes(annexes, stored)]
@@ -124,7 +126,7 @@ def run(db, collections: list, *, only: str = "all", doc_ids: Optional[set] = No
         kind = KINDS[name]
         collection = db[name]
         query = {"doc_id": {"$in": sorted(doc_ids)}} if doc_ids else {}
-        documents = sorted(stored_documents(collection, query, with_content=name == "adrule"), key=lambda d: str(d.doc_id))
+        documents = sorted(stored_documents(collection, query), key=lambda d: str(d.doc_id))
         repo = None
         for document in documents:
             totals["documents"] += 1
@@ -158,11 +160,11 @@ def run(db, collections: list, *, only: str = "all", doc_ids: Optional[set] = No
                     totals["failed"] += 1
                     out(f"  ! 표 복원 실패 {row['article_number']}: {type(e).__name__}: {e}")
             if plan.missing:
-                outcome = repair_document(repo, kind, plan.document, plan.record, extract=extract)
+                outcome = repair_document(repo, kind, plan.document, plan.record, extract=extract, body=plan.body)
                 totals["filled"] += len(outcome.filled)
                 totals["failed"] += len(outcome.failures)
                 if outcome.rejected:
-                    out(f"  ? 넣지 않음(글이 없거나 작성 빈칸이 있는 별지): {', '.join(outcome.rejected)}")
+                    out(f"  ? 넣지 않음(글이 없거나 빈 서식인 별지): {', '.join(outcome.rejected)}")
                 if outcome.unmatched:
                     out("  ! 번호 불일치: 상세 응답에는 빠진 별표가 없음")
                 for reason, detail in outcome.failures:

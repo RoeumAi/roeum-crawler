@@ -196,11 +196,6 @@ class StoredDocument:
         return {str(r["article_number"]) for r in self.rows if str(r.get("article_number") or "").startswith("별표")}
 
     @property
-    def body(self) -> str:
-        """저장 본문. content 를 함께 읽었을 때만 있다(행정규칙)."""
-        return stored_body(self.rows)
-
-    @property
     def template(self) -> dict:
         """공통 칸을 가져올 행. 조문 행을 먼저 고른다(별표 행은 파일마다 다른 칸이 있다)."""
         articles = [r for r in self.rows if not (r.get("metadata") or {}).get("is_annex")]
@@ -212,14 +207,22 @@ PROJECTION = {"_id": 0, "doc_id": 1, "article_number": 1, "title": 1, "sub_title
                                                   "search_only")}}
 
 
-def stored_documents(collection, query: dict, with_content: bool = False) -> list[StoredDocument]:
-    """with_content 는 행정규칙에만 준다(별지 참조를 저장 본문으로 판단한다)."""
+def stored_documents(collection, query: dict) -> list[StoredDocument]:
     documents: dict[str, StoredDocument] = {}
     for row in collection.find({"metadata.is_active": True, "metadata.search_only": {"$ne": True}, **query},
-                               {**PROJECTION, "content": 1} if with_content else PROJECTION):
+                               PROJECTION):
         key = str(row["doc_id"])
         documents.setdefault(key, StoredDocument(row["doc_id"])).rows.append(row)
     return list(documents.values())
+
+
+def document_body(collection, kind: Kind, doc_id) -> str:
+    """자료 별지 판정에 쓰는 저장 본문. 수동 도구가 문서마다 필요할 때 읽는다(일일 대조는 별지를 다루지 않는다)."""
+    if kind.collection != "adrule":
+        return ""
+    return stored_body(collection.find({"doc_id": doc_id, "metadata.is_active": True,
+                                        "metadata.search_only": {"$ne": True}},
+                                       {"_id": 0, "article_number": 1, "content": 1}))
 
 
 def annex_row(kind: Kind, document: StoredDocument, article: dict, index: int, total: int, record: dict) -> dict:
@@ -297,14 +300,16 @@ def last_article_index(rows: list) -> int:
 
 def repair_document(repo, kind: Kind, document: StoredDocument, record: Optional[dict],
                     extract: Optional[Callable] = None,
-                    should_stop: Callable[[], bool] = lambda: False) -> RepairResult:
+                    should_stop: Callable[[], bool] = lambda: False, body: str = "") -> RepairResult:
     """상세 응답에 있고 저장 행에 없는 별표만 받아 넣는다. 조문 행·기존 별표 행의 본문은 건드리지 않는다.
-    should_stop 은 별표마다 시작 전에 묻고, True 면 남은 별표를 deferred 로 돌려준다."""
+    should_stop 은 별표마다 시작 전에 묻고, True 면 남은 별표를 deferred 로 돌려준다.
+    body(저장 본문)를 주면 자료 별지도 채운다. 일일 대조는 주지 않는다 — 새 고시는 저장 경로가 넣고, 받아 보고서야
+    서식으로 드러나는 별지를 날마다 다시 받지 않는다. 이미 저장된 고시는 수동 fix:annex 가 채운다."""
     result = RepairResult()
     if record is None:
         result.failures.append((LAWGOKR_API_ERROR, "별표 목록 조회 실패(상세 API)"))
         return result
-    absent = absent_annexes(kind.annexes(record, document.body), document.annex_numbers)
+    absent = absent_annexes(kind.annexes(record, body), document.annex_numbers)
     if not absent:
         result.unmatched = True
         return result
@@ -430,7 +435,7 @@ def find_gaps(kind: Kind, documents: list, upcoming_ids: set, listed: Optional[d
             if record is None:
                 unreadable.append(document.doc_id)
                 continue
-            count = len(absent_annexes(kind.annexes(record, document.body), document.annex_numbers))
+            count = len(absent_annexes(kind.annexes(record, ""), document.annex_numbers))
         else:
             record = None
             if listed is None:
@@ -568,7 +573,7 @@ def fill_phase(repo, kind: Kind, gaps: list, titles: dict, fetch: Callable, extr
             url = (document.template.get("metadata") or {}).get("source_url") or ""
             record = gap.record or fetch(kind.record_target, document_seq(url, kind))
             if record is not None:
-                count = len(absent_annexes(kind.annexes(record, document.body), document.annex_numbers))
+                count = len(absent_annexes(kind.annexes(record, ""), document.annex_numbers))
             result = repair_document(repo, kind, document, record, extract=extract, should_stop=out_of_time)
         except Exception as e:  # noqa: BLE001 - 문서 하나의 실패가 나머지 대조를 막지 않게
             logger.error(f"별표 채우기 오류: {document.doc_id}: {type(e).__name__}: {e}")
@@ -638,8 +643,7 @@ def audit_skipped(collection_name: str, items: list, *, db=None, fetch: Optional
     out_of_time = make_out_of_time(clock, clock() + time_limit_seconds, stop_at)
 
     collection = db[kind.collection]
-    documents = stored_documents(collection, {"metadata.source_url": {"$in": list(by_url)}},
-                                 with_content=kind.collection == "adrule")
+    documents = stored_documents(collection, {"metadata.source_url": {"$in": list(by_url)}})
     if not documents:
         return []
     upcoming = {str(d.doc_id) for d in documents

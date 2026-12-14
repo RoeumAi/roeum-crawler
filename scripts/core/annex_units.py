@@ -79,8 +79,60 @@ def is_form_annex_number(article_number) -> bool:
     return str(article_number or "").startswith(FORM_ANNEX_PREFIX)
 
 
-def has_fill_in(text: str) -> bool:
-    return bool(_FILL_IN.search(str(text or "")))
+_BOX = re.compile(r"[\u2500-\u257F]")
+_BOX_RULE = re.compile(r"^[\u2500-\u257F]+$")               # 칸 글 없이 선만 있는 가로줄(행의 경계)
+_BOX_CELL = re.compile(r"[│┃|├┤┣┫┠┨]")
+_MD_SEPARATOR = re.compile(r"^\|(?:\s*:?-+:?\s*\|)+$")
+_SERIAL = re.compile(r"^(?:\d{1,3}\.?|…|⋮|:)$")              # 빈 서식 첫 칸의 연번
+
+
+def _filled(cells: list) -> bool:
+    """행에 값이 있는가. 첫 칸의 연번만 있는 행은 비어 있다."""
+    values = [_BOX.sub("", c).replace("<br>", "").strip() for c in cells]
+    if values and _SERIAL.match(values[0]):
+        values = values[1:]
+    return any(values)
+
+
+def _box_data(lines: list) -> Optional[bool]:
+    """선 그림 표의 머리 구간 뒤에 값이 있는가. 가로줄로 나뉜 구간이 둘 이상이 아니면 판단하지 않는다(None)."""
+    segments, rows = [], []
+    for line in lines + ["─"]:
+        if _BOX_RULE.match(line):
+            if rows:
+                segments.append(rows)
+            rows = []
+        elif _BOX.search(line) and _BOX_CELL.search(line):
+            cells = _BOX_CELL.split(line)
+            if not cells[0].strip():  # 바깥 테두리
+                cells = cells[1:]
+            rows.append(cells)
+    if len(segments) < 2:
+        return None
+    return any(_filled(cells) for segment in segments[1:] for cells in segment)
+
+
+def _markdown_data(lines: list) -> Optional[bool]:
+    """Markdown 표들의 구분 줄 뒤에 값이 있는가. 표가 없으면 None."""
+    found, in_data, data = False, False, False
+    for line in lines:
+        if not line.startswith("|"):
+            in_data = False
+        elif _MD_SEPARATOR.match(line):
+            found = in_data = True
+        elif in_data:
+            data = data or _filled(line.strip("|").split("|"))
+    return data if found else None
+
+
+def is_blank_form(text: str) -> bool:
+    """작성용 빈 서식의 글인가: 작성자 빈칸(서명·귀하 등)이 있거나, 표는 있는데 데이터 칸이 모두 비었다."""
+    text = str(text or "")
+    if _FILL_IN.search(text):
+        return True
+    lines = [line.strip() for line in text.splitlines()]
+    results = [r for r in (_box_data(lines), _markdown_data(lines)) if r is not None]
+    return bool(results) and not any(results)
 
 
 def stored_body(rows) -> str:
@@ -98,7 +150,7 @@ def data_form_references(body: str) -> set[str]:
 
 def is_data_form_unit(unit: dict, body: str, form_count: int) -> bool:
     """`별지` 단위가 빈 서식이 아니라 본문 자료(요율표 등)인가: 저장 본문이 그 별지로 내용을 넘기고, 제목이 서식·삭제가
-    아니며, `별표내용` 에 작성자 빈칸이 없다(`별표내용` 이 비면 저장 전에 파일 글로 다시 본다). form_count 는 같은 문서의
+    아니며, `별표내용` 이 빈 서식(`is_blank_form`)이 아니다(저장 전에 파일 글로 다시 본다). form_count 는 같은 문서의
     삭제되지 않은 별지 단위 수다."""
     if str(unit.get("별표구분") or "").strip() != "별지":
         return False
@@ -112,7 +164,7 @@ def is_data_form_unit(unit: dict, body: str, form_count: int) -> bool:
         return False
     content = unit.get("별표내용")
     lines = content if isinstance(content, list) else [content]
-    return not has_fill_in("\n".join(
+    return not is_blank_form("\n".join(
         str(line) for part in lines for line in (part if isinstance(part, list) else [part]) if line))
 
 

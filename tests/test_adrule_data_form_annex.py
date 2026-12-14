@@ -7,8 +7,11 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from scripts.adrule.history_import import missing_form_tables
-from scripts.core.annex_audit import absent_annexes, missing_count
-from scripts.core.annex_units import data_form_references, is_data_form_unit, stored_body
+from scripts.core.annex_audit import (
+    KINDS, PROJECTION, StoredDocument, absent_annexes, document_body, find_gaps, missing_count, repair_document, stored_documents,
+)
+from scripts.core.annex_units import data_form_references, is_blank_form, is_data_form_unit, stored_body
+from scripts.core.database.memory_db import MemoryDB
 from scripts.core.lawgokr_annex import adrule_annexes, annex_articles, collect_annex_articles, law_annexes
 
 RECORDS = json.loads((Path(__file__).parent / "fixtures" / "adrule_form_annexes.json").read_text(encoding="utf-8"))
@@ -58,6 +61,31 @@ class DataFormAnnexTest(unittest.TestCase):
         record = copy.deepcopy(RECORDS["rate_2026"])
         _unit(record)["별표내용"] = [["[별지]", "신청인                    (서명 또는 인)"]]
         self.assertFalse(is_data_form_unit(_unit(record), _body(record), 1))
+
+    def test_table_with_no_values_is_a_blank_form(self):
+        # 리뷰 재현: 빈 보고 표(연번·사업장명 머리 칸만 있고 값 없음). 본문이 "별지와 같다"여도 자료가 아니다.
+        unit = _unit(RECORDS["accident_form"])
+        self.assertTrue(is_blank_form("\n".join(unit["별표내용"][0])))
+        self.assertFalse(is_data_form_unit(unit, "사고 현황은 별지와 같다.", 1))
+        self.assertEqual(_annexes(RECORDS["accident_form"], "사고 현황은 별지와 같다."), [])
+
+    def test_rate_table_stays_data(self):
+        unit = _unit(RECORDS["rate_2026"])
+        self.assertFalse(is_blank_form("\n".join(unit["별표내용"][0])))
+        self.assertTrue(is_data_form_unit(unit, _body(RECORDS["rate_2026"]), 1))
+
+    def test_blank_and_filled_markdown_tables(self):
+        head = "| 연번 | 사업장명 |\n| --- | --- |\n"
+        for rows, blank in (("", True), ("|  |  |", True), ("| 1 |  |\n| 2 |  |", True), ("| 1 | 가나상사 |", False),
+                            ("| 광업 | 35 |", False)):
+            self.assertEqual(is_blank_form(head + rows), blank, rows)
+        self.assertFalse(is_blank_form("표 없는 글"))
+
+    def test_heading_only_api_text_is_checked_on_file_text(self):
+        record = _with_units(_form(text="[별지]\n사고 현황"))
+        blank = "| 연번 | 사업장명 |\n| --- | --- |\n|  |  |"
+        with patch("scripts.core.lawgokr_annex.requests.get"):
+            self.assertEqual(annex_articles(_annexes(record), extract=_parsed(blank)), [])
 
     def test_form_or_deleted_title_is_excluded(self):
         for title in ("지급 신청서", "현황 통보 서식", "삭제 <2025. 1. 1.>"):
@@ -135,6 +163,29 @@ class DataFormAnnexTest(unittest.TestCase):
         self.assertEqual([a.article_number for a in absent_annexes(found, {"별표"})], ["별표-별지"])
         self.assertEqual(absent_annexes(found, {"별표", "별표-별지"}), [])
         self.assertEqual(missing_count(Counter({"별표": 1}), {"별표-별지"}), 1)
+
+    def test_daily_audit_does_not_fetch_form_rows(self):
+        record = _with_units(_form(text=""))
+        stored = StoredDocument("d", [{"article_number": "1", "metadata": {"source_url": "https://x?admRulSeq=d"}}])
+        gaps, _, _ = find_gaps(KINDS["adrule"], [stored], {"d"}, None, lambda *a: record)
+        self.assertEqual(gaps, [])
+        self.assertTrue(repair_document(Mock(), KINDS["adrule"], stored, record).unmatched)
+
+    def test_manual_fill_reads_body_on_demand_and_reports_rejected(self):
+        db = MemoryDB()
+        db["adrule"].insert_many([{"_id": 1, "doc_id": "d", "article_number": "1", "content": "요율은 별지와 같다.",
+                                   "metadata": {"is_active": True}}])
+        (stored,) = stored_documents(db["adrule"], {})
+        self.assertNotIn("content", PROJECTION)  # 일일 대조는 본문을 읽지 않는다
+        body = document_body(db["adrule"], KINDS["adrule"], "d")
+        self.assertEqual(body, "요율은 별지와 같다.")
+        repo = Mock()
+        blank = "| 연번 | 사업장명 |\n| --- | --- |\n|  |  |"
+        with patch("scripts.core.lawgokr_annex.requests.get"):
+            result = repair_document(repo, KINDS["adrule"], stored, _with_units(_form(text="")),
+                                     extract=_parsed(blank), body=body)
+        self.assertEqual((result.rejected, result.filled, result.failures), (["별표-별지"], [], []))
+        repo.upsert_with_change_detection.assert_not_called()
 
     def test_history_import_finds_the_table_by_row_number(self):
         rows = [{"article_number": "1", "content": "요율은 별지 제1호의2와 같다."}]

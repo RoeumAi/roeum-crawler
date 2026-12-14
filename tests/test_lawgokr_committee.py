@@ -104,6 +104,7 @@ class ParseTest(unittest.TestCase):
             ((seoul, "20○○부해○○○", ""), (seoul, "20○○부해○○○")),
             ((seoul, "2024buhaooo", ""), (seoul, "2024buhaooo")),
             ((seoul, "중앙행정심판위원회", ""), (seoul, "")),
+            (("2024BUHAOOO", "심판1과", seoul), (seoul, "2024BUHAOOO")),
         ]
         for given, expected in cases:
             with self.subTest(given=given):

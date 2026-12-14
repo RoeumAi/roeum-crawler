@@ -222,14 +222,13 @@ _NLRC_CASE_NUMBER = re.compile(r"(?:[가-힣]{1,4}\s*)?(?:19|20)\d{2}\s*[가-힣
 def nlrc_committee_and_number(department: str, number: str, organization: str = "") -> tuple:
     """노동위원회 (위원회 이름, 가려진 사건번호). 원본이 담당부서와 사건번호를 바꿔 주는 결정이 있어, 칸 이름이 아니라
     값을 보고 고른다. 위원회 이름은 담당부서→사건번호→기관명 순서의 첫 '…노동위원회'('노동위원회'뿐인 값은 어느 위원회인지
-    알 수 없어 뺀다). 사건번호는 사건번호 칸이 위원회 이름이 아니면 꼴을 따지지 않고 그대로, 위원회 이름이면 담당부서의
-    사건번호 꼴 값이다. 없으면 빈 문자열이다. 수집기와 정비 도구가 같이 쓴다."""
+    알 수 없어 뺀다). 사건번호는 사건번호 칸이 위원회 이름이 아니면 꼴을 따지지 않고 그대로다. 다만 담당부서만 사건번호
+    꼴이거나 사건번호 칸이 위원회 이름이면 담당부서의 사건번호 꼴 값이다. 없으면 빈 문자열이다. 수집기와 정비 도구가 같이 쓴다."""
     committee = next((v for v in (department, number, organization)
                       if v.endswith("노동위원회") and v != "노동위원회"), "")
-    if number and not number.endswith("위원회"):
-        masked = number
-    else:
-        masked = department if _NLRC_CASE_NUMBER.match(department) else ""
+    kept = "" if number.endswith("위원회") else number
+    swapped = _NLRC_CASE_NUMBER.match(department) and not _NLRC_CASE_NUMBER.match(kept)
+    masked = department if swapped else kept
     return committee, masked
 
 

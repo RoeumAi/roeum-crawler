@@ -11,20 +11,24 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional
 
-from scripts.core.relations import citation_text, doc, fetch, hierarchy, keys
+from scripts.core import law_former_titles
+from scripts.core.relations import citation_text, doc, hierarchy, keys
 from scripts.core.relations.store import RelationStore
 from scripts.core.relations.sync import build_resolver, load_owners
+from scripts.core.relations.sync_plan import HOLD_RATIO
 
 logger = logging.getLogger(__name__)
 
 KIND = "case_citation"
 CASE_COLLECTIONS = ("case", "constitutional_decc")
 STATUTE, PRECEDENT = "참조조문", "참조판례"
-ROW_FILTER = {"doc_type": {"$in": [STATUTE, PRECEDENT]}, "metadata.is_active": True,
+# 판례 저장기와 같게: is_active 칸이 없는 옛 행도 현행이다.
+ROW_FILTER = {"doc_type": {"$in": [STATUTE, PRECEDENT]}, "metadata.is_active": {"$ne": False},
               "metadata.search_only": {"$ne": True}}
 PROJECTION = {"doc_id": 1, "doc_type": 1, "content": 1, "content_hash": 1, "sub_title": 1, "article_number": 1,
               "metadata.effective": 1}
 _BATCH = 500
+_MASS_DELETE = 10  # 한 번에 이보다 많이, 저장 문서의 절반 넘게 지우게 되면 --force 를 요구한다
 
 
 @dataclass
@@ -41,10 +45,18 @@ class CaseSummary:
                 "bytes": self.bytes}
 
 
-def source_hash(rows: List[dict]) -> str:
-    """두 섹션의 `content_hash` 를 이은 해시. 저장 순서와 무관하다."""
-    parts = sorted(f"{r.get('doc_type')}:{r.get('content_hash') or r.get('content')}" for r in rows)
+def _sha(parts) -> str:
     return "sha256:" + hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def _effective(row: dict) -> str:
+    return str((row.get("metadata") or {}).get("effective") or "")
+
+
+def source_hash(rows: List[dict]) -> str:
+    """판례 쪽 입력(두 섹션 `content_hash`·부제·선고일)의 해시. 저장 순서와 무관하다."""
+    return _sha(sorted(f"{r.get('doc_type')}:{r.get('content_hash') or r.get('content')}:{r.get('sub_title')}:"
+                       f"{_effective(r)}" for r in rows))
 
 
 @dataclass(frozen=True)
@@ -53,10 +65,21 @@ class LawHistory:
     enacted: Optional[str] = None                             # 이 법령ID 의 첫 시행일
 
 
-def law_history(rows) -> LawHistory:
+def law_history(rows, today: Optional[str] = None) -> LawHistory:
     days = sorted(str(r.get("시행일자")) for r in rows if len(str(r.get("시행일자") or "")) == 8)
     first = f"{days[0][:4]}-{days[0][4:6]}-{days[0][6:]}" if days else None
-    return LawHistory(hierarchy.full_revision_dates(rows), first)
+    # 시행 예정 전부개정은 아직 조 번호를 바꾸지 않았다.
+    today = today or doc.now_iso()[:10]
+    return LawHistory([d for d in hierarchy.full_revision_dates(rows) if d <= today], first)
+
+
+def history_digest(law_ids: Iterable[str], history: Callable[[str], LawHistory]) -> str:
+    """이 문서를 만들 때 본 법들의 전부개정 시행일·제정일. 연혁이 바뀌면 다시 계산한다."""
+    found = []
+    for law_id in sorted(set(law_ids)):
+        one = history(law_id)
+        found.append(f"{law_id}:{','.join(one.full_revisions)}:{one.enacted}")
+    return _sha(found)
 
 
 def statute_edges(text: str, resolve: Callable[[str], Optional[str]], decided_at: Optional[str],
@@ -81,6 +104,8 @@ def statute_edges(text: str, resolve: Callable[[str], Optional[str]], decided_at
             to["law_id"] = law_id
         edge = {"type": "법령", "to": to, "old_law": ref["old_law"], "text": ref["text"],
                 "pre_full_revision": bool(dates and decided_at and decided_at < dates[-1])}
+        if ref["version_note"]:
+            edge["version_note"] = ref["version_note"][:200]
         if ref["current_text"]:
             edge["current_text"] = ref["current_text"][:200]
         edges.append(edge)
@@ -88,8 +113,10 @@ def statute_edges(text: str, resolve: Callable[[str], Optional[str]], decided_at
 
 
 def precedent_edges(text: str, own_key: Optional[str]) -> List[dict]:
-    return [{"type": "판례", "to": {"key": ref["key"]}, "text": ref["text"][:200]}
-            for ref in citation_text.parse_case_refs(text) if ref["key"] != own_key]
+    """법원을 알 수 없는 번호는 키를 만들지 않고 unparsed 로 남긴다."""
+    return [{"type": "판례", "to": {"key": ref["key"]}, "text": ref["text"][:200]} if ref["key"]
+            else {"type": "unparsed", "text": ref["text"][:200]}
+            for ref in citation_text.parse_case_refs(text) if ref["key"] is None or ref["key"] != own_key]
 
 
 def _unique(edges: List[dict]) -> List[dict]:
@@ -108,12 +135,17 @@ def build_case_doc(collection: str, doc_id, rows: List[dict], resolve, history, 
     """한 판례의 섹션 행 → 관계 문서. 간선이 없으면 None."""
     subtitle = next((r.get("sub_title") for r in rows if r.get("sub_title")), "")
     case_key, decided = citation_text.parse_subtitle(subtitle)
-    effective = next(((r.get("metadata") or {}).get("effective") for r in rows), None)
-    decided_at = str(effective) if effective else decided
+    decided_at = next((e for e in map(_effective, rows) if e), None) or decided
+    consulted: set = set()
+
+    def seen(law_id: str) -> LawHistory:
+        consulted.add(law_id)
+        return history(law_id)
+
     edges: List[dict] = []
     for row in sorted(rows, key=lambda r: (str(r.get("doc_type")), str(r.get("article_number")))):
         if row.get("doc_type") == STATUTE:
-            edges += statute_edges(row.get("content") or "", resolve, decided_at, history, is_official)
+            edges += statute_edges(row.get("content") or "", resolve, decided_at, seen, is_official)
         else:
             edges += precedent_edges(row.get("content") or "", case_key)
     edges = _unique(edges)
@@ -121,18 +153,37 @@ def build_case_doc(collection: str, doc_id, rows: List[dict], resolve, history, 
         return None
     owner = {"key": f"doc:{collection}:{doc_id}", "collection": collection, "doc_id": str(doc_id),
              "case_key": case_key, "decided_at": decided_at}
-    source = {"type": "parsed", "hash": source_hash(rows), "resolver_version": resolver_version}
+    source = {"type": "parsed", "hash": source_hash(rows), "resolver_version": resolver_version,
+              "citation_parser": citation_text.CITATION_PARSER_VERSION, "laws": sorted(consulted),
+              "history_hash": history_digest(consulted, history)}
     unresolved = sum(1 for e in edges if e["type"] == "unparsed"
                      or str((e.get("to") or {}).get("key", "")).startswith("lawname:"))
     return doc.build_doc(KIND, owner, source, edges, unresolved=unresolved, now=now)
 
 
-def is_current(existing: Optional[dict], rows: List[dict], resolver_version: str) -> bool:
+def is_current(existing: Optional[dict], rows: List[dict], resolver_version: str, history) -> bool:
     if not existing:
         return False
     source = existing.get("source") or {}
-    return (existing.get("parser_version") == doc.PARSER_VERSION and source.get("hash") == source_hash(rows)
-            and source.get("resolver_version") == resolver_version)
+    return (existing.get("parser_version") == doc.PARSER_VERSION
+            and source.get("citation_parser") == citation_text.CITATION_PARSER_VERSION
+            and source.get("hash") == source_hash(rows) and source.get("resolver_version") == resolver_version
+            and source.get("history_hash") == history_digest(source.get("laws") or [], history))
+
+
+def stored_owners(store: RelationStore, collection: str) -> Dict[str, str]:
+    """{판례 doc_id: 관계 문서 `_id`}."""
+    found = store.collection.find({"kind": KIND, "owner.collection": collection}, {"owner.doc_id": 1})
+    return {str((d.get("owner") or {}).get("doc_id")): d["_id"] for d in found}
+
+
+def stale_case_documents(database, store: RelationStore) -> List[str]:
+    """판례가 비활성·삭제되었거나 참조조문·참조판례가 없어진 관계 문서 `_id`."""
+    stale = []
+    for name in CASE_COLLECTIONS:
+        live = {str(d) for d in database[name].distinct("doc_id", ROW_FILTER)}
+        stale += [found for owner, found in sorted(stored_owners(store, name).items()) if owner not in live]
+    return stale
 
 
 def _batches(collection, doc_ids: list) -> Iterable[tuple]:
@@ -160,7 +211,7 @@ def run_case_sync(database, *, apply: bool, owner_ids: Optional[List[str]] = Non
         if law_id not in cache:
             sleep(pause_seconds)
             try:
-                cache[law_id] = law_history(fetch.fetch_history(law_id, get))
+                cache[law_id] = law_history(law_former_titles.fetch_history(law_id, get))
             except Exception as exc:  # noqa: BLE001 - 그 법을 인용한 판례만 건너뛴다
                 logger.warning("연혁 조회 실패 법령ID %s: %s", law_id, type(exc).__name__)
                 cache[law_id] = None
@@ -170,41 +221,60 @@ def run_case_sync(database, *, apply: bool, owner_ids: Optional[List[str]] = Non
 
     for name in CASE_COLLECTIONS:
         collection = database[name]
-        doc_ids = sorted(collection.distinct("doc_id", ROW_FILTER), key=str)
-        if owner_ids:
-            wanted = set(map(str, owner_ids))
-            doc_ids = [d for d in doc_ids if str(d) in wanted]
+        live = sorted(collection.distinct("doc_id", ROW_FILTER), key=str)
+        stored = stored_owners(store, name)
+        wanted = set(map(str, owner_ids)) if owner_ids else None
+        doc_ids = [d for d in live if wanted is None or str(d) in wanted]
+        gone = [found for owner, found in sorted(stored.items())
+                if owner not in set(map(str, live)) and (wanted is None or owner in wanted)]
         for doc_id, rows in _batches(collection, doc_ids):
             summary.counts["documents"] += 1
             existing = store.get(doc.doc_id(KIND, f"doc:{name}:{doc_id}"))
-            if not force and is_current(existing, rows, version):
-                summary.counts["unchanged"] += 1
-                continue
             try:
+                if not force and is_current(existing, rows, version, history):
+                    summary.counts["unchanged"] += 1
+                    continue
                 new_doc = build_case_doc(name, doc_id, rows, resolver.resolve, history, is_official, version)
                 if new_doc is None:
                     summary.counts["no_edges"] += 1
+                    if existing:
+                        gone.append(existing["_id"])
                     continue
-                decision = store.write(new_doc, existing, apply=apply, force=force, hold_removals=False)
+                _save(store, new_doc, existing, name, summary, apply=apply, force=force)
             except Exception as exc:  # noqa: BLE001 - 그 판례만 건너뛰고 옛 문서를 유지한다
                 logger.warning("판례 인용 계산 실패 %s %s: %s", name, doc_id, type(exc).__name__)
                 summary.failed_targets.append(f"{name}:{doc_id}")
-                continue
-            if decision.verdict == "held":
-                summary.held_targets.append(new_doc["_id"])
-                continue
-            if decision.verdict == "unchanged":
-                summary.counts["unchanged"] += 1
-                continue
-            summary.counts["updated"] += 1
-            summary.counts[f"docs_{name}"] += 1
-            for edge in new_doc["edges"]:
-                summary.counts[f"edges_{edge['type']}"] += 1
-                if edge.get("pre_full_revision"):
-                    summary.counts["pre_full_revision"] += 1
-                key = str((edge.get("to") or {}).get("key", ""))
-                if key.startswith("lawname:"):
-                    summary.lawnames[edge["to"]["name"]] += 1
-            summary.bytes += len(json.dumps(new_doc, ensure_ascii=False).encode("utf-8"))
-            summary.previews.append(new_doc)
+        if not force and len(gone) > max(_MASS_DELETE, len(stored) * HOLD_RATIO):
+            logger.warning("%s 관계 문서 %d/%d개를 지우게 되어 보류(--force)", name, len(gone), len(stored))
+            summary.held_targets += gone
+        elif gone:
+            summary.counts["removed"] += len(gone)
+            if apply:
+                store.delete(gone)
     return summary
+
+
+def _save(store: RelationStore, new_doc: dict, existing: Optional[dict], name: str, summary: CaseSummary, *,
+          apply: bool, force: bool) -> None:
+    """간선이 같으면 `updated_at` 은 두고 source(해시·이름 집합·연혁)만 새로 남긴다. 급감은 보류."""
+    same = bool(existing) and existing.get("edges_hash") == new_doc["edges_hash"] \
+        and existing.get("owner") == new_doc["owner"]
+    if same:
+        summary.counts["refreshed"] += 1
+        new_doc = {**new_doc, "updated_at": existing.get("updated_at")}
+    elif existing and not force and new_doc["counts"]["edges"] < (existing.get("counts") or {}).get("edges", 0) * HOLD_RATIO:
+        summary.held_targets.append(new_doc["_id"])
+        return
+    else:
+        summary.counts["updated"] += 1
+        summary.counts[f"docs_{name}"] += 1
+        for edge in new_doc["edges"]:
+            summary.counts[f"edges_{edge['type']}"] += 1
+            if edge.get("pre_full_revision"):
+                summary.counts["pre_full_revision"] += 1
+            if str((edge.get("to") or {}).get("key", "")).startswith("lawname:"):
+                summary.lawnames[edge["to"]["name"]] += 1
+        summary.bytes += len(json.dumps(new_doc, ensure_ascii=False).encode("utf-8"))
+        summary.previews.append(new_doc)
+    if apply:
+        store.collection.replace_one({"_id": new_doc["_id"]}, new_doc, upsert=True)

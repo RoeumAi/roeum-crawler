@@ -55,9 +55,13 @@ def _rows(statute="근로기준법 제30조", precedent="대법원 1993. 2. 9. �
             {**base, "doc_type": "참조판례", "content": precedent, "content_hash": "b"}]
 
 
+def _history(dates=("2007-04-11",)):
+    found = case_citation.LawHistory(list(dates), "1997-03-13")
+    return lambda _id: found
+
+
 def _build(rows, law_id="001872", dates=("2007-04-11",), official=True):
-    history = case_citation.LawHistory(list(dates), "1997-03-13")
-    return case_citation.build_case_doc("case", "1", rows, lambda name: law_id, lambda _id: history,
+    return case_citation.build_case_doc("case", "1", rows, lambda name: law_id, _history(dates),
                                         lambda _id, _name: official, "v1")
 
 
@@ -98,16 +102,21 @@ def test_law_history_reads_enactment_and_full_revisions():
 
 def test_document_is_current_until_text_or_names_change():
     built = _build(_rows())
-    assert case_citation.is_current(built, _rows(), "v1")
-    assert not case_citation.is_current(built, _rows(), "v2")
+    assert case_citation.is_current(built, _rows(), "v1", _history())
+    assert not case_citation.is_current(built, _rows(), "v2", _history())
     changed = _rows()
     changed[0]["content_hash"] = "c"
-    assert not case_citation.is_current(built, changed, "v1")
+    assert not case_citation.is_current(built, changed, "v1", _history())
+    for key, value in (("sub_title", "대법원 1996. 6. 29. 선고 96도1051 판결"), ("metadata", {"effective": "2008-01-01"})):
+        assert not case_citation.is_current(built, [{**r, key: value} for r in _rows()], "v1", _history())
+    assert not case_citation.is_current(built, _rows(), "v1", _history(("2007-04-11", "2020-01-01")))
+    old_parser = {**built, "source": {**built["source"], "citation_parser": 1}}
+    assert not case_citation.is_current(old_parser, _rows(), "v1", _history())
 
 
 class _Collection:
     def __init__(self, rows=()):
-        self.rows, self.writes = list(rows), []
+        self.rows, self.writes, self.saved = list(rows), [], {}
 
     def distinct(self, key, query):
         return sorted({r[key] for r in self.rows})
@@ -115,13 +124,19 @@ class _Collection:
     def find(self, query, projection=None):
         if "doc_id" in query:
             return [r for r in self.rows if r["doc_id"] in query["doc_id"]["$in"]]
+        if query.get("kind"):
+            return [d for d in self.saved.values() if d["owner"]["collection"] == query["owner.collection"]]
         return []
 
     def find_one(self, query):
-        return None
+        return self.saved.get(query["_id"])
 
-    def replace_one(self, *args, **kwargs):
-        self.writes.append(args)
+    def replace_one(self, query, document, upsert=False):
+        self.writes.append(document)
+        self.saved[query["_id"]] = document
+
+    def delete_one(self, query):
+        self.saved.pop(query["_id"], None)
 
 
 class _DB(dict):
@@ -144,3 +159,83 @@ def test_daily_step_does_not_include_case_citations():
 
     assert case_citation.KIND not in KIND_LABELS
     assert cli.KIND == case_citation.KIND
+
+
+def test_old_law_mark_is_not_carried_to_a_named_citation():
+    found = citation_text.parse_statute_refs("구 근로기준법(1997. 3. 13. 법률 제5309호로 제정되기 전의 것) 제14조,\n"
+                                             "근로기준법 제23조")
+    assert [(f["article"], bool(f["old_law"])) for f in found] == [("14", True), ("23", False)]
+    carried = citation_text.parse_statute_refs("구 근로기준법 제14조, 제15조, 같은 법 제16조")
+    assert [f["old_law"] for f in carried] == ["구", "구", "구"]
+
+
+def test_revision_note_is_not_an_old_law():
+    note = "근로기준법(2007. 4. 11. 법률 제8372호로 개정된 것) 제23조"
+    (found,) = citation_text.parse_statute_refs(note)
+    assert found["old_law"] is None and "8372호" in found["version_note"]
+    for old in ("근로기준법(1997. 3. 13. 법률 제5305호로 폐지되기 전의 것) 제23조",
+                "구 근로기준법(2007. 4. 11. 법률 제8372호로 개정된 것) 제23조"):
+        assert citation_text.parse_statute_refs(old)[0]["old_law"]
+
+
+def test_clause_left_without_article_is_kept_as_unparsed():
+    assert _refs("근로기준법 제23조 제1항, 같은 조 제2항, 제30조") == [
+        ("근로기준법", "23", 1, None), "같은 조 제2항", ("근로기준법", "30", None, None)]
+    assert _refs("근로기준법 제23조 단서, 제2항")[-1] == "단서, 제2항"
+    assert _refs("근로기준법 제23조, 같은 조 제3항, 민법 제750조")[1:] == ["같은 조 제3항", ("민법", "750", None, None)]
+
+
+def test_subtitle_date_and_key_are_not_guessed():
+    parse = citation_text.parse_subtitle
+    assert parse("대법원 2004. 3. 25. 선고 2003다67359 판결 (원심 2003. 1. 2. 선고)")[1] == "2004-03-25"
+    assert parse("[대법원 2004. 3. 25. 선고 2003다1 판결][서울고법 2003. 1. 2. 선고 2002나1 판결]") == (None, None)
+    assert parse("2004. 3. 25. 선고 2003다67359 판결")[0] is None
+    assert _build([{**_rows()[1], "content": "1993. 2. 9. 선고 92다31668 판결"}])["edges"][0]["type"] == "unparsed"
+
+
+def test_rows_without_active_flag_are_read():
+    assert case_citation.ROW_FILTER["metadata.is_active"] == {"$ne": False}
+
+
+def test_future_full_revision_does_not_mark_old_numbering():
+    rows = [{"시행일자": "20070411", "제개정구분명": "전부개정"}, {"시행일자": "20990101", "제개정구분명": "전부개정"}]
+    assert case_citation.law_history(rows, today="2026-12-14").full_revisions == ["2007-04-11"]
+
+
+def _sync(database, monkeypatch, **kwargs):
+    monkeypatch.setattr(case_citation, "load_owners", lambda database, scope: [])
+    return case_citation.run_case_sync(database, sleep=lambda s: None, **kwargs)
+
+
+def test_same_edges_refresh_source_and_keep_updated_at(monkeypatch):
+    database = _DB(case=_Collection(_rows()))
+    _sync(database, monkeypatch, apply=True)
+    ((key, saved),) = database["law_relation"].saved.items()
+    saved["updated_at"] = "2020-01-01T00:00:00+09:00"
+    saved["source"]["resolver_version"] = "old"
+    summary = _sync(database, monkeypatch, apply=True)
+    now = database["law_relation"].saved[key]
+    assert summary.counts["refreshed"] == 1 and now["updated_at"] == "2020-01-01T00:00:00+09:00"
+    assert now["source"]["resolver_version"] != "old"
+    assert _sync(database, monkeypatch, apply=True).counts["unchanged"] == 1
+
+
+def test_documents_of_gone_or_edgeless_cases_are_removed_on_apply_only(monkeypatch):
+    edgeless = [{**r, "content_hash": "empty"} for r in _rows(statute="", precedent="")]
+    for rows in ([], edgeless):
+        database = _DB(case=_Collection(_rows()))
+        _sync(database, monkeypatch, apply=True)
+        database["case"].rows = rows
+        assert _sync(database, monkeypatch, apply=False).counts["removed"] == 1
+        assert len(database["law_relation"].saved) == 1
+        _sync(database, monkeypatch, apply=True)
+        assert database["law_relation"].saved == {}
+
+
+def test_prune_lists_documents_of_gone_cases(monkeypatch):
+    database = _DB(case=_Collection(_rows()))
+    _sync(database, monkeypatch, apply=True)
+    store = case_citation.RelationStore(database)
+    assert case_citation.stale_case_documents(database, store) == []
+    database["case"].rows = []
+    assert case_citation.stale_case_documents(database, store) == ["case_citation:doc:case:1"]

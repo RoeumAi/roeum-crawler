@@ -7,7 +7,7 @@ import random
 import sys
 
 from scripts.core.relations import doc
-from scripts.core.relations.case_citation import KIND, run_case_sync
+from scripts.core.relations.case_citation import KIND, run_case_sync, stale_case_documents
 from scripts.core.relations.store import RelationStore
 from scripts.core.relations.sync import KIND_LABELS, load_owners, run_sync
 
@@ -71,7 +71,7 @@ def cmd_prune(args) -> int:
     db = _db()
     live = {o.key for o in load_owners(db, "all")}  # 범위(core)와 무관하게 현행 법령 전체가 주인 후보
     store = RelationStore(db)
-    stale = store.stale_owners(live)
+    stale = store.stale_owners(live) + stale_case_documents(db, store)
     print(f"주인이 현행 범위에 없는 관계 문서 {len(stale)}개")
     for doc_id in stale[:50]:
         print(" ", doc_id)

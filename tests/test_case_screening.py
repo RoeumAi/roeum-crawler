@@ -91,6 +91,29 @@ class BodyWordsRuleTest(unittest.TestCase):
         for text in ("전직 및 경업금지 약정", "전직·경업금지 약정", "전직ㆍ경업 금지", "전직, 경업금지"):
             self.assertEqual(screening.count_labor_words(text), 0, text)
 
+    def test_the_word_inside_another_word_is_not_counted(self):
+        for text in ("피해고객에게", "피해고소인", "침해고의", "상해고의", "남해고속도로", "동해고령토광산", "장해고정판정",
+                     "버스운전직", "기전직", "안전직영반장", "보안전직", "본인이직접", "베이직"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+        for text in ("통상해고의", "피해고자의", "자동해고", "공동해고", "징계해고", "영업직 이직"):
+            self.assertGreaterEqual(screening.count_labor_words(text), 1, text)
+
+    def test_evidence_adoption_forms(self):
+        for text in ("원심이 채용한 갑 제1호증", "원심이 채용하고 있는 증거", "원심이 채용한 위 각 증거", "원심이 채용한 감정결과",
+                     "원심이 채용한 피의자신문조서", "원심이 채용한 증언", "채용한 제1심 증인", "채용한 1심증인", "채용한 아래의 증거",
+                     "피고의 주장은 채용할 수 없다", "진술은 믿기 어렵고 채용하지 아니한다"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+        for text in ("믿기 어렵고 채용한 직원", "진술은 채용한 직원"):
+            self.assertEqual(screening.count_labor_words(text), 1, text)
+
+    def test_every_non_compete_wording_is_not_a_job_change(self):
+        for text in ("전직 또는 경업을 금지", "전직을 금지하는 약정", "전직·겸업금지", "전직제한약정"):
+            self.assertEqual(screening.count_labor_words(text), 0, text)
+
+    def test_accepted_limit_hiring_a_person_called_a_witness_is_dropped(self):
+        # '증인을 채용한 것'은 사람을 고용했다는 증언일 수 있지만 증거 채택과 모양이 같아 세지 않는다.
+        self.assertEqual(screening.count_labor_words("증인을 채용한 것이다"), 0)
+
     def test_former_officials_and_all_staff_are_not_a_job_change(self):
         for text in ("전직 대통령", "전직 국회의원의", "전직 검찰공무원의 부탁", "전직원을 대상으로"):
             self.assertEqual(screening.count_labor_words(text), 0, text)

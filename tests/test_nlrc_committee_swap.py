@@ -44,12 +44,13 @@ class PlanTest(unittest.TestCase):
 
     def test_row_without_a_recoverable_name_loses_the_committee_only(self):
         change = mig.planned(row("2026단위○○○", "2026단위OOO"))
-        self.assertEqual(change["unset"], ["metadata.committee", "metadata.dept_name"])
-        self.assertEqual(change["set"], {"sub_title": "2026-11-03 등록 · 단위 · 기각"})
+        self.assertEqual(change["unset"], ["metadata.committee"])
+        self.assertEqual(change["set"], {"metadata.dept_name": "노동위원회",
+                                         "sub_title": "노동위원회 2026-11-03 등록 · 단위 · 기각"})
 
     def test_emptied_sub_title_has_no_leading_separator_without_a_registration_date(self):
         change = mig.planned(row("2026단위○○○", "2026단위OOO", registered_at=None))
-        self.assertEqual(change["set"], {"sub_title": "단위 · 기각"})
+        self.assertEqual(change["set"]["sub_title"], "노동위원회 · 단위 · 기각")
 
     def test_generic_committee_with_a_name_in_the_number_field_is_restored(self):
         change = mig.planned(row("노동위원회", "서울지방노동위원회"))

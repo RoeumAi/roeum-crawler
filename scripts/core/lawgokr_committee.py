@@ -215,18 +215,27 @@ def skip_reason(target: str, body: dict) -> Optional[str]:
 SUMMARY_DROPPED_KEY = "_summary_dropped"
 
 
-# 가려진 사건번호: (지역) + 연도 4자리 + 사건 부호(한글, 옛 자료는 로마자 `2024BUHAOOO`)
+# 담당부서 칸에 사건번호가 들어왔는지 보는 꼴: (지역) + 연도 4자리 + 사건 부호(한글, 옛 자료는 로마자 `2024BUHAOOO`)
 _NLRC_CASE_NUMBER = re.compile(r"(?:[가-힣]{1,4}\s*)?(?:19|20)\d{2}\s*[가-힣A-Z]+")
 
 
 def nlrc_committee_and_number(department: str, number: str, organization: str = "") -> tuple:
     """노동위원회 (위원회 이름, 가려진 사건번호). 원본이 담당부서와 사건번호를 바꿔 주는 결정이 있어, 칸 이름이 아니라
-    값의 꼴로 고른다. 위원회 이름은 담당부서→사건번호→기관명, 사건번호는 사건번호→담당부서 순서의 첫째이고,
-    없으면 빈 문자열이다. '노동위원회'뿐인 값은 어느 위원회인지 알 수 없어 둘 다 아니다. 수집기와 정비 도구가 같이 쓴다."""
+    값을 보고 고른다. 위원회 이름은 담당부서→사건번호→기관명 순서의 첫 '…노동위원회'('노동위원회'뿐인 값은 어느 위원회인지
+    알 수 없어 뺀다). 사건번호는 사건번호 칸이 위원회 이름이 아니면 꼴을 따지지 않고 그대로, 위원회 이름이면 담당부서의
+    사건번호 꼴 값이다. 없으면 빈 문자열이다. 수집기와 정비 도구가 같이 쓴다."""
     committee = next((v for v in (department, number, organization)
                       if v.endswith("노동위원회") and v != "노동위원회"), "")
-    masked = next((v for v in (number, department) if _NLRC_CASE_NUMBER.match(v)), "")
+    if number and not number.endswith("위원회"):
+        masked = number
+    else:
+        masked = department if _NLRC_CASE_NUMBER.match(department) else ""
     return committee, masked
+
+
+def nlrc_agency(committee: str, organization: str) -> str:
+    """dept_name·부제 앞머리의 기관(서버 내보내기가 dept_name 을 읽는다). 위원회 이름을 모르면 기관명('…위원회')이다."""
+    return committee or (organization if organization.endswith("위원회") else "")
 
 
 def nlrc_sub_title(committee: str, registered: Optional[str], kind: str, result: str) -> str:
@@ -323,21 +332,23 @@ def parse_decision(target: str, body: dict, seq: str, field: Optional[dict] = No
             sections.append((name, text))
 
     committee, masked_number = spec.committee_name, ""
+    agency = committee
     if target == "nlrc":
         committee, masked_number = nlrc_committee_and_number(
             field.get("담당부서", ""), field.get("사건번호", ""), field.get("기관명", ""))
+        agency = nlrc_agency(committee, field.get("기관명", ""))
     title = field.get(spec.title_key, "") or fallback_title(committee, seq)
     if spec.scoped and not field.get(spec.title_key):
         # 개인정보보호위원회는 안건명이 비어 있는 결정이 있다. 날짜까지 넣어 목록에서 구분되게 한다.
         decided_text = parse_date(field.get("의결일자") or field.get("의결연월일"))
         title = f"{committee} 결정 {seq}" + (f" ({decided_text} 의결)" if decided_text else "")
-    metadata = {"committee": committee, "dept_name": committee, "decision_target": target}
+    metadata = {"committee": committee, "dept_name": agency, "decision_target": target}
 
     if target == "nlrc":
         registered = parse_date(field.get("등록일"))
         kind, result = field.get("자료구분", ""), field.get("판정결과", "")
         # 노동위 사건번호는 일련번호가 가려져 있다. 사건번호처럼 보이게 지어내거나 부제에 넣지 않는다.
-        parts = [nlrc_sub_title(committee, registered, kind, result)]
+        parts = [nlrc_sub_title(agency, registered, kind, result)]
         metadata.update({"registered_at": registered, "category": kind, "result": result,
                          "masked_case_number": masked_number})
         excluded = prov.is_body_too_short(text for _, text in sections)

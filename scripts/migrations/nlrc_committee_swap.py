@@ -11,9 +11,10 @@ from typing import Callable, Optional
 
 from bson import json_util
 
-from scripts.core.lawgokr_committee import fallback_title, nlrc_committee_and_number, nlrc_sub_title
+from scripts.core.lawgokr_committee import (fallback_title, nlrc_agency, nlrc_committee_and_number,
+                                           nlrc_sub_title)
 
-COMMITTEE_FIELDS = ("metadata.committee", "metadata.dept_name")
+ORGANIZATION = "노동위원회"   # 원본 기관명 칸(저장하지 않는 값)
 
 
 def planned(row: dict) -> Optional[dict]:
@@ -26,10 +27,12 @@ def planned(row: dict) -> Optional[dict]:
     fields, unset = {}, []
     if committee != stored:
         if committee:
-            fields.update({name: committee for name in COMMITTEE_FIELDS})
+            fields["metadata.committee"] = committee
         else:
-            unset += COMMITTEE_FIELDS
-        fields["sub_title"] = nlrc_sub_title(committee, meta.get("registered_at"),
+            unset.append("metadata.committee")
+        agency = nlrc_agency(committee, ORGANIZATION)
+        fields["metadata.dept_name"] = agency
+        fields["sub_title"] = nlrc_sub_title(agency, meta.get("registered_at"),
                                              meta.get("category", ""), meta.get("result", ""))
         seq = str(row.get("doc_id", "")).removeprefix("nlrc_")
         if row.get("title") == fallback_title(stored, seq):   # 옛 값으로 만든 제목

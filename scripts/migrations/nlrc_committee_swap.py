@@ -26,12 +26,18 @@ def planned(row: dict) -> Optional[dict]:
     if committee == stored:
         return None
     fields = {"metadata.committee": committee, "metadata.dept_name": committee} if committee else {}
+    unset = [] if committee else list(COMMITTEE_FIELDS)
     if number != meta.get("masked_case_number"):
-        fields["metadata.masked_case_number"] = number
+        if number:
+            fields["metadata.masked_case_number"] = number
+        else:
+            unset.append("metadata.masked_case_number")
     sub_title = str(row.get("sub_title") or "")
     if sub_title.startswith(stored):
-        fields["sub_title"] = f"{committee}{sub_title[len(stored):]}".strip()
-    return {"set": fields, "unset": [] if committee else list(COMMITTEE_FIELDS)}
+        first, *rest = sub_title.split(" · ")
+        first = f"{committee}{first[len(stored):]}".strip()
+        fields["sub_title"] = " · ".join(p for p in (first, *rest) if p)
+    return {"set": fields, "unset": unset}
 
 
 def _before(row: dict) -> dict:
@@ -52,7 +58,7 @@ def run(collection, *, apply: bool = False, backup: Optional[str] = None,
             totals["rows"] += 1
             if row["doc_id"] not in docs:
                 docs[row["doc_id"]] = change
-                totals["emptied" if change["unset"] else "restored"] += 1
+                totals["restored" if "metadata.committee" in change["set"] else "emptied"] += 1
                 out(f"{row['doc_id']} {row.get('sub_title')!r} -> {change['set'].get('sub_title')!r}"
                     f" committee={change['set'].get('metadata.committee', '(비움)')}")
             if apply:
@@ -64,7 +70,10 @@ def run(collection, *, apply: bool = False, backup: Optional[str] = None,
                 # 읽은 값 그대로일 때만 바꾼다(그 사이 다시 수집된 행은 건드리지 않는다).
                 guard = {"_id": row["_id"], "metadata.committee": row["metadata"]["committee"],
                          "sub_title": row.get("sub_title")}
-                totals["written"] += collection.update_one(guard, update).modified_count
+                modified = collection.update_one(guard, update).modified_count
+                if modified != 1:   # 백업은 쓰기 전에 남기므로, 바꾸지 못한 행은 표시해 되돌리기에서 뺀다
+                    handle.write(json_util.dumps({"_id": row["_id"], "not_applied": True}) + "\n")
+                totals["written"] += modified
     totals["docs"] = len(docs)
     return totals
 

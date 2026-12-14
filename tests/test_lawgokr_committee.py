@@ -73,6 +73,12 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(d.metadata["masked_case_number"], "2026단위○○○")
         self.assertTrue(d.sub_title.startswith("2025-03-27 등록 · "), d.sub_title)
 
+    def test_nlrc_generic_organization_name_does_not_hide_a_swapped_name(self):
+        body = dict(load("nlrc_decision"), 담당부서="", 사건번호="서울지방노동위원회", 기관명="노동위원회")
+        d = com.parse_decision("nlrc", body, "1")
+        self.assertEqual(d.metadata["committee"], "서울지방노동위원회")
+        self.assertNotIn("masked_case_number", d.metadata)
+
     def test_nlrc_length_rule_follows_total_section_text(self):
         body = load("nlrc_decision")
         self.assertFalse(com.parse_decision("nlrc", body, "1").body_excluded)  # 표본 요지는 500자를 넘는다
@@ -274,6 +280,16 @@ class ScrapeSaveTest(unittest.TestCase):
     def scrape(self, target, seq, body, store=None):
         item = {"target": target, "seq": seq, "doc_id": f"{target}_{seq}"}
         return com.scrape_one(item, get=detail_get({target: body}), store=store or Store())
+
+    def test_nlrc_recollection_without_a_committee_name_removes_the_stored_number(self):
+        body = dict(load("nlrc_decision"), 담당부서="2026단위○○○", 사건번호="", 기관명="노동위원회")
+        stale = {"_id": 1, "doc_id": "nlrc_9", "doc_type": "판정요지", "chunk_seq": 1,
+                 "metadata": {"committee": "2026단위○○○", "dept_name": "2026단위○○○"}}
+        self.db["nlrc_decision"].docs.append(stale)
+        self.assertEqual(self.scrape("nlrc", "9", body)["status"], "success")
+        for r in self.db["nlrc_decision"].docs:
+            self.assertNotIn("committee", r["metadata"])
+            self.assertNotIn("dept_name", r["metadata"])
 
     def test_rows_carry_provenance_and_public_page_url(self):
         result = self.scrape("iaciac", "12699", load("iaciac_decision"))

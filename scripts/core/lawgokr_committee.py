@@ -218,8 +218,11 @@ SUMMARY_DROPPED_KEY = "_summary_dropped"
 def nlrc_committee_and_number(department: str, number: str, organization: str = "") -> tuple:
     """노동위원회 (위원회 이름, 가려진 사건번호). 원본이 담당부서에 번호(`2026교섭○○○`)를, 사건번호에 위원회 이름을
     바꿔 주는 결정이 있다. 위원회 이름을 알 수 없으면 비운다 — 번호를 위원회로 저장하지 않는다."""
-    if number.endswith("노동위원회") and not department.endswith("노동위원회"):
-        return number, department
+    def named(value: str) -> bool:   # '노동위원회'(기관명 대체값)는 어느 위원회인지 알 수 없다
+        return value.endswith("노동위원회") and value != "노동위원회"
+
+    if named(number) and not named(department):
+        return number, "" if department == "노동위원회" else department
     if re.match(r"\d{4}", department):
         return "", number or department
     return department or organization, number
@@ -522,6 +525,11 @@ def save_decision(decision: Decision, source_url: str, target: str, now=None) ->
     excluded = prov.search_exclusion_meta(decision.body_excluded)
     chunks = [{"title": name, "text": text, "metadata": {"chapter": decision.title}}
               for name, text in decision.sections]
+    if target == "nlrc" and "committee" not in decision.metadata:
+        # 저장은 $set 만 하므로, 위원회를 알 수 없게 된 문서에 옛 값(번호)이 남지 않게 먼저 지운다.
+        from scripts.core.database.mongo_client import get_mongo_db
+        get_mongo_db()[spec.collection].update_many(
+            {"doc_id": decision.doc_id}, {"$unset": {"metadata.committee": "", "metadata.dept_name": ""}})
     return save_section_chunks(
         spec.collection, decision.doc_id, decision.title, decision.sub_title, always["source_url"], chunks,
         extra_chunk_meta={**decision.metadata, **always, **excluded},

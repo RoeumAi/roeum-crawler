@@ -21,13 +21,14 @@ class Collection:
     def __init__(self, rows):
         self.rows = rows
         self.updates = []
+        self.modified = 1
 
     def find(self, query, projection):
         return [copy.deepcopy(r) for r in self.rows]
 
     def update_one(self, query, update):
         self.updates.append((query, update))
-        return type("R", (), {"modified_count": 1})()
+        return type("R", (), {"modified_count": self.modified})()
 
 
 class PlanTest(unittest.TestCase):
@@ -43,6 +44,17 @@ class PlanTest(unittest.TestCase):
         change = mig.planned(row("2026단위○○○", "2026단위OOO"))
         self.assertEqual(change["unset"], ["metadata.committee", "metadata.dept_name"])
         self.assertEqual(change["set"], {"sub_title": "2026-11-03 등록 · 단위 · 기각"})
+
+    def test_emptied_sub_title_has_no_leading_separator_without_a_registration_date(self):
+        change = mig.planned(row("2026단위○○○", "2026단위OOO", sub_title="2026단위○○○ · 단위 · 기각"))
+        self.assertEqual(change["set"], {"sub_title": "단위 · 기각"})
+
+    def test_generic_committee_with_a_name_in_the_number_field_is_restored(self):
+        change = mig.planned(row("노동위원회", "서울지방노동위원회"))
+        self.assertEqual(change["set"], {
+            "metadata.committee": "서울지방노동위원회", "metadata.dept_name": "서울지방노동위원회",
+            "sub_title": "서울지방노동위원회 2026-11-03 등록 · 단위 · 기각"})
+        self.assertEqual(change["unset"], ["metadata.masked_case_number"])
 
     def test_correct_and_already_emptied_rows_are_left_alone(self):
         self.assertIsNone(mig.planned(row("서울지방노동위원회", "2024부해OOO")))
@@ -74,6 +86,17 @@ class RunTest(unittest.TestCase):
         self.assertEqual(query, {"_id": original["_id"], "metadata.committee": "2026교섭○○○",
                                  "sub_title": original["sub_title"]})
         self.assertIn("metadata.updated_at", update["$set"])
+
+    def test_row_changed_in_between_is_marked_not_applied_in_the_backup(self):
+        original = row("2026교섭○○○", "중앙노동위원회")
+        collection = Collection([original])
+        collection.modified = 0
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "b.jsonl"
+            totals = mig.run(collection, apply=True, backup=str(backup), out=io.StringIO().write)
+            saved = [json_util.loads(line) for line in backup.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(totals["written"], 0)
+        self.assertEqual(saved[1:], [{"_id": original["_id"], "not_applied": True}])
 
     def test_apply_refuses_to_overwrite_a_backup(self):
         with tempfile.NamedTemporaryFile() as existing:

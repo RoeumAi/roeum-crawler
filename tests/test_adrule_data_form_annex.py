@@ -16,6 +16,7 @@ from scripts.core.database.memory_db import MemoryDB
 from scripts.core.flows.refresh_current_status_flow import comparable_articles
 from scripts.core.lawgokr_annex import adrule_annexes, annex_articles, collect_annex_articles, law_annexes
 from scripts.core.run_report import start_run_report
+from scripts.migrations import annex_reextract
 from scripts.notify.daily_summary import annex_lines
 
 RECORDS = json.loads((Path(__file__).parent / "fixtures" / "adrule_form_annexes.json").read_text(encoding="utf-8"))
@@ -93,9 +94,7 @@ class DataFormAnnexTest(unittest.TestCase):
 
     def test_readable_text_is_saved_with_partial_quality(self):
         head = "| 업종 | 요율 |\n| --- | --- |"
-        api = _form(text=head + "\n| 광업 | 35 |")
-        cases = (("API 표엔 값, 파일 표만 빔", api, "complete", head + "\n|  |  |"),
-                 ("머리줄만 partial", _form(text=""), "partial", head),
+        cases = (("머리줄만 partial", _form(text=""), "partial", head),
                  ("글만 failed", _form(text=""), "failed", "머리글만"))
         for name, unit, status, text in cases:
             with self.subTest(name):
@@ -127,6 +126,33 @@ class DataFormAnnexTest(unittest.TestCase):
             with patch("scripts.core.lawgokr_annex.requests.get"):
                 rows, failed = collect_annex_articles("adrule", record, Mock(), body="요율은 별지와 같다.", extract=extract)
             self.assertEqual((rows, failed), ([], 1))
+
+    def test_blank_file_table_is_replaced_by_the_api_table(self):
+        # 2단 요율표 PDF 를 잘못 읽어 값 칸이 비어도 API 별표 글(선 그림 표)에 값이 있으면 그 글을 저장한다.
+        api = _annexes(RECORDS["rate_2026"])[0].layout.strip()
+        blank = "| 사업종류 | 요율 |\n| --- | --- |\n|  |  |"
+        for status in ("complete", "partial"):
+            with self.subTest(status), patch("scripts.core.lawgokr_annex.requests.get"):
+                (row,) = annex_articles(_annexes(RECORDS["rate_2026"]), extract=_parsed(blank, status))
+                self.assertEqual(row["content"], api)
+                self.assertEqual((row["annex"]["pdf_extraction_status"], row["annex"]["source_file"]), ("api_text", ""))
+                self.assertIn("석탄광업 및 채석업                        │185", row["content"])
+
+    def test_reextract_reports_a_rejected_form_instead_of_crashing(self):
+        db = MemoryDB()
+        meta = {"is_active": True, "source_url": "https://x?admRulSeq=d"}
+        db["adrule"].insert_many([
+            {"_id": 1, "doc_id": "d", "article_number": "1", "content": "요율은 별지와 같다.", "metadata": meta},
+            {"_id": 2, "doc_id": "d", "article_number": "별표-별지", "content": "\uf000",
+             "metadata": {**meta, "is_annex": True}}])
+        lines = []
+        with patch("scripts.core.lawgokr_annex.requests.get"):
+            totals = annex_reextract.run(
+                db, annex_reextract.parse_args(["--extract", "--collections", "adrule"]),
+                fetch=lambda *a: _with_units(_form(text="")), interval=0, out=lines.append,
+                extract=_parsed("| 연번 |\n| --- |\n|  |"))
+        self.assertEqual((totals["adrule"]["held"], totals["adrule"]["errors"]), (1, 0))
+        self.assertIn("    ? 보류: 넣지 않음(빈 서식/내용 없음)", lines)
 
     def test_fill_in_form_is_dropped_even_when_partial(self):
         with patch("scripts.core.lawgokr_annex.requests.get"):

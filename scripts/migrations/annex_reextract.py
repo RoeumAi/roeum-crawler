@@ -126,13 +126,18 @@ def run(db, args, *, fetch: Optional[Callable] = None, extract: Optional[Callabl
             stored_table = ((row.get("metadata") or {}).get("extraction_quality") or {}).get("table_source")
             keep = () if stored_table == TABLE_RESTORED_QUALITY["table_source"] else (number,)
             try:
-                article = annex_articles([annex], extract=measured, reference_text=record_reference_text(record),
-                                         keep_pdf_tables=keep)[0]
+                articles = annex_articles([annex], extract=measured, reference_text=record_reference_text(record),
+                                          keep_pdf_tables=keep)
             except Exception as e:  # noqa: BLE001 - 한 별표의 실패가 나머지를 막지 않게
                 stat["errors"] += 1
                 out(f"    ! 다시 추출 실패: {type(e).__name__}: {e}")
                 continue
             stat["cost_usd"] += sum(cost)
+            if not articles:
+                stat["held"] += 1
+                out("    ? 보류: 넣지 않음(빈 서식/내용 없음)")
+                continue
+            article = articles[0]
             verdict = judge(row, article)
             line = (f"깨진 기호 {verdict.old_private}→{verdict.new_private} · 못 읽은 쪽 {verdict.old_unread}→"
                     f"{verdict.new_unread} · 재검토 {verdict.old_review}→{verdict.new_review} · 비용 ${sum(cost):.4f}")

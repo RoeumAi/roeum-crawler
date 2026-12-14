@@ -187,14 +187,15 @@ def stored_unrestored_annexes(collection, doc_id) -> set[str]:
             != TABLE_RESTORED_QUALITY["table_source"]}
 
 
-def _form_status(annex: Annex, content: str, status: Optional[str]) -> Optional[str]:
-    """자료 별지를 저장할 글로 한 번 더 보고 추출 상태를 돌려준다. 빈 서식(작성 빈칸, 또는 온전히 읽었는데 데이터 칸이
-    빔)이면 None. 읽힌 글이 있으면 일반 별표처럼 저장하고 부족한 품질만 `partial` 로 남긴다."""
+def _form_verdict(annex: Annex, content: str, status: Optional[str]) -> Optional[str]:
+    """자료 별지를 저장할 글로 한 번 더 본다. 빈 서식(작성 빈칸, 또는 온전히 읽었는데 데이터 칸이 빔)이면 None,
+    파일 표는 비었는데 API 표에 값이 있으면 "api"(API 글을 저장), 그 밖은 "file"(읽힌 글을 저장, 품질은 상태에 남는다)."""
     if has_fill_in(content):
         return None
-    if status in {"partial", "failed"} or table_has_values(content) is not False:
-        return status
-    return "partial" if table_has_values(annex.layout) else None  # API 표에는 값이 있는데 파일 표만 빔
+    blank = table_has_values(content) is False
+    if blank and table_has_values(annex.layout):
+        return "api"
+    return None if blank and status not in {"partial", "failed"} else "file"
 
 
 def _skip_empty_form(annex: Annex) -> None:
@@ -246,11 +247,14 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
             if not content.strip():
                 _skip_empty_form(annex)
                 continue
-            status = _form_status(annex, content, status)
-            if status is None:
+            verdict = _form_verdict(annex, content, status)
+            if verdict is None:
                 note_annex("form_rejected")
                 logger.warning("%s %s: 빈 서식인 별지라 넣지 않음", annex.article_number, annex.title)
                 continue
+            if verdict == "api":
+                logger.warning("%s %s: 파일 표의 값이 비어 API 별표 글을 저장", annex.article_number, annex.title)
+                content, status, source, blocks, failed_pages, quality = annex.layout.strip(), "api_text", "", [], [], {}
         articles.append({
             "article_number": annex.article_number,
             "article_number_numeric": None,

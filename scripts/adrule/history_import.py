@@ -24,7 +24,7 @@
   이번에 다시 쓰지 않으면(읽기 실패·보류·대상 밖) 남겨 두고 실패로 보고한다(되돌릴 수 없는 중단 저장도 실패다).
 - 다음 판본을 이번에 넣지 못하거나(실패·보류) `adrule` 에도 이번 삽입에도 없으면 앞 판본도 보류한다(없는 판본을 가리키지 않게).
   그래서 최신 판본부터 넣는다. 일일 수집이 꺼 둔 행은 저장된 것으로 본다.
-- 본문이 "별지(N)와 같다"는데 그 번호의 별지가 저장 행에 없는 판본은 넣지 않는다(별지 단위는 저장 경로가 빈 서식으로 보고 뺀다).
+- 본문이 "별지(N)와 같다"는데 그 번호의 별지가 저장 행에 없는 판본은 넣지 않는다(빈 서식 별지는 저장 경로가 뺀다. 본문 자료 별지는 `is_data_form_unit` 참고).
   설계상 거절이라 '보류'로 세고 종료 코드에는 넣지 않는다.
 - 이미 있는 연혁 행은 사슬 칸(`version`·`previous_version_id`)만 바뀔 수 있고, 현행 행은 바꾸지 않는다.
 
@@ -45,6 +45,9 @@ from scripts.core.lawgokr_openapi import search
 from bson import json_util
 
 from scripts.core.adrule_history_chain import STORED_PROJECTION, plan_chain, relink_update, version_sort_key
+from scripts.core.annex_units import (
+    FORM_CLOSE, FORM_NUMBER, FORM_OPEN, annex_number, data_form_references, stored_body,
+)
 from scripts.core.database.memory_db import MemoryDB
 from scripts.core.lawgokr_stable_id import iso_date
 from scripts.migrations.adrule_history_to_adrule import (
@@ -60,17 +63,12 @@ HISTORY_SOURCE = "import:adrule-history"
 KST = timezone(timedelta(hours=9))
 ANNUAL_SINCE_YEAR = 2015  # 법령 과거 시행본(import:law-history)과 같은 시작 해
 ANNUAL_GAP_LIMIT_DAYS = 397  # 1년 + 한 달(해를 넘겨 늦게 시행한 고시)
-FORM_OPEN, FORM_CLOSE = r"\[<【〔「", r"\]>】〕」"  # 별지를 감싸는 괄호
 FORM_REJECT = "본문이 가리키는"  # 설계상 거절(보류) 사유의 머리말
-# 본문이 표를 별지로 넘기는 말("별지와 같다"·"별지 제1호와 같다"). "…호 서식과 같다", "…와 같은 신청서"는 빈 양식을 가리키므로
-# 해당하지 않는다.
-FORM_REFERENCE = re.compile(
-    r"별지(?:\s*(?:제\s*)?(\d+)\s*호?)?\s*[)" + FORM_CLOSE + r"]?\s*[와과]\s*같"
-    r"(?![은이][^.,\n]{0,20}?(?:서식|양식|대장|(?:신청|청구|신고|보고|확인|통지|통보|증명|계획|동의|명세|결정|확약|위임)서))")
 # 저장 글 안의 별지 제목 줄("[별지 1]"·"<별지 제1호>"). 본문의 "[별지]와 같다" 는 제목이 아니다.
-FORM_HEADING = re.compile(rf"(?m)^\s*[{FORM_OPEN}]\s*별지(?:\s*(?:제\s*)?(\d+)\s*호?)?[^{FORM_CLOSE}\n]{{0,10}}[{FORM_CLOSE}]"
+FORM_HEADING = re.compile(rf"(?m)^\s*[{FORM_OPEN}]\s*별지{FORM_NUMBER}[^{FORM_CLOSE}\n]{{0,10}}[{FORM_CLOSE}]"
                           r"(?!\s*[와과]\s*같)")
-FORM_ARTICLE = re.compile(r"^별지\s*(?:제\s*)?(\d+)?")  # 행의 article_number 가 별지인 경우("별지1"·"별지 제1호")
+# 행의 article_number 가 별지인 경우("별표-별지1"·"별지1"·"별지 제1호")
+FORM_ARTICLE = re.compile(r"^(?:별표-)?별지" + FORM_NUMBER)
 # 결정 전 공고("2026년 적용 최저임금안 고시")는 확정 고시가 아니다.
 DRAFT_TITLE = re.compile(r"안\s*고시\s*$")
 
@@ -319,9 +317,10 @@ def reject_reason(status: str, rows: list[dict], version: dict, adrule_id: str) 
 def missing_form_tables(rows: list[dict]) -> list[str]:
     """본문이 "…와 같다"로 넘긴 별지 가운데 저장 행에 제목이 없는 것. 번호 없는 "별지"는 아무 별지 제목이면 된다."""
     texts = [str(r.get("content") or "") for r in rows]
-    referred = {m.group(1) or "" for text in texts for m in FORM_REFERENCE.finditer(text)}
-    present = {m.group(1) or "" for text in texts for m in FORM_HEADING.finditer(text)}
-    present |= {m.group(1) or "" for r in rows if (m := FORM_ARTICLE.match(str(r.get("article_number") or "")))}
+    referred = data_form_references(stored_body(rows))
+    found = [m for text in texts for m in FORM_HEADING.finditer(text)]
+    found += [m for r in rows if (m := FORM_ARTICLE.match(str(r.get("article_number") or "")))]
+    present = {annex_number(m.group(1) or "", m.group(2) or "") for m in found}
     if "" in present and referred <= {"", "1"}:
         return []  # 본문이 가리키는 별지가 하나뿐이면 번호 없는 "[별지]" 제목이 그 표다
     return [f"별지 {n}".strip() for n in sorted(referred) if n not in present and not (n == "" and present)]

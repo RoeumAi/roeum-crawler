@@ -42,7 +42,7 @@ from urllib.parse import parse_qs, urlparse
 
 from scripts.core.annex_search_chunks import search_documents
 from scripts.core.identifiers import article_chunk_id
-from scripts.core.annex_units import annex_number
+from scripts.core.annex_units import annex_number, is_form_annex_number, stored_body
 from scripts.core.lawgokr_annex import (
     adrule_annexes, annex_articles, annex_metadata, law_annexes, record_reference_text,
 )
@@ -160,20 +160,23 @@ def fetch_listed_annexes(kind: Kind, get=None, pause_seconds: float = LIST_PAUSE
 
 def missing_count(expected: Counter, stored_numbers: set) -> int:
     """목록에는 있는데 저장 행에 없는 별표 수. 저장에만 있는 별표는 세지 않는다(지우지 않으므로 매일 다시 잡힌다)."""
-    return sum((expected - Counter(base_number(number) for number in stored_numbers)).values())
+    return sum((expected - Counter(base_number(n) for n in stored_numbers if not is_form_annex_number(n))).values())
 
 
 def absent_annexes(annexes: list, stored_numbers: set) -> list:
     """상세 응답의 별표 중 저장에 빠진 것. 누락 판정과 채우기가 함께 쓰는 기준이다.
 
     번호(순번 `-2` 를 뗀)별로 저장 행이 응답보다 적은 만큼만 고른다. 순번이 어느 별표에 붙었는지가 달라도
-    개수가 맞으면 빠진 것이 아니다."""
-    short = (Counter(base_number(a.article_number) for a in annexes)
-             - Counter(base_number(number) for number in stored_numbers))
+    개수가 맞으면 빠진 것이 아니다. 자료 별지(`별표-별지…`)는 개수에서 빼고 그 번호가 저장에 없는지만 본다."""
+    short = (Counter(base_number(a.article_number) for a in annexes if not is_form_annex_number(a.article_number))
+             - Counter(base_number(n) for n in stored_numbers if not is_form_annex_number(n)))
     picked = []
     for annex in annexes:
         number = base_number(annex.article_number)
-        if short[number] and annex.article_number not in stored_numbers:
+        if is_form_annex_number(annex.article_number):
+            if annex.article_number not in stored_numbers:
+                picked.append(annex)
+        elif short[number] and annex.article_number not in stored_numbers:
             picked.append(annex)
             short[number] -= 1
     return picked
@@ -211,6 +214,15 @@ def stored_documents(collection, query: dict) -> list[StoredDocument]:
         key = str(row["doc_id"])
         documents.setdefault(key, StoredDocument(row["doc_id"])).rows.append(row)
     return list(documents.values())
+
+
+def document_body(collection, kind: Kind, doc_id) -> str:
+    """자료 별지 판정에 쓰는 저장 본문. 수동 도구가 문서마다 필요할 때 읽는다(일일 대조는 별지를 다루지 않는다)."""
+    if kind.collection != "adrule":
+        return ""
+    return stored_body(collection.find({"doc_id": doc_id, "metadata.is_active": True,
+                                        "metadata.search_only": {"$ne": True}},
+                                       {"_id": 0, "article_number": 1, "content": 1}))
 
 
 def annex_row(kind: Kind, document: StoredDocument, article: dict, index: int, total: int, record: dict) -> dict:
@@ -275,6 +287,7 @@ class RepairResult:
     failures: list = field(default_factory=list)   # (원인, 상세)
     unmatched: bool = False                        # 상세 응답에는 빠진 별표가 없다(경고, 실패 아님)
     deferred: list = field(default_factory=list)   # 시간이 없어 시작하지 않은 별표 번호
+    rejected: list = field(default_factory=list)   # 파일 글로 보니 자료가 아니라 넣지 않은 별지 번호
     sync_error: str = ""                           # 넣은 뒤 total_articles 맞추기 실패(넣은 별표는 남는다)
 
 
@@ -287,14 +300,16 @@ def last_article_index(rows: list) -> int:
 
 def repair_document(repo, kind: Kind, document: StoredDocument, record: Optional[dict],
                     extract: Optional[Callable] = None,
-                    should_stop: Callable[[], bool] = lambda: False) -> RepairResult:
+                    should_stop: Callable[[], bool] = lambda: False, body: str = "") -> RepairResult:
     """상세 응답에 있고 저장 행에 없는 별표만 받아 넣는다. 조문 행·기존 별표 행의 본문은 건드리지 않는다.
-    should_stop 은 별표마다 시작 전에 묻고, True 면 남은 별표를 deferred 로 돌려준다."""
+    should_stop 은 별표마다 시작 전에 묻고, True 면 남은 별표를 deferred 로 돌려준다.
+    body(저장 본문)를 주면 자료 별지도 채운다. 일일 대조는 주지 않는다 — 새 고시는 저장 경로가 넣고, 받아 보고서야
+    서식으로 드러나는 별지를 날마다 다시 받지 않는다. 이미 저장된 고시는 수동 fix:annex 가 채운다."""
     result = RepairResult()
     if record is None:
         result.failures.append((LAWGOKR_API_ERROR, "별표 목록 조회 실패(상세 API)"))
         return result
-    absent = absent_annexes(kind.annexes(record), document.annex_numbers)
+    absent = absent_annexes(kind.annexes(record, body), document.annex_numbers)
     if not absent:
         result.unmatched = True
         return result
@@ -307,7 +322,11 @@ def repair_document(repo, kind: Kind, document: StoredDocument, record: Optional
         # 번호는 실제로 넣은 것만 이어 붙인다(실패한 별표가 번호를 비우지 않게).
         index = last_index + 1
         try:
-            article = annex_articles([annex], extract=extract, reference_text=reference)[0]
+            articles = annex_articles([annex], extract=extract, reference_text=reference)
+            if not articles:  # 파일 글로 보니 자료가 아닌 별지
+                result.rejected.append(annex.article_number)
+                continue
+            article = articles[0]
             save_annex_row(repo, annex_row(kind, document, article, index, index, record))
         except Exception as e:  # noqa: BLE001 - 별표 하나의 실패가 나머지를 막지 않게
             reason = (EXTRACT_SERVER_DOWN if isinstance(e, ExtractServerUnavailable)
@@ -416,7 +435,7 @@ def find_gaps(kind: Kind, documents: list, upcoming_ids: set, listed: Optional[d
             if record is None:
                 unreadable.append(document.doc_id)
                 continue
-            count = len(absent_annexes(kind.annexes(record), document.annex_numbers))
+            count = len(absent_annexes(kind.annexes(record, ""), document.annex_numbers))
         else:
             record = None
             if listed is None:
@@ -430,7 +449,7 @@ def find_gaps(kind: Kind, documents: list, upcoming_ids: set, listed: Optional[d
                 continue
         checked += 1
         if count:
-            numbering_only = record is None and len(document.annex_numbers) >= sum(listed[seq].values())
+            numbering_only = record is None and sum(not is_form_annex_number(n) for n in document.annex_numbers) >= sum(listed[seq].values())
             gaps.append(Gap(document, count, record, numbering_only))
     return gaps, checked, unreadable
 
@@ -554,7 +573,7 @@ def fill_phase(repo, kind: Kind, gaps: list, titles: dict, fetch: Callable, extr
             url = (document.template.get("metadata") or {}).get("source_url") or ""
             record = gap.record or fetch(kind.record_target, document_seq(url, kind))
             if record is not None:
-                count = len(absent_annexes(kind.annexes(record), document.annex_numbers))
+                count = len(absent_annexes(kind.annexes(record, ""), document.annex_numbers))
             result = repair_document(repo, kind, document, record, extract=extract, should_stop=out_of_time)
         except Exception as e:  # noqa: BLE001 - 문서 하나의 실패가 나머지 대조를 막지 않게
             logger.error(f"별표 채우기 오류: {document.doc_id}: {type(e).__name__}: {e}")

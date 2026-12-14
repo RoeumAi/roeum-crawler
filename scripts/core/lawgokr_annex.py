@@ -20,12 +20,17 @@ from typing import Callable, Collection, Optional
 import requests
 
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
-from scripts.core.annex_units import DOWNLOAD_BASE, annex_number, is_annex_unit
+from scripts.core.annex_units import (
+    DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, has_fill_in, is_annex_unit, is_blank_form,
+    has_text_beyond_title, is_data_form_unit,    is_deleted_title, is_form_annex_number, table_has_values,
+)
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
 )
 from scripts.utils.annex_text import clean_annex_text, private_use_count
-from scripts.utils.document_extraction import ExtractServerUnavailable, call_extract_text, usable_document
+from scripts.utils.document_extraction import (
+    EmptyDocumentText, ExtractServerUnavailable, call_extract_text, usable_document,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,12 +61,19 @@ def _flatten(value) -> str:
     return str(value or "").rstrip()
 
 
-def annexes_from_units(units) -> list[Annex]:
+def annexes_from_units(units, body: str = "") -> list[Annex]:
+    """body(행정규칙의 저장 본문)가 "별지와 같다"로 넘긴 자료 별지도 별표처럼 넣는다. 번호는 별지 번호를 살려
+    "별표-별지N"(번호 없으면 "별표-별지")이다."""
+    units = _as_list(units)
+    forms = sum(str(u.get("별표구분") or "").strip() == "별지" and not is_deleted_title(u.get("별표제목"))
+                for u in units if isinstance(u, dict))
+    selected = [(u, False) for u in units if is_annex_unit(u)]  # 그 밖의 서식은 빈 양식이라 넣지 않는다
+    selected += [(u, True) for u in units if is_data_form_unit(u, body, forms)]
     annexes = []
-    for unit in _as_list(units):
-        if not is_annex_unit(unit):
-            continue  # 별지 서식은 빈 양식이라 넣지 않는다
+    for unit, is_form in selected:
         number = annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", ""))
+        label = "별지" if is_form else "별표"
+        heading = f"[{label} {number}]".replace(f"[{label} ]", f"[{label}]")
         title = (unit.get("별표제목") or "").strip()
         pdf, hwp = unit.get("별표서식PDF파일링크"), unit.get("별표서식파일링크")
         link = pdf or hwp or ""
@@ -70,10 +82,10 @@ def annexes_from_units(units) -> list[Annex]:
         if not link and not text.strip():
             continue
         annexes.append(Annex(
-            article_number=f"별표{number}",
-            title=f"[별표 {number}] {title}".replace("[별표 ]", "[별표]").strip(),
+            article_number=f"{FORM_ANNEX_PREFIX if is_form else '별표'}{number}",
+            title=f"{heading} {title}".strip(),
             url=(DOWNLOAD_BASE + link if link.startswith("/") else link),
-            file_name=(unit.get("별표PDF파일명") if pdf else unit.get("별표HWP파일명")) or f"별표{number}.{'pdf' if pdf else 'hwp'}",
+            file_name=(unit.get("별표PDF파일명") if pdf else unit.get("별표HWP파일명")) or f"{label}{number}.{'pdf' if pdf else 'hwp'}",
             text=text,
             layout=layout,
         ))
@@ -93,7 +105,8 @@ def unique_numbers(annexes: list[Annex]) -> list[Annex]:
     return result
 
 
-def law_annexes(record: dict) -> list[Annex]:
+def law_annexes(record: dict, body: str = "") -> list[Annex]:
+    """body 는 행정규칙 쪽과 호출 모양을 맞추기 위한 것이다(법령 서식은 넣지 않는다)."""
     return annexes_from_units((((record or {}).get("법령") or {}).get("별표") or {}).get("별표단위"))
 
 
@@ -120,11 +133,12 @@ def adrule_attachment_files(record: Optional[dict], keep: Callable[[str], bool])
     return by_stem
 
 
-def adrule_annexes(record: dict) -> list[Annex]:
+def adrule_annexes(record: dict, body: str) -> list[Annex]:
+    """body 는 이 문서의 저장 본문(`annex_units.stored_body`) — 첨부 원문이 본문인 고시는 상세 응답 조문과 다르다."""
     service = (record or {}).get("AdmRulService") or {}
     units = (service.get("별표") or {}).get("별표단위") if isinstance(service.get("별표"), dict) else None
     if units:
-        return annexes_from_units(units)
+        return annexes_from_units(units, body)
     by_stem = adrule_attachment_files(record, lambda stem: "별표" in stem)
     annexes = []
     for stem, (link, name) in by_stem.items():
@@ -173,6 +187,38 @@ def stored_unrestored_annexes(collection, doc_id) -> set[str]:
             != TABLE_RESTORED_QUALITY["table_source"]}
 
 
+def _form_verdict(annex: Annex, content: str, status: Optional[str]) -> str:
+    """자료 별지 판정(content·status 는 파일 추출 결과, 파일이 없으면 API 글). "API 글 있음" = `annex.layout` 에
+    `[별지 …]` 머리표와 별지 제목 줄 말고도 글이 있고, 빈 서식(`is_blank_form`)이 아니다. 제목뿐이면 "없음" 이다.
+
+    | 파일 결과                 | API 글 있음     | API 글 없음           |
+    |---------------------------|-----------------|-----------------------|
+    | 작성 빈칸(서명·귀하 등)    | "rejected"      | "rejected"            |
+    | partial·failed 인데 글 0   | "api"           | "failed"(재시도)      |
+    | 온전히 읽었는데 글 0       | "api"           | "empty"(`form_empty`) |
+    | 표의 데이터 칸이 모두 빔   | "api"           | "rejected"(서식)      |
+    | 그 밖                     | "file"          | "file"                |
+
+    "api" 는 API 글을 `api_text` 로, "file" 은 읽힌 글을 저장한다(partial 이면 품질 경고). 내려받기·서버·추출 오류는
+    파일 결과가 아니라서 여기 오지 않고 문서 실패다."""
+    if has_fill_in(content):
+        return "rejected"
+    api = has_text_beyond_title(annex.layout, annex.title) and not is_blank_form(annex.layout)
+    if not content.strip():
+        if api:
+            return "api"
+        return "failed" if status in {"partial", "failed"} else "empty"
+    if table_has_values(content) is False:
+        return "api" if api else "rejected"
+    return "file"
+
+
+def _skip_empty_form(annex: Annex) -> None:
+    """글이 없는 자료 별지는 그 별지만 뺀다. 문서를 실패로 두면 날마다 다시 받는다."""
+    note_annex("form_empty")
+    logger.warning("%s %s: 읽은 글이 없는 별지라 넣지 않음", annex.article_number, annex.title)
+
+
 def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str], dict]] = None,
                    reference_text: str = "", keep_pdf_tables: Collection[str] = ()) -> list[dict]:
     """별표마다 조문과 같은 모양의 행을 만든다. 하나라도 못 읽으면 예외(호출하는 쪽이 실패로 센다).
@@ -180,8 +226,15 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
     extract = extract or call_extract_text
     articles = []
     for annex in annexes:
+        document, empty_status = None, None
         if annex.url:
-            document = download_and_extract(annex.url, annex.file_name, extract=extract)
+            try:
+                document = download_and_extract(annex.url, annex.file_name, extract=extract)
+            except EmptyDocumentText as e:
+                if not is_form_annex_number(annex.article_number):
+                    raise
+                empty_status = e.status
+        if document is not None:
             content, status, source = document["structured_text"].strip(), document.get("extraction_status"), annex.file_name
             blocks = document.get("document_blocks") or []
             metadata = document.get('extraction_metadata') or {}
@@ -204,8 +257,24 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
                 logger.warning("%s %s: 깨진 글자(사용자 정의 영역 문자) %d개 — 원본 PDF 의 글꼴 문제라 그대로 저장",
                                annex.article_number, annex.title, private_use_count(content))
         else:
-            # 원본 파일이 없는 별표: Open API 가 준 글(선 그림 표)을 그대로 쓴다.
+            # 원본 파일이 없는 별표: Open API 가 준 글(선 그림 표)을 그대로 쓴다. 글이 빈 자료 별지 파일도 여기로 온다
+            # (`annex.text` 는 파일이 있으면 비어 있다).
             content, status, source, blocks, failed_pages, quality = annex.text.strip(), "api_text", "", [], [], {}
+            status = empty_status or status
+        if is_form_annex_number(annex.article_number):
+            verdict = _form_verdict(annex, content, status)
+            if verdict == "empty":
+                _skip_empty_form(annex)
+                continue
+            if verdict == "failed":
+                raise ValueError(f"{annex.article_number}: 별지 글을 읽지 못함({status})")
+            if verdict == "rejected":
+                note_annex("form_rejected")
+                logger.warning("%s %s: 빈 서식인 별지라 넣지 않음", annex.article_number, annex.title)
+                continue
+            if verdict == "api":
+                logger.warning("%s %s: 파일에서 값을 읽지 못해 API 별표 글을 저장", annex.article_number, annex.title)
+                content, status, source, blocks, failed_pages, quality = annex.layout.strip(), "api_text", "", [], [], {}
         articles.append({
             "article_number": annex.article_number,
             "article_number_numeric": None,
@@ -233,7 +302,7 @@ def _pages(numbers) -> str:
 def collect_annex_articles(kind: str, record: Optional[dict], logger,
                            extract: Optional[Callable[[bytes, str], dict]] = None,
                            doc_id: Optional[str] = None, title: str = "",
-                           keep_pdf_tables: Collection[str] = ()) -> tuple[list[dict], int]:
+                           keep_pdf_tables: Collection[str] = (), body: str = "") -> tuple[list[dict], int]:
     """텍스트가 있는 fallback은 성공, 실제 추출 불가는 실패. 품질 정보는 별도 보존한다."""
     title = title or record_title(kind, record)
 
@@ -246,7 +315,7 @@ def collect_annex_articles(kind: str, record: Optional[dict], logger,
         logger.error("별표 목록 조회 실패(Open API) — 다음 실행에서 다시 시도")
         failed(LAWGOKR_API_ERROR, "별표 목록 조회 실패")
         return [], 1
-    annexes = law_annexes(record) if kind == "law" else adrule_annexes(record)
+    annexes = (law_annexes if kind == "law" else adrule_annexes)(record, body)
     if not annexes:
         return [], 0
     articles, failures = [], []

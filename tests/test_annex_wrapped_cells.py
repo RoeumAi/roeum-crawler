@@ -91,7 +91,24 @@ def test_content_and_blocks_change_together_across_split_blocks():
 
 def test_blocks_are_compared_after_the_same_cleanup():
     content, blocks = rejoin(STORED, [_text(STORED.replace("\n", "<br>"))], LAYOUT)
-    assert content == FIXED and blocks == [_text(FIXED)]
+    assert content == FIXED and blocks == [_text(FIXED.replace("\n", "<br>"))]
+
+
+def test_only_matched_block_lines_are_rewritten():
+    other = "| 가<br>나 | 다 |"
+    content, blocks = rejoin(STORED, [_text(f"{other}\n{STORED}\n끝<br>줄")], LAYOUT)
+    assert content == FIXED and blocks == [_text(f"{other}\n{FIXED}\n끝<br>줄")]
+    # 맞은 조각과 같은 원문 줄의 다른 글과 `<br>` 는 그대로다
+    assert rejoin(STORED, [_text("앞<br/>" + STORED)], LAYOUT) == (FIXED, [_text("앞<br/>" + FIXED)])
+
+
+def test_merged_blocks_keep_source_pages():
+    rows = STORED.split("\n")
+    split = [{**_text("\n".join(rows[:2])), "source_pages": [1]},
+             {**_text("\n".join(rows[2:])), "source_pages": [2], "role": "heading"}]
+    _, blocks = rejoin(STORED, split, LAYOUT)
+    assert blocks[0]["source_pages"] == [1, 2]
+    assert [b["source_pages"] for b in blocks[1:]] in ([], [[2]])
 
 
 def test_nothing_changes_when_blocks_do_not_match():

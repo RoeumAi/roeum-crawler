@@ -12,6 +12,8 @@ from typing import Optional
 from scripts.core.annex_box_table import HANGUL_ORDER, joint, marker_of, spacing_corpus
 from scripts.utils.annex_text import clean_annex_text
 
+_BR = re.compile(r"(<br\s*/?>)", re.IGNORECASE)
+
 _RULE = re.compile(r"[─━┄┅┈┉╌╍═]")
 _SEPARATOR = re.compile(r"[│┃║]")
 _MAX_TAIL = 4  # 다음 줄로 넘어간 낱말 끝의 글자 수 상한("업")
@@ -95,13 +97,30 @@ def _content_lines(content: list) -> list:
     return [(number, _squash_spaces(line)) for number, line in enumerate(content) if line.strip()]
 
 
+def _units(text: str) -> list:
+    """원문 블록 글 → [[앞 구분자, 글]]. 구분자는 줄바꿈 또는 `<br>` 이다(`|` 로 시작하는 표 줄은 나누지 않는다)."""
+    units = []
+    for number, line in enumerate(text.split("\n")):
+        parts = [line] if line.lstrip(" \t").startswith("|") else _BR.split(line)
+        for at in range(0, len(parts), 2):
+            units.append([parts[at - 1] if at else ("\n" if number else ""), parts[at]])
+    return units
+
+
+def _text_of(units: list) -> str:
+    return "".join(separator + text for separator, text in units)
+
+
 def _block_lines(blocks: list, texts: dict) -> list:
-    """이어진 글 블록의 줄을 한 줄기로. 표·그림 블록 자리에는 어떤 글과도 맞지 않는 표시를 둔다."""
+    """이어진 글 블록의 줄을 한 줄기로. 표·그림 블록 자리에는 어떤 글과도 맞지 않는 표시를 둔다.
+
+    정리(`clean_annex_text`)는 찾기에만 쓴다. 자리는 원문 글의 조각 번호라 맞은 조각만 바꿀 수 있다.
+    """
     lines = []
     for index in range(len(blocks)):
         if index in texts:
-            lines += [((index, number), _squash_spaces(line))
-                      for number, line in enumerate(texts[index]) if line.strip()]
+            lines += [((index, number), _squash_spaces(clean_annex_text(text)))
+                      for number, (_, text) in enumerate(texts[index]) if text.strip()]
         else:
             lines.append((None, None))
     return lines
@@ -111,7 +130,7 @@ def rejoin(content: str, blocks: list, layout: str) -> tuple[str, list]:
     """'칸 줄 … 다른 칸 … 칸 줄' 꼴로 흩어진 행을 `content` 와 `document_blocks` 에서 함께 잇는다.
 
     화면은 blocks 를 쓰므로 한쪽만 고치지 않는다: blocks 가 있는데 content 와 같은 수만큼 맞지 않으면 그 행은 둘 다
-    그대로 둔다. blocks 는 content 와 같은 정리(`clean_annex_text`)를 거친 줄로 맞춘다.
+    그대로 둔다. blocks 는 content 와 같은 정리(`clean_annex_text`)를 거친 줄로 찾고, 원문의 맞은 조각만 바꾼다.
     """
     original, blocks = str(content or ""), list(blocks or [])
     wrapped = wrapped_cells(layout)
@@ -129,7 +148,7 @@ def rejoin(content: str, blocks: list, layout: str) -> tuple[str, list]:
         found = _matches(in_content, expected)
         if not found:
             continue
-        texts = {index: clean_annex_text(block.get("text") or "").split("\n")
+        texts = {index: _units(block.get("text") or "")
                  for index, block in enumerate(blocks) if block.get("kind") == "text"}
         in_blocks = _block_lines(blocks, texts)
         found_in_blocks = _matches(in_blocks, expected)
@@ -138,18 +157,40 @@ def rejoin(content: str, blocks: list, layout: str) -> tuple[str, list]:
         for start in reversed(found):
             first, last = in_content[start][0], in_content[start + 2][0]
             lines[first:last + 1] = [merged]
+        joined_blocks = []
         for start in reversed(found_in_blocks):
-            _merge_in_blocks(texts, [spot for spot, _ in in_blocks[start:start + 3]], merged)
-        touched = {spot[0] for start in found_in_blocks for spot, _ in in_blocks[start:start + 3]}
-        blocks = [{**block, "text": "\n".join(texts[index])} if index in touched else block
-                  for index, block in enumerate(blocks) if index not in touched or any(t.strip() for t in texts[index])]
+            spots = [spot for spot, _ in in_blocks[start:start + 3]]
+            _merge_in_blocks(texts, spots, merged)
+            joined_blocks.append(sorted({index for index, _ in spots}))
+        blocks = _rebuilt(blocks, texts, joined_blocks)
     return "\n".join(lines), blocks
 
 
+def _rebuilt(blocks: list, texts: dict, joined_blocks: list) -> list:
+    """바뀐 글을 블록에 넣는다. 여러 블록을 이었으면 첫 블록이 쪽 번호 등을 모두 갖고, 빈 블록은 뺀다."""
+    result, emptied = list(blocks), set()
+    for indexes in joined_blocks:
+        first, *rest = indexes
+        for index in indexes:
+            result[index] = {**result[index], "text": _text_of(texts[index])}
+            if not any(text.strip() for _, text in texts[index]):
+                emptied.add(index)
+        for index in rest:
+            kept, other = result[first], result[index]
+            kept = {**other, **kept}
+            if "source_pages" in kept:
+                kept["source_pages"] = sorted({*(result[first].get("source_pages") or []),
+                                               *(other.get("source_pages") or [])})
+            result[first] = kept
+    return [block for index, block in enumerate(result) if index not in emptied]
+
+
 def _merge_in_blocks(texts: dict, spots: list, merged: str) -> None:
-    """맞은 줄들(블록 번호, 줄 번호)을 지우고 첫 줄 자리에 이은 글을 둔다."""
+    """맞은 조각들(블록 번호, 조각 번호)을 지우고 첫 조각 자리에 이은 글을 둔다."""
     first_block = spots[0][0]
     for index in sorted({block for block, _ in spots}, reverse=True):
         numbers = [number for block, number in spots if block == index]
-        replacement = [merged] if index == first_block else []
-        texts[index][min(numbers):max(numbers) + 1] = replacement
+        units, low = texts[index], min(numbers)
+        units[low:max(numbers) + 1] = [[units[low][0], merged]] if index == first_block else []
+        if units:
+            units[0][0] = ""

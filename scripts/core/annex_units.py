@@ -55,6 +55,47 @@ def is_annex_unit(unit: dict) -> bool:
     return str(unit.get("별표구분") or "").strip() in ("", "별표")
 
 
+FORM_OPEN, FORM_CLOSE = r"\[<【〔「", r"\]>】〕」"  # 별지를 감싸는 괄호
+# 빈 양식을 부르는 말
+_FORM_WORD = (r"(?:서식|양식|대장|명부|위촉장|확인증|"
+              r"(?:신청|청구|신고|보고|확인|통지|통보|증명|계획|동의|명세|결정|확약|위임)서)")
+# 본문이 표를 별지로 넘기는 말("별지와 같다"·"별지 제1호와 같다"). "…호 서식과 같다", "…와 같은 신청서"는 빈 양식을 가리키므로
+# 해당하지 않는다.
+FORM_REFERENCE = re.compile(
+    r"별지(?:\s*(?:제\s*)?(\d+)\s*호?)?\s*[)" + FORM_CLOSE + r"]?\s*[와과]\s*같"
+    r"(?![은이][^.,\n]{0,20}?" + _FORM_WORD + ")")
+# "…서식은 별지와 같다"처럼 별지 앞의 주어가 빈 양식인 경우
+_FORM_SUBJECT = re.compile(_FORM_WORD + r"[은는이가]\s*[\[<(【]?\s*$")
+# 작성자가 채우는 빈칸 — 자료 표에는 없다
+_FILL_IN = re.compile(r"서명\s*또는\s*(?:날\s*)?인|\(\s*서명|\(\s*인\s*\)|귀\s*하|귀\s*중|접수\s*번호|년\s{2,}월\s{2,}일")
+
+
+def data_form_references(body: str) -> set[str]:
+    """본문이 "…와 같다"로 내용을 넘긴 별지 번호(번호 없으면 ""). 서식을 가리키는 문장은 뺀다."""
+    text = str(body or "")
+    return {m.group(1) or "" for m in FORM_REFERENCE.finditer(text)
+            if not _FORM_SUBJECT.search(text[max(0, m.start() - 20):m.start()])}
+
+
+def is_data_form_unit(unit: dict, body: str, form_count: int) -> bool:
+    """`별지` 단위가 빈 서식이 아니라 본문 자료(요율표 등)인가: 본문이 그 별지로 내용을 넘기고, 제목이 서식·삭제가
+    아니며, 글에 작성자가 채우는 빈칸이 없다. form_count 는 같은 문서의 별지 단위 수다."""
+    if str(unit.get("별표구분") or "").strip() != "별지":
+        return False
+    referred = data_form_references(body)
+    number = annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", ""))
+    if not (number in referred or ("" in referred and (not number or form_count == 1))
+            or (not number and referred == {"1"})):
+        return False
+    title = str(unit.get("별표제목") or "")
+    if is_deleted_title(title) or re.search(_FORM_WORD, title):
+        return False
+    content = unit.get("별표내용")
+    lines = content if isinstance(content, list) else [content]
+    text = "\n".join(str(line) for part in lines for line in (part if isinstance(part, list) else [part]) if line)
+    return not _FILL_IN.search(text)
+
+
 def annex_number(number: str, branch: str = "") -> str:
     """API 의 별표번호 '0001'·가지번호 '02' → '1'·'1의2'. 번호 없음('0000')은 ''."""
     main = int(number) if str(number).strip().isdecimal() else 0

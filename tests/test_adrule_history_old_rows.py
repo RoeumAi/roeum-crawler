@@ -10,6 +10,7 @@ from bson import ObjectId, json_util
 from scripts.adrule import history_import as hi
 from scripts.adrule.logic import scraper
 from scripts.adrule.logic.scraper import SaveTarget
+from scripts.core.annex_units import FORM_REFERENCE
 from scripts.core.database.memory_db import MemoryDB
 from scripts.core.flows.refresh_current_status_flow import refresh_collection
 from scripts.migrations import adrule_history_to_adrule as move
@@ -199,7 +200,7 @@ class HeldAndBracketTest(unittest.TestCase):
     def test_every_bracket_pair_is_a_reference_and_a_heading(self):
         for opening, closing in zip("[<【〔「", "]>】〕」"):
             with self.subTest(opening):
-                self.assertTrue(hi.FORM_REFERENCE.search(f"요율은 {opening}별지 1{closing}과 같다."))
+                self.assertTrue(FORM_REFERENCE.search(f"요율은 {opening}별지 1{closing}과 같다."))
                 self.assertTrue(hi.FORM_HEADING.search(f"{opening}별지 1{closing}\n업종 요율"))
 
     def test_missing_form_table_is_held_not_failed(self):

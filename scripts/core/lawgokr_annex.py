@@ -20,7 +20,7 @@ from typing import Callable, Collection, Optional
 import requests
 
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
-from scripts.core.annex_units import DOWNLOAD_BASE, annex_number, is_annex_unit
+from scripts.core.annex_units import DOWNLOAD_BASE, annex_number, is_annex_unit, is_data_form_unit
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
 )
@@ -56,12 +56,20 @@ def _flatten(value) -> str:
     return str(value or "").rstrip()
 
 
-def annexes_from_units(units) -> list[Annex]:
+def annexes_from_units(units, body: str = "") -> list[Annex]:
+    """body(행정규칙 조문 글)가 "별지와 같다"로 넘긴 자료 별지는 별표처럼 넣는다. 번호는 실제 별표와 겹치지 않게
+    번호 없는 "별표"로 두고(서버·검색이 "별표…"를 별표로 읽는다), 별지 번호는 제목에 남긴다."""
+    units = _as_list(units)
+    forms = sum(str(u.get("별표구분") or "").strip() == "별지" for u in units if isinstance(u, dict))
+    selected = [(u, False) for u in units if is_annex_unit(u)]  # 그 밖의 서식은 빈 양식이라 넣지 않는다
+    selected += [(u, True) for u in units if is_data_form_unit(u, body, forms)]
     annexes = []
-    for unit in _as_list(units):
-        if not is_annex_unit(unit):
-            continue  # 별지 서식은 빈 양식이라 넣지 않는다
+    for unit, is_form in selected:
         number = annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", ""))
+        label = "별지" if is_form else "별표"
+        heading = f"[{label} {number}]".replace(f"[{label} ]", f"[{label}]")
+        if is_form:
+            number = ""
         title = (unit.get("별표제목") or "").strip()
         pdf, hwp = unit.get("별표서식PDF파일링크"), unit.get("별표서식파일링크")
         link = pdf or hwp or ""
@@ -71,9 +79,9 @@ def annexes_from_units(units) -> list[Annex]:
             continue
         annexes.append(Annex(
             article_number=f"별표{number}",
-            title=f"[별표 {number}] {title}".replace("[별표 ]", "[별표]").strip(),
+            title=f"{heading} {title}".strip(),
             url=(DOWNLOAD_BASE + link if link.startswith("/") else link),
-            file_name=(unit.get("별표PDF파일명") if pdf else unit.get("별표HWP파일명")) or f"별표{number}.{'pdf' if pdf else 'hwp'}",
+            file_name=(unit.get("별표PDF파일명") if pdf else unit.get("별표HWP파일명")) or f"{label}{number}.{'pdf' if pdf else 'hwp'}",
             text=text,
             layout=layout,
         ))
@@ -124,7 +132,7 @@ def adrule_annexes(record: dict) -> list[Annex]:
     service = (record or {}).get("AdmRulService") or {}
     units = (service.get("별표") or {}).get("별표단위") if isinstance(service.get("별표"), dict) else None
     if units:
-        return annexes_from_units(units)
+        return annexes_from_units(units, "\n".join(_strings(service.get("조문내용"))))
     by_stem = adrule_attachment_files(record, lambda stem: "별표" in stem)
     annexes = []
     for stem, (link, name) in by_stem.items():

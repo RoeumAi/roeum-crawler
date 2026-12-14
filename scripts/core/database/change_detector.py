@@ -287,9 +287,11 @@ class ArticleDiffBuilder:
         """
         old_rows = {a["article_number"]: a for a in old_articles if a.get("article_number")}
         new_rows = {a["article_number"]: a for a in new_articles if a.get("article_number")}
-        # 옛 판본에 자료 별지 행이 하나도 없으면(별지를 저장하기 전 판본) 새 판본의 별지는 비교에서 뺀다.
-        if not any(is_form_annex_number(n) for n in old_rows):
-            new_rows = {n: row for n, row in new_rows.items() if not is_form_annex_number(n)}
+        # 자료 별지는 두 판본 모두에 행이 있을 때만 비교한다. 한쪽이 비면(별지를 저장하기 전 판본, 저장 실패)
+        # '신설'·'삭제'로 잘못 보이지 않게 양쪽에서 뺀다.
+        if not all(any(is_form_annex_number(n) for n in rows) for rows in (old_rows, new_rows)):
+            old_rows, new_rows = ({n: row for n, row in rows.items() if not is_form_annex_number(n)}
+                                  for rows in (old_rows, new_rows))
 
         diffs = []
         for article_number in set(old_rows) | set(new_rows):

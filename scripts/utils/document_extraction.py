@@ -149,9 +149,12 @@ def usable_document(extracted: dict) -> dict:
     structured = extracted.get("structured_text")
     raw = extracted.get("full_text")
     text = structured if isinstance(structured, str) and structured.strip() else raw
-    read = extracted.get("is_success") is True or extracted.get("extraction_status") == "partial"
-    if not isinstance(text, str) or not text.strip() or not read:
-        error = EmptyDocumentText if read else ValueError  # 읽었는데 빈 글 / 추출 실패
+    partial = extracted.get("extraction_status") == "partial"
+    succeeded = extracted.get("is_success") is True
+    if not isinstance(text, str) or not text.strip() or not (succeeded or partial):
+        # 온전히 읽었는데 빈 글만 '빈 문서'다. 일부만 읽어 빈 것은 다시 받아야 하는 추출 실패다.
+        complete = succeeded and extracted.get("extraction_status") not in {"partial", "failed"}
+        error = EmptyDocumentText if complete else ValueError
         raise error("Document extraction returned no usable text")
     metadata = dict(extracted.get("extraction_metadata") or {})
     projection = dict(metadata.get("paragraph_projection") or {})

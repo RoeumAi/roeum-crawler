@@ -21,8 +21,8 @@ import requests
 
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
 from scripts.core.annex_units import (
-    DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, has_fill_in, is_annex_unit, is_data_form_unit,
-    is_deleted_title, is_form_annex_number, table_has_values,
+    DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, has_fill_in, is_annex_unit, is_blank_form,
+    is_data_form_unit,    is_deleted_title, is_form_annex_number, table_has_values,
 )
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
@@ -189,10 +189,10 @@ def stored_unrestored_annexes(collection, doc_id) -> set[str]:
 
 def _form_verdict(annex: Annex, content: str, status: Optional[str]) -> Optional[str]:
     """자료 별지를 저장할 글로 한 번 더 본다. 빈 서식(작성 빈칸, 또는 온전히 읽었는데 데이터 칸이 빔)이면 None,
-    파일 글이나 표는 비었는데 API 표에 값이 있으면 "api"(API 글을 저장), 글이 없고 API 에도 값이 없으면 "empty",
-    그 밖은 "file"(읽힌 글을 저장, 품질은 상태에 남는다)."""
+    "api"(API 글을 저장)는 파일 글이 비었고 API 글이 빈 서식이 아니거나(줄 글 포함), 파일 표가 비었는데 API 표에 값이
+    있을 때. 글이 없고 API 글도 쓸 수 없으면 "empty", 그 밖은 "file"(읽힌 글을 저장, 품질은 상태에 남는다)."""
     if not content.strip():
-        return "api" if table_has_values(annex.layout) else "empty"
+        return "api" if annex.layout.strip() and not is_blank_form(annex.layout) else "empty"
     if has_fill_in(content):
         return None
     blank = table_has_values(content) is False

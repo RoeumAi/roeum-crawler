@@ -10,7 +10,7 @@ from scripts.adrule.history_import import missing_form_tables
 from scripts.core.annex_audit import (
     KINDS, PROJECTION, StoredDocument, absent_annexes, document_body, find_gaps, missing_count, repair_document, stored_documents,
 )
-from scripts.core.annex_units import data_form_references, is_blank_form, is_data_form_unit, stored_body
+from scripts.core.annex_units import data_form_references, is_blank_form, is_data_form_unit, stored_body, table_has_values
 from scripts.core.database.change_detector import ArticleDiffBuilder
 from scripts.core.database.memory_db import MemoryDB
 from scripts.core.flows.refresh_current_status_flow import comparable_articles
@@ -107,7 +107,7 @@ class DataFormAnnexTest(unittest.TestCase):
                 self.assertEqual((report.annex_counts["partial"], report.annex_counts["form_rejected"]), (1, 0))
 
     def test_form_with_empty_text_is_skipped_without_failing_the_document(self):
-        for text, status in (("", "complete"), ("  ", "partial"), ("<br>", "complete")):
+        for text, status in (("", "complete"), ("<br>", "complete")):
             with self.subTest(f"{text!r} {status}"):
                 report = start_run_report("adrule")
                 with patch("scripts.core.lawgokr_annex.requests.get"):
@@ -140,13 +140,30 @@ class DataFormAnnexTest(unittest.TestCase):
 
     def test_empty_file_text_is_replaced_by_the_api_table(self):
         api = _annexes(RECORDS["rate_2026"])[0].layout.strip()
-        for text, status in (("", "complete"), ("  ", "partial"), ("<br>", "complete")):
+        for text, status in (("", "complete"), ("<br>", "complete")):
             with self.subTest(f"{text!r} {status}"):
                 report = start_run_report("adrule")
                 with patch("scripts.core.lawgokr_annex.requests.get"):
                     (row,) = annex_articles(_annexes(RECORDS["rate_2026"]), extract=_parsed(text, status))
                 self.assertEqual((row["content"], row["annex"]["pdf_extraction_status"]), (api, "api_text"))
                 self.assertEqual(report.annex_counts["form_empty"], 0)
+
+    def test_empty_file_text_is_replaced_by_plain_line_api_text(self):
+        # 2021년 요율 고시의 API 글은 선 그림 표가 아닌 줄 글이다.
+        (annex,) = _annexes(RECORDS["rate_2021"])
+        self.assertIsNone(table_has_values(annex.layout))
+        with patch("scripts.core.lawgokr_annex.requests.get"):
+            (row,) = annex_articles([annex], extract=_parsed(""))
+        self.assertEqual((row["content"], row["annex"]["pdf_extraction_status"]), (annex.layout.strip(), "api_text"))
+        self.assertIn("석탄광업 및 채석업", row["content"])
+
+    def test_partial_extraction_with_no_text_is_a_failure(self):
+        # 일부만 읽어 글이 0 이면(스캔본) '내용 없음'이 아니라 다시 받을 추출 실패다.
+        report = start_run_report("adrule")
+        with patch("scripts.core.lawgokr_annex.requests.get"):
+            rows, failed = collect_annex_articles("adrule", RECORDS["rate_2015"], Mock(),
+                                                  body=_body(RECORDS["rate_2015"]), extract=_parsed("", "partial"))
+        self.assertEqual((rows, failed, report.annex_counts["form_empty"]), ([], 1, 0))
 
     def test_reextract_reports_a_rejected_form_instead_of_crashing(self):
         db = MemoryDB()
@@ -190,6 +207,8 @@ class DataFormAnnexTest(unittest.TestCase):
         self.assertEqual(changed([body], [body, form]), [])                                     # 시행 예정 경로
         self.assertEqual(changed([body], [body, annex, form]), [("별표1", "신설")])              # 진짜 별표는 그대로
         self.assertEqual(changed([body, form], [body, {**form, "content": "새 요율"}]), [("별표-별지", "개정")])
+        self.assertEqual(changed([body, form], [body]), [])                                     # 새 판본에 별지 저장 실패
+        self.assertEqual(changed([body, form], [body, annex]), [("별표1", "신설")])
 
     def test_form_or_deleted_title_is_excluded(self):
         for title in ("지급 신청서", "현황 통보 서식", "삭제 <2025. 1. 1.>"):

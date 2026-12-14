@@ -69,6 +69,9 @@ FORM_NUMBER = r"(?:\s*(?:제\s*)?(\d+)(?:\s*호)?(?:\s*의\s*(\d+))?(?:\s*호)?)
 _FORM_MARK = re.compile(rf"^\s*[{FORM_OPEN}]\s*별지{FORM_NUMBER}[^{FORM_CLOSE}\n]{{0,10}}[{FORM_CLOSE}]")
 _FORM_WORD = (r"(?:서식|양식|대장|명부|위촉장|확인증|"
               r"(?:신청|청구|신고|보고|확인|통지|통보|증명|계획|동의|명세|결정|확약|위임)서)")
+# 글 첫머리의 단위 머리표("[별지 1]"·"[붙임 1]"·"<별첨>")
+_UNIT_MARK = re.compile(
+    rf"^\s*[{FORM_OPEN}]\s*(?:별지|붙\s*임|별\s*첨){FORM_NUMBER}[^{FORM_CLOSE}\n]{{0,10}}[{FORM_CLOSE}]")
 # 본문이 표를 별지로 넘기는 말("별지와 같다"·"별지 제1호와 같다"). "…호 서식과 같다", "…와 같은 신청서"는 빈 양식을 가리키므로
 # 해당하지 않는다.
 FORM_REFERENCE = re.compile(
@@ -161,10 +164,13 @@ def has_fill_in(text: str) -> bool:
 
 
 def has_text_beyond_title(text: str, title: str) -> bool:
-    """`[별지 …]` 머리표와 별지 제목 줄을 빼고도 글이 남는가. title 은 단위 제목(머리표가 붙어 있어도 된다)."""
+    """`[별지 …]`·`[붙임 …]`·`[별첨]` 머리표와 단위 제목을 빼고도 글이 남는가. title 은 단위 제목(머리표가 붙어 있어도
+    된다). 제목이 여러 줄로 나뉘어 있어도 제목뿐이면 글이 없는 것이다."""
     def bare(line: str) -> str:
-        return re.sub(r"\s", "", _FORM_MARK.sub("", line))
-    return any(bare(line) not in ("", bare(title)) for line in str(text or "").splitlines())
+        return re.sub(r"\s", "", _UNIT_MARK.sub("", line))
+    name = bare(title)
+    lines = [line for line in map(bare, str(text or "").splitlines()) if line not in ("", name)]
+    return bool(lines) and "".join(lines) != name
 
 
 def table_has_values(text: str) -> Optional[bool]:

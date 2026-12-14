@@ -15,6 +15,7 @@ from scripts.core.annex_audit import (
     repair_document,
 )
 from scripts.core.annex_units import (
+    has_text_beyond_title,
     is_form_annex_number,
     is_unlisted_annex_number,
     stored_body,
@@ -92,34 +93,67 @@ class AttachmentUnitTest(unittest.TestCase):
             result = repair_document(None, KINDS["adrule"], document, record, extract=extract, attachments=True)
         self.assertEqual((len(fetched), len(result.failures)), (3, 3))
 
-    def test_empty_attachment_file_falls_back_to_api_text_or_is_skipped(self):
-        def empty(url, name, extract):
-            raise EmptyDocumentText("failed")
+    def test_title_only_api_text_is_not_text(self):
+        title = "[붙임 1] 정규직 전환 가이드라인"
+        for text in ("", "[붙임 1]", "[붙임1] 정규직 전환 가이드라인", "<붙 임 1>\n정규직 전환 가이드라인",
+                     "【별첨】 정규직 전환 가이드라인", "정규직 전환\n가이드라인", "[붙임 1의2]\n\n정규직 전환 가이드라인"):
+            with self.subTest(text=text):
+                self.assertFalse(has_text_beyond_title(text, title))
+        for text in ("[붙임 1] 정규직 전환 가이드라인\n1. 개요", "정규직 전환 가이드라인 2017. 7. 20."):
+            with self.subTest(text=text):
+                self.assertTrue(has_text_beyond_title(text, title))
+        self.assertFalse(has_text_beyond_title("[별첨]\n인증기관", "[별첨] 인증기관"))
+
+    def test_empty_attachment_file(self):
+        def empty(status):
+            def read(url, name, extract):
+                raise EmptyDocumentText(status)
+            return mock.patch("scripts.core.lawgokr_annex.download_and_extract", read)
 
         annex = adrule_annexes(RECORDS[ZEB], "")[0]
-        with mock.patch("scripts.core.lawgokr_annex.download_and_extract", empty):
-            (row,) = annex_articles([annex], extract=parsed)
-            self.assertIn("인증기관명", row["content"])
-            self.assertEqual(row["annex"]["pdf_extraction_status"], "api_text")
-            self.assertEqual(annex_articles([replace(annex, layout="")], extract=parsed), [])
-            with self.assertRaises(EmptyDocumentText):  # 별표는 지금처럼 문서 실패
-                annex_articles([replace(annex, article_number="별표1")], extract=parsed)
+        title_only = replace(annex, layout=annex.title)
+        for status in ("complete", "partial", "failed"):
+            with self.subTest(status), empty(status):  # API 글이 있으면 상태와 관계없이 그 글
+                (row,) = annex_articles([annex], extract=parsed)
+                self.assertIn("인증기관명", row["content"])
+                self.assertEqual(row["annex"]["pdf_extraction_status"], "api_text")
+        with empty("complete"):
+            self.assertEqual(annex_articles([title_only], extract=parsed), [])
+        for status in ("partial", "failed"):
+            with self.subTest(status), empty(status), self.assertRaises(ValueError):
+                annex_articles([title_only], extract=parsed)
+        with empty("complete"), self.assertRaises(EmptyDocumentText):  # 별표는 지금처럼 문서 실패
+            annex_articles([replace(annex, article_number="별표1")], extract=parsed)
+        self.assertEqual(annex_articles([replace(title_only, url="")], extract=parsed), [])
 
     def test_attachment_unit_files_are_not_read_as_notice_body(self):
-        def files(*names):
-            return {"첨부파일링크": [f"l{i}" for i in range(len(names))], "첨부파일명": list(names)}
+        def unit(kind, number, title, branch="00"):
+            return {"별표구분": kind, "별표번호": number, "별표가지번호": branch, "별표제목": title}
 
-        unit = {"별표구분": "붙임", "별표번호": "0001", "별표제목": "정규직 전환 가이드라인"}
-        record = {"AdmRulService": {"첨부파일": files("고용 기준 고시.hwp", "[붙임 1] 정규직 전환 가이드라인.hwp", "붙임2.hwp"),
-                                    "별표": {"별표단위": [unit]}}}
-        self.assertEqual([name for _, name in notice_files(record)], ["고용 기준 고시.hwp"])
-        # 고시 전문을 "붙임" 이름으로 올린 문서는 그대로 읽는다(단위가 있든 없든)
-        record["AdmRulService"]["첨부파일"] = files("붙임3_위원회 운영 규정 전문.hwpx")
-        self.assertEqual(len(notice_files(record)), 1)
-        del record["AdmRulService"]["별표"]
-        record["AdmRulService"]["첨부파일"] = files("(붙임)2030 자문단 규정.hwp")
-        self.assertEqual(len(notice_files(record)), 1)
+        def read(names, *units):
+            record = {"AdmRulService": {"첨부파일": {"첨부파일링크": [f"l{i}" for i in range(len(names))],
+                                                 "첨부파일명": names},
+                                        "별표": {"별표단위": list(units)}}}
+            return [name for _, name in notice_files(record)]
 
+        guide = unit("붙임", "0001", "정규직 전환 가이드라인")
+        orgs = unit("별첨", "0000", "기관 목록")
+        branch = unit("붙임", "0001", "가지 자료", "02")
+        main = "고용 기준 고시.hwp"
+        for excluded, units in (("[붙임 1] 정규직 전환 가이드라인.hwp", [guide]), ("붙임1_정규직전환 가이드라인.pdf", [guide]),
+                                ("(별첨) 기관 목록.hwp", [orgs]), ("붙임1의2. 가지 자료.hwp", [branch])):
+            with self.subTest(excluded):
+                self.assertEqual(read([main, excluded], *units), [main])
+        for kept in ("[붙임 2] 정규직 전환 가이드라인.hwp", "[별첨 1] 정규직 전환 가이드라인.hwp", "붙임1.hwp",
+                     "붙임1_정규직 전환 가이드라인 전문.hwp", "고시 전문(붙임 기관 목록 포함).hwp", "붙임3_위원회 운영 규정 전문.hwpx"):
+            with self.subTest(kept):
+                self.assertEqual(read([main, kept], guide, orgs), [main, kept])
+        # 빼면 본문 파일이 남지 않으면 빼지 않는다
+        only = "[붙임 1] 정규직 전환 가이드라인.hwp"
+        self.assertEqual(read([only], guide), [only])
+        self.assertEqual(read([only, "개정 이유서.hwp"], guide), [only])
+        # 단위가 없는 고시의 "(붙임)…" 본문은 그대로
+        self.assertEqual(read(["(붙임)2030 자문단 규정.hwp"]), ["(붙임)2030 자문단 규정.hwp"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -267,9 +267,12 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
             # (`annex.text` 는 파일이 있으면 비어 있다).
             content, status, source, blocks, failed_pages, quality = annex.text.strip(), "api_text", "", [], [], {}
             if is_attachment_annex_number(annex.article_number):
-                # 파일에 글이 없는 붙임·별첨은 API 별표 글을 쓰고, 그것도 없으면 이 단위만 뺀다(문서 실패 아님)
+                # 파일에 글이 없는 붙임·별첨은 API 별표 글을 쓴다. 그것도 없으면 파일을 다 읽지 못한 경우는 문서
+                # 실패(다음 실행이 다시 받는다), 온전히 읽었는데 비었거나 파일이 없으면 이 단위만 뺀다.
                 content = annex.layout.strip() if has_text_beyond_title(annex.layout, annex.title) else ""
                 if not content:
+                    if empty_status in {"partial", "failed"}:
+                        raise ValueError(f"{annex.article_number}: 붙임·별첨 글을 읽지 못함({empty_status})")
                     logger.warning("%s %s: 파일·API 글이 모두 없어 넣지 않음", annex.article_number, annex.title)
                     continue
             else:

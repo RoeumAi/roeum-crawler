@@ -164,7 +164,7 @@ def run(db, collections: list, *, only: str = "all", doc_ids: Optional[set] = No
                 totals["filled"] += len(outcome.filled)
                 totals["failed"] += len(outcome.failures)
                 if outcome.rejected:
-                    out(f"  ? 넣지 않음(글이 없거나 빈 서식인 별지): {', '.join(outcome.rejected)}")
+                    out(f"  ? 넣지 않음(빈 서식인 별지): {', '.join(outcome.rejected)}")
                 if outcome.unmatched:
                     out("  ! 번호 불일치: 상세 응답에는 빠진 별표가 없음")
                 for reason, detail in outcome.failures:

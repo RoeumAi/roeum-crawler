@@ -28,7 +28,9 @@ from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
 )
 from scripts.utils.annex_text import clean_annex_text, private_use_count
-from scripts.utils.document_extraction import ExtractServerUnavailable, call_extract_text, usable_document
+from scripts.utils.document_extraction import (
+    EmptyDocumentText, ExtractServerUnavailable, call_extract_text, usable_document,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -187,14 +189,18 @@ def stored_unrestored_annexes(collection, doc_id) -> set[str]:
 
 def _form_status(annex: Annex, content: str, status: Optional[str]) -> Optional[str]:
     """자료 별지를 저장할 글로 한 번 더 보고 추출 상태를 돌려준다. 빈 서식(작성 빈칸, 또는 온전히 읽었는데 데이터 칸이
-    빔)이면 None. 읽힌 글이 있으면 일반 별표처럼 저장하고 부족한 품질만 `partial` 로 남긴다. 글이 비었을 때만 실패다."""
-    if not content.strip():
-        raise ValueError(f"{annex.article_number}: 별지 글을 읽지 못함({status})")
+    빔)이면 None. 읽힌 글이 있으면 일반 별표처럼 저장하고 부족한 품질만 `partial` 로 남긴다."""
     if has_fill_in(content):
         return None
     if status in {"partial", "failed"} or table_has_values(content) is not False:
         return status
     return "partial" if table_has_values(annex.layout) else None  # API 표에는 값이 있는데 파일 표만 빔
+
+
+def _skip_empty_form(annex: Annex) -> None:
+    """글이 없는 자료 별지는 그 별지만 뺀다. 문서를 실패로 두면 날마다 다시 받는다."""
+    note_annex("form_empty")
+    logger.warning("%s %s: 읽은 글이 없는 별지라 넣지 않음", annex.article_number, annex.title)
 
 
 def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str], dict]] = None,
@@ -205,7 +211,13 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
     articles = []
     for annex in annexes:
         if annex.url:
-            document = download_and_extract(annex.url, annex.file_name, extract=extract)
+            try:
+                document = download_and_extract(annex.url, annex.file_name, extract=extract)
+            except EmptyDocumentText:
+                if not is_form_annex_number(annex.article_number):
+                    raise
+                _skip_empty_form(annex)
+                continue
             content, status, source = document["structured_text"].strip(), document.get("extraction_status"), annex.file_name
             blocks = document.get("document_blocks") or []
             metadata = document.get('extraction_metadata') or {}
@@ -231,6 +243,9 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
             # 원본 파일이 없는 별표: Open API 가 준 글(선 그림 표)을 그대로 쓴다.
             content, status, source, blocks, failed_pages, quality = annex.text.strip(), "api_text", "", [], [], {}
         if is_form_annex_number(annex.article_number):
+            if not content.strip():
+                _skip_empty_form(annex)
+                continue
             status = _form_status(annex, content, status)
             if status is None:
                 note_annex("form_rejected")

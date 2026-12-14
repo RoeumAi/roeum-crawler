@@ -140,14 +140,19 @@ def _post_extract_text(service_url: str, pdf_bytes: bytes, filename: str) -> dic
         return response.json()
 
 
+class EmptyDocumentText(ValueError):
+    """추출은 했는데 글이 하나도 없다."""
+
+
 def usable_document(extracted: dict) -> dict:
     """Return available text; completeness is quality metadata, not availability."""
     structured = extracted.get("structured_text")
     raw = extracted.get("full_text")
     text = structured if isinstance(structured, str) and structured.strip() else raw
-    if (not isinstance(text, str) or not text.strip() or
-            not (extracted.get("is_success") is True or extracted.get("extraction_status") == "partial")):
-        raise ValueError("Document extraction returned no usable text")
+    read = extracted.get("is_success") is True or extracted.get("extraction_status") == "partial"
+    if not isinstance(text, str) or not text.strip() or not read:
+        error = EmptyDocumentText if read else ValueError  # 읽었는데 빈 글 / 추출 실패
+        raise error("Document extraction returned no usable text")
     metadata = dict(extracted.get("extraction_metadata") or {})
     projection = dict(metadata.get("paragraph_projection") or {})
     verified = (extracted.get("extraction_status") == "complete" and

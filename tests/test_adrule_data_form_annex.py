@@ -107,6 +107,27 @@ class DataFormAnnexTest(unittest.TestCase):
                                  ([True], 0))
                 self.assertEqual((report.annex_counts["partial"], report.annex_counts["form_rejected"]), (1, 0))
 
+    def test_form_with_empty_text_is_skipped_without_failing_the_document(self):
+        for text, status in (("", "complete"), ("  ", "partial"), ("<br>", "complete")):
+            with self.subTest(f"{text!r} {status}"):
+                report = start_run_report("adrule")
+                with patch("scripts.core.lawgokr_annex.requests.get"):
+                    rows, failed = collect_annex_articles("adrule", _with_units(_form(text="")), Mock(),
+                                                          body="요율은 별지와 같다.", extract=_parsed(text, status))
+                self.assertEqual((rows, failed, report.annex_counts["form_empty"]), ([], 0, 1))
+        (line,) = annex_lines({"adrule": {"annex": dict(report.annex_counts)}})
+        self.assertIn("내용 없이 뺀 별지 1", line)
+        # 문서는 저장되고, 과거본 넣기는 '저장 실패'가 아니라 별지 표 누락 보류로 본다.
+        self.assertEqual(missing_form_tables([{"article_number": "1", "content": "요율은 별지와 같다."}]), ["별지"])
+
+    def test_extraction_failure_and_empty_annex_still_fail(self):
+        annex = {"별표구분": "별표", "별표번호": "0001", "별표제목": "별표", "별표서식PDF파일링크": "/x"}
+        failed_parse = lambda data, name: {"structured_text": "", "extraction_status": "failed", "is_success": False}
+        for record, extract in ((_with_units(_form(text="")), failed_parse), (_with_units(annex), _parsed(""))):
+            with patch("scripts.core.lawgokr_annex.requests.get"):
+                rows, failed = collect_annex_articles("adrule", record, Mock(), body="요율은 별지와 같다.", extract=extract)
+            self.assertEqual((rows, failed), ([], 1))
+
     def test_fill_in_form_is_dropped_even_when_partial(self):
         with patch("scripts.core.lawgokr_annex.requests.get"):
             self.assertEqual(annex_articles(_annexes(_with_units(_form(text=""))),
@@ -191,10 +212,6 @@ class DataFormAnnexTest(unittest.TestCase):
         for text, expected in (("| 업종 | 요율 |", 1), ("신청인        (서명 또는 인)", 0)):
             with self.subTest(text), patch("scripts.core.lawgokr_annex.requests.get"):
                 self.assertEqual(len(annex_articles(_annexes(record), extract=_parsed(text))), expected)
-        # 파일 글이 없으면 예외라 저장하지 않는다(다음 실행이 다시 받는다).
-        with patch("scripts.core.lawgokr_annex.requests.get"), self.assertRaises(ValueError):
-            annex_articles(_annexes(record), extract=_parsed(""))
-
     def test_form_without_file_or_text_is_not_saved(self):
         unit = _form(text="", 별표서식PDF파일링크="")
         self.assertEqual(_annexes(_with_units(unit)), [])

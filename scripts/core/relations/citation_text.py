@@ -9,7 +9,7 @@ from scripts.case.logic.scraper import extract_judgment_date
 from scripts.core.relations import keys
 
 # 읽는 규칙이 바뀌면 올린다(저장된 판례 인용 문서를 다시 계산한다).
-CITATION_PARSER_VERSION = 2
+CITATION_PARSER_VERSION = 3
 
 _ARTICLE = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?")
 # 조 번호 뒤의 항·호. "제1항 제4호", "제1호"
@@ -21,7 +21,9 @@ _MARKER = re.compile(r"[\[［〔]\s*(?:별표\s*)?\d*\s*[\]］〕]|(?<![가-힣]
 # 이름 앞에 남은 목록 표시·앞 인용의 꼬리("목,", "[행정처분일반]", "이 사건 …")를 끊는 자리
 _NAME_BREAK = re.compile(r"[,\]］〕\[\"“”‘’「」～①-⑮]|(?<=[가-힣])\.\s|생략\s")
 _NAME_LEAD = re.compile(r"^(?:(?:부분|등|중|목|항|호|및|또는|내지|와|과|이 사건(?: \S*법률)?)\s+)+")
-_SEPARATORS = " \t\r\n,.;/ㆍ·∼~()"
+_SEPARATORS = " \t\r\n,.;/ㆍ·∼~～()"
+_AROUND_RANGE = " \t\r\n,.;/ㆍ·()"
+_RANGE_WORDS = ("내지", "부터", "~", "∼", "～")
 _LEADING_WORDS = re.compile(r"^(?:(?:및|또는|내지|와|과|,)\s*)+")
 _LAW_SUFFIX = re.compile(r"(?:법|법률|령|규칙|규정|헌법|조례|협정|협약|요령|지침|정관)$")
 _SAME = re.compile(r"^(?:같은|동)\s*(법률|법|령|시행령|시행규칙|규칙)\s*(시행령|시행규칙|시행세칙)?$")
@@ -34,7 +36,7 @@ _OLD_NOTE = re.compile(r"되기\s*전|폐지|시행되던")
 _GU = re.compile(r"(?:^|[\s,\]］〕/])구\s")
 # 법령 이름 앞에 남은 항·호·"같은 조"·"단서" 꼬리. 조 번호 없이는 무엇을 가리키는지 확정하지 않는다.
 _LEFTOVER = re.compile(
-    r"^(?:[\s,.;/·ㆍ∼~()]|(?:같은|동)\s*조(?![가-힣])|(?:단서|본문|전단|후단|각\s*호)(?![가-힣])"
+    r"^(?:[\s,.;/·ㆍ∼~～()]|부터(?![가-힣])|까지(?:의(?:\s*규정)?)?(?![가-힣])|(?:같은|동)\s*조(?![가-힣])|(?:단서|본문|전단|후단|각\s*호)(?![가-힣])"
     r"|제\s*\d+\s*[항호목](?:\s*의\s*\d+)?|(?<![가-힣])[가-하]\s*목(?![가-힣])|(?:및|또는|내지|의)(?![가-힣]))*")
 _CLAUSE_WORD = re.compile(r"제\s*\d+\s*[항호]|(?:같은|동)\s*조(?![가-힣])")
 _PARENTHESIZED = re.compile(r"[(（][^()（）]*[)）]")
@@ -43,13 +45,20 @@ _MAX_RANGE = 30
 _DOCKET = re.compile(r"(?<![\d가-힣])(\d{2}|(?:19|20|42)\d{2})\s*(헌[가나다라마바사아]|[가-힣]{1,3})\s*(\d{1,7})(?!\d)"
                      r"(?![시분초명개일회원번층년월조항호])")
 _MORE_SERIAL = re.compile(r"\s*[,ㆍ·]\s*(\d{1,7})(?![\d가-힣]|\s*\.)")
-_COURT = re.compile(r"대법원|대법(?![관원])|헌법재판소|헌재|[가-힣]*(?:고등법원|지방법원|행정법원|가정법원|특허법원|고법|지법|행법|가법)")
+# 지원 이름은 본원에 붙여 읽는다. 본원 없이 지원만 적혀 있으면 법원을 확정하지 않는다(앞 법원도 잇지 않는다).
+_COURT = re.compile(r"대법원|대법(?![관원])|헌법재판소|헌재|[가-힣]*(?:고등법원|지방법원|행정법원|가정법원|특허법원|고법|지법|행법|가법)"
+                    r"(?:\s*[가-힣]{1,5}지원(?![가-힣]))?|(?<![가-힣])[가-힣]{2,5}지원(?![가-힣])")
 _COURT_ABBR = (("고법", "고등법원"), ("지법", "지방법원"), ("행법", "행정법원"), ("가법", "가정법원"))
 _DATE = re.compile(r"(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})")
 
 
 def canonical_court(name: str) -> str:
     text = re.sub(r"\s+", "", name or "")
+    branch = re.fullmatch(r"(.*(?:법원|고법|지법|행법|가법))(.+지원)", text)
+    if branch:
+        return canonical_court(branch.group(1)) + branch.group(2)
+    if text.endswith("지원"):
+        return ""
     if text == "대법":
         return "대법원"
     if text == "헌재":
@@ -79,6 +88,8 @@ def parse_case_refs(text: str) -> List[dict]:
         court = next((name for start, name in reversed(courts) if start < match.start()), "")
         if code.startswith("헌"):
             court = "헌법재판소"
+        elif court == "헌법재판소":
+            court = ""  # 헌재 사건이 아닌 번호에 헌재를 잇지 않는다
         serials, position = [serial], match.end()
         while more := _MORE_SERIAL.match(plain, position):
             serials.append(more.group(1))
@@ -176,6 +187,7 @@ def parse_statute_refs(text: str) -> List[dict]:
     last_name: Optional[str] = None
     old_law: Optional[str] = None
     version_note: Optional[str] = None
+    marks: dict = {}  # 법령 이름 → 마지막으로 이름을 적어 인용했을 때의 (옛 법 표시, 판본 메모)
     previous_article: Optional[str] = None
     position = 0
     note_mark = re.compile(r"\x00([cp])(\d+)\x00")
@@ -191,7 +203,7 @@ def parse_statute_refs(text: str) -> List[dict]:
             elif found and "article" in found[-1]:
                 found[-1]["current_text"] = notes[int(index)]
         whole = note_mark.sub(" ", prefix)
-        ranged = whole.strip(_SEPARATORS) == "내지"
+        ranged = whole.strip(_AROUND_RANGE) in _RANGE_WORDS
         lead = _LEFTOVER.match(whole).group(0)
         if _CLAUSE_WORD.search(lead):
             found.append({"unparsed": lead.strip(_SEPARATORS)})
@@ -214,9 +226,14 @@ def parse_statute_refs(text: str) -> List[dict]:
                 marked = promulgation if promulgation and (gu or _OLD_NOTE.search(promulgation)) else \
                     ("구" if gu else None)
                 note = promulgation if promulgation and not marked else None
-                # 이름을 적은 인용은 앞의 옛 법 표시를 잇지 않는다("같은 법"·번호만 적은 것은 잇는다).
-                if written == name or name != last_name or marked or note:
+                # 이름을 적은 인용은 앞의 옛 법 표시를 잇지 않는다. "같은 법"·"같은 법 시행령"·번호만 적은 것은 잇는다.
+                if written == name or marked or note:
                     old_law, version_note = marked, note
+                elif name in marks:
+                    old_law, version_note = marks[name]
+                else:  # "구 X법 …, 같은 법 시행령": 시행령도 옛 것이다(X법의 공포 번호는 옮기지 않는다)
+                    old_law, version_note = ("구" if old_law else None), None
+                marks[name] = (old_law, version_note)
                 last_name = name
         else:
             name = last_name

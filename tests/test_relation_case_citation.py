@@ -239,3 +239,31 @@ def test_prune_lists_documents_of_gone_cases(monkeypatch):
     assert case_citation.stale_case_documents(database, store) == []
     database["case"].rows = []
     assert case_citation.stale_case_documents(database, store) == ["case_citation:doc:case:1"]
+
+
+def test_article_ranges_are_expanded_and_the_law_continues():
+    for text in ("근로기준법 제17조부터 제19조까지, 제30조", "근로기준법 제17조~제19조, 제30조",
+                 "근로기준법 제17조 ～ 제19조, 제30조", "근로기준법 제17조 내지 제19조, 제30조",
+                 "근로기준법 제17조부터 제19조까지의 규정, 제30조"):
+        assert [r[1] for r in _refs(text)] == ["17", "18", "19", "30"], text
+    assert _refs("근로기준법 제17조부터 제19조까지, 민법 제3조")[-1] == ("민법", "3", None, None)
+
+
+def test_constitutional_court_is_not_carried_to_other_dockets():
+    found = citation_text.parse_case_refs("헌법재판소 2004. 1. 29. 선고 2001헌마894 결정, 2003. 1. 1. 선고 2002두1234 판결")
+    assert [(f["court"], f["key"] is None) for f in found] == [("헌법재판소", False), ("", True)]
+
+
+def test_old_mark_follows_same_law_forms_only():
+    found = citation_text.parse_statute_refs("구 근로기준법 제1조, 같은 법 시행령 제2조, 동법 제3조, 민법 제4조, "
+                                             "같은 법 시행령 제5조")
+    assert [(f["name"], bool(f["old_law"])) for f in found] == [
+        ("근로기준법", True), ("근로기준법 시행령", True), ("근로기준법", True), ("민법", False), ("민법 시행령", False)]
+
+
+def test_branch_court_is_part_of_the_court_name():
+    for written, court in (("춘천지법 강릉지원", "춘천지방법원강릉지원"), ("대전지방법원천안지원", "대전지방법원천안지원")):
+        (found,) = citation_text.parse_case_refs(f"{written} 2001. 1. 1. 선고 2000가합1 판결")
+        assert found["court"] == court
+    alone = citation_text.parse_case_refs("대법원 2000. 1. 1. 선고 99다1 판결, 강릉지원 2001. 1. 1. 선고 2000가합1 판결")
+    assert alone[1]["key"] is None

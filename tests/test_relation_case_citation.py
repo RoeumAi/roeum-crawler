@@ -307,13 +307,28 @@ def test_unknown_decision_date_links_only_laws_that_never_renumbered():
     assert _build(rows, dates=(), official=False)["to_keys"] == ["lawname:근로기준법:30"]
 
 
-def test_empty_history_of_a_resolved_law_is_a_failure(monkeypatch):
-    monkeypatch.setattr(case_citation, "load_owners", lambda database, scope: [])
+def _sync_resolved(monkeypatch, fetch):
     monkeypatch.setattr(case_citation, "build_resolver", lambda owners: _Resolver())
-    monkeypatch.setattr(case_citation.law_former_titles, "fetch_history", lambda law_id, get=None: [])
+    monkeypatch.setattr(case_citation.law_former_titles, "fetch_history", fetch)
     database = _DB(case=_Collection(_rows()))
-    summary = case_citation.run_case_sync(database, apply=True, sleep=lambda s: None)
-    assert summary.failed_targets == ["case:1"] and database["law_relation"].saved == {}
+    return database["law_relation"].saved, _sync(database, monkeypatch, apply=True)
+
+
+def test_empty_history_leaves_only_that_edge_undetermined(monkeypatch):
+    saved, summary = _sync_resolved(monkeypatch, lambda law_id, get=None: [])
+    (document,) = saved.values()
+    edge = next(e for e in document["edges"] if e["type"] == "법령")
+    assert edge["to"]["key"] == "lawname:근로기준법:30" and edge["pre_full_revision"] is None and edge["no_history"]
+    assert "casenum:대법원|92다31668" in document["to_keys"]
+    assert summary.failed_targets == [] and summary.counts["no_history_edges"] == 1
+
+
+def test_history_request_error_fails_the_case(monkeypatch):
+    def broken(law_id, get=None):
+        raise OSError("down")
+
+    saved, summary = _sync_resolved(monkeypatch, broken)
+    assert saved == {} and summary.failed_targets == ["case:1"]
 
 
 class _Resolver:
@@ -348,3 +363,16 @@ def test_same_law_follows_the_base_law_written_last():
     found = citation_text.parse_statute_refs("구 근로기준법 제1조, 근로기준법 시행령 제2조, 같은 법 제3조, "
                                              "민법 제4조, 구 민법 제5조, 같은 법 제6조")
     assert [bool(f["old_law"]) for f in found] == [True, False, True, False, True, True]
+
+
+def test_annex_only_citation_keeps_the_law_name():
+    assert _refs("산업재해보상보험법 시행령 [별표 6]") == ["산업재해보상보험법 시행령 [별표 6]"]
+    assert _refs("[별표 1]") == ["[별표 1]"]
+
+
+def test_decree_version_note_is_not_moved_to_the_parent_law():
+    note = "(2007. 4. 11. 대통령령 제100호로 개정된 것)"
+    found = citation_text.parse_statute_refs(f"근로기준법 시행령{note} 제2조, 같은 법 제3조")
+    assert found[0]["version_note"] and found[1]["version_note"] is None and found[1]["old_law"] is None
+    old = citation_text.parse_statute_refs(f"구 근로기준법 시행령{note} 제2조, 같은 법 제3조")
+    assert (old[1]["old_law"], old[1]["version_note"]) == ("구", None)

@@ -9,7 +9,7 @@ from scripts.case.logic.scraper import extract_judgment_date
 from scripts.core.relations import keys
 
 # 읽는 규칙이 바뀌면 올린다(저장된 판례 인용 문서를 다시 계산한다).
-CITATION_PARSER_VERSION = 5
+CITATION_PARSER_VERSION = 6
 
 _ARTICLE = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?")
 # 조 번호 뒤의 항·호. "제1항 제4호", "제1호"
@@ -203,7 +203,8 @@ def _expand(low: str, high: str) -> Optional[List[str]]:
 
 def parse_statute_refs(text: str) -> List[dict]:
     """참조조문 글 → [{name, article, paragraph, item, old_law, current_text, text}] 와 {"unparsed": 글}."""
-    source = _BARE_END.sub(r"\1제", " ".join(str(text or "").split()))
+    original = " ".join(str(text or "").split())
+    source = _BARE_END.sub(r"\1제", original)
     notes: List[str] = []
 
     def keep(pattern, label, value):
@@ -286,8 +287,10 @@ def parse_statute_refs(text: str) -> List[dict]:
                     old = base_mark[0] or marks.get(name, (None, None))[0]
                     old_law, version_note = ("구" if old else None), None
                 marks[name] = (old_law, version_note)
-                if written == name and (name == base or base != base_name):
+                if written == name and name == base:
                     base_name, base_mark = base, (old_law, version_note)
+                elif written == name and base != base_name:  # 다른 법의 시행령만 적음: "구"만 옮기고 공포·판본 글은 옮기지 않는다
+                    base_name, base_mark = base, ("구" if old_law else None, None)
                 last_name = name
         else:
             name = last_name
@@ -334,10 +337,9 @@ def parse_statute_refs(text: str) -> List[dict]:
     tail = note_mark.sub(" ", source[position:]).strip(_SEPARATORS)
     if found and _meaningful(tail):
         found.append({"unparsed": tail})
-    found += [{"unparsed": text} for text in dropped]
-    if not any("article" in f or "unparsed" in f for f in found) and note_mark.sub("", source).strip(_SEPARATORS):
-        found.append({"unparsed": note_mark.sub(" ", source).strip(_SEPARATORS)})
-    return found
+    if not found:  # 조를 하나도 못 읽었으면 원문 그대로("… 시행령 [별표 6]" 의 법 이름을 버리지 않는다)
+        return [{"unparsed": original}] if original.strip(_SEPARATORS) else []
+    return found + [{"unparsed": text} for text in dropped]
 
 
 def _ref(name, article, paragraph, item, old_law, version_note, text) -> dict:

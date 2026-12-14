@@ -63,6 +63,7 @@ def source_hash(rows: List[dict]) -> str:
 class LawHistory:
     full_revisions: List[str] = field(default_factory=list)  # 전부개정 시행일 오름차순
     enacted: Optional[str] = None                             # 이 법령ID 의 첫 시행일
+    known: bool = True                                        # 연혁 목록이 비어 있지 않았는가
 
 
 def law_history(rows, today: Optional[str] = None) -> LawHistory:
@@ -78,7 +79,7 @@ def history_digest(law_ids: Iterable[str], history: Callable[[str], LawHistory])
     found = []
     for law_id in sorted(set(law_ids)):
         one = history(law_id)
-        found.append(f"{law_id}:{','.join(one.full_revisions)}:{one.enacted}")
+        found.append(f"{law_id}:{','.join(one.full_revisions)}:{one.enacted}:{one.known}")
     return _sha(found)
 
 
@@ -92,7 +93,10 @@ def statute_edges(text: str, resolve: Callable[[str], Optional[str]], decided_at
         # 확실하지 않으면 현행 조문에 잇지 않는다(lawname: 키 + pre_full_revision None).
         law_id = None if ref["old_law"] else resolve(ref["name"])
         found = history(law_id) if law_id else LawHistory()
-        if law_id and decided_at and found.enacted and decided_at < found.enacted:
+        no_history = bool(law_id) and not found.known
+        if no_history:
+            law_id = None  # 연혁을 확인할 수 없는 법: 그 간선만 미정
+        elif law_id and decided_at and found.enacted and decided_at < found.enacted:
             law_id = None  # 그 법 제정 전 선고
         elif law_id and not decided_at and (found.full_revisions or not is_official(law_id, ref["name"])):
             law_id = None  # 언제 판결인지 몰라 옛 번호·옛 법인지 가릴 수 없다
@@ -104,6 +108,8 @@ def statute_edges(text: str, resolve: Callable[[str], Optional[str]], decided_at
             to["law_id"] = law_id
         edge = {"type": "법령", "to": to, "old_law": ref["old_law"], "text": ref["text"],
                 "pre_full_revision": bool(dates and decided_at and decided_at < dates[-1]) if law_id else None}
+        if no_history:
+            edge["no_history"] = True
         if ref["version_note"]:
             edge["version_note"] = ref["version_note"][:200]
         if ref["current_text"]:
@@ -213,8 +219,7 @@ def run_case_sync(database, *, apply: bool, owner_ids: Optional[List[str]] = Non
             sleep(pause_seconds)
             try:
                 rows = law_former_titles.fetch_history(law_id, get)
-                # 현행으로 해석된 법인데 연혁이 비면 확인하지 못한 것이다.
-                cache[law_id] = law_history(rows) if rows else None
+                cache[law_id] = law_history(rows) if rows else LawHistory(known=False)
             except Exception as exc:  # noqa: BLE001 - 그 법을 인용한 판례만 건너뛴다
                 logger.warning("연혁 조회 실패 법령ID %s: %s", law_id, type(exc).__name__)
                 cache[law_id] = None
@@ -274,6 +279,8 @@ def _save(store: RelationStore, new_doc: dict, existing: Optional[dict], name: s
         summary.counts[f"docs_{name}"] += 1
         for edge in new_doc["edges"]:
             summary.counts[f"edges_{edge['type']}"] += 1
+            if edge.get("no_history"):
+                summary.counts["no_history_edges"] += 1
             if edge.get("pre_full_revision"):
                 summary.counts["pre_full_revision"] += 1
             if str((edge.get("to") or {}).get("key", "")).startswith("lawname:"):

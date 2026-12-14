@@ -22,7 +22,8 @@ import requests
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
 from scripts.core.annex_units import (
     DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, attachment_kind, has_fill_in, is_annex_unit, is_blank_form,
-    has_text_beyond_title, is_data_form_unit,    is_deleted_title, is_form_annex_number, table_has_values,
+    has_text_beyond_title, is_attachment_annex_number, is_data_form_unit,    is_deleted_title, is_form_annex_number,
+    is_unlisted_annex_number, table_has_values,
 )
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
@@ -109,8 +110,8 @@ def unique_numbers(annexes: list[Annex]) -> list[Annex]:
     return result
 
 
-def law_annexes(record: dict, body: str = "") -> list[Annex]:
-    """body 는 행정규칙 쪽과 호출 모양을 맞추기 위한 것이다(법령 서식은 넣지 않는다)."""
+def law_annexes(record: dict, body: str = "", attachments: bool = True) -> list[Annex]:
+    """body·attachments 는 행정규칙 쪽과 호출 모양을 맞추기 위한 것이다(법령 서식·붙임은 넣지 않는다)."""
     return annexes_from_units((((record or {}).get("법령") or {}).get("별표") or {}).get("별표단위"))
 
 
@@ -137,12 +138,13 @@ def adrule_attachment_files(record: Optional[dict], keep: Callable[[str], bool])
     return by_stem
 
 
-def adrule_annexes(record: dict, body: str) -> list[Annex]:
-    """body 는 이 문서의 저장 본문(`annex_units.stored_body`) — 첨부 원문이 본문인 고시는 상세 응답 조문과 다르다."""
+def adrule_annexes(record: dict, body: str, attachments: bool = True) -> list[Annex]:
+    """body 는 이 문서의 저장 본문(`annex_units.stored_body`) — 첨부 원문이 본문인 고시는 상세 응답 조문과 다르다.
+    attachments=False 는 본문 없는 일일 별표 대조용이다(붙임·별첨은 저장 경로와 fix:annex 만 넣는다)."""
     service = (record or {}).get("AdmRulService") or {}
     units = (service.get("별표") or {}).get("별표단위") if isinstance(service.get("별표"), dict) else None
     if units:
-        return annexes_from_units(units, body, attachments=True)
+        return annexes_from_units(units, body, attachments=attachments)
     by_stem = adrule_attachment_files(record, lambda stem: "별표" in stem)
     annexes = []
     for stem, (link, name) in by_stem.items():
@@ -235,7 +237,7 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
             try:
                 document = download_and_extract(annex.url, annex.file_name, extract=extract)
             except EmptyDocumentText as e:
-                if not is_form_annex_number(annex.article_number):
+                if not is_unlisted_annex_number(annex.article_number):
                     raise
                 empty_status = e.status
         if document is not None:
@@ -264,7 +266,14 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
             # 원본 파일이 없는 별표: Open API 가 준 글(선 그림 표)을 그대로 쓴다. 글이 빈 자료 별지 파일도 여기로 온다
             # (`annex.text` 는 파일이 있으면 비어 있다).
             content, status, source, blocks, failed_pages, quality = annex.text.strip(), "api_text", "", [], [], {}
-            status = empty_status or status
+            if is_attachment_annex_number(annex.article_number):
+                # 파일에 글이 없는 붙임·별첨은 API 별표 글을 쓰고, 그것도 없으면 이 단위만 뺀다(문서 실패 아님)
+                content = annex.layout.strip() if has_text_beyond_title(annex.layout, annex.title) else ""
+                if not content:
+                    logger.warning("%s %s: 파일·API 글이 모두 없어 넣지 않음", annex.article_number, annex.title)
+                    continue
+            else:
+                status = empty_status or status
         if is_form_annex_number(annex.article_number):
             verdict = _form_verdict(annex, content, status)
             if verdict == "empty":

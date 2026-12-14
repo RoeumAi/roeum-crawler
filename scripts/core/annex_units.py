@@ -61,7 +61,8 @@ FORM_ANNEX_PREFIX = "별표-별지"
 # 행정규칙의 `붙임`·`별첨` 단위(가이드라인·기관 목록 같은 본문 자료). 저장 번호는 "별표-붙임1"·"별표-별첨1"이다.
 ATTACHMENT_KINDS = ("붙임", "별첨")
 # 별표 목록 API(`knd=1`)에 없는 저장 번호의 머리. 목록과의 개수 대조에서는 뺀다.
-UNLISTED_ANNEX_PREFIXES = (FORM_ANNEX_PREFIX, *(f"별표-{kind}" for kind in ATTACHMENT_KINDS))
+ATTACHMENT_ANNEX_PREFIXES = tuple(f"별표-{kind}" for kind in ATTACHMENT_KINDS)
+UNLISTED_ANNEX_PREFIXES = (FORM_ANNEX_PREFIX, *ATTACHMENT_ANNEX_PREFIXES)
 # "별지" 뒤의 번호("1", "제1호", "제1호의2", "1의2"). 묶음 1 = 번호, 묶음 2 = 가지 번호
 FORM_NUMBER = r"(?:\s*(?:제\s*)?(\d+)(?:\s*호)?(?:\s*의\s*(\d+))?(?:\s*호)?)?"
 # 빈 양식을 부르는 말
@@ -92,6 +93,11 @@ def is_form_annex_number(article_number) -> bool:
 def is_unlisted_annex_number(article_number) -> bool:
     """별표 목록에 없는 행(자료 별지·붙임·별첨)의 저장 번호인가. 개수 대조에서는 뺀다(목록은 진짜 별표만 센다)."""
     return str(article_number or "").startswith(UNLISTED_ANNEX_PREFIXES)
+
+
+def is_attachment_annex_number(article_number) -> bool:
+    """저장 번호가 붙임·별첨 행인가."""
+    return str(article_number or "").startswith(ATTACHMENT_ANNEX_PREFIXES)
 
 
 def attachment_kind(unit: dict) -> str:

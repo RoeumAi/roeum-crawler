@@ -160,11 +160,12 @@ def run(db, collections: list, *, only: str = "all", doc_ids: Optional[set] = No
                     totals["failed"] += 1
                     out(f"  ! 표 복원 실패 {row['article_number']}: {type(e).__name__}: {e}")
             if plan.missing:
-                outcome = repair_document(repo, kind, plan.document, plan.record, extract=extract, body=plan.body)
+                outcome = repair_document(repo, kind, plan.document, plan.record, extract=extract, body=plan.body,
+                                          attachments=True)
                 totals["filled"] += len(outcome.filled)
                 totals["failed"] += len(outcome.failures)
                 if outcome.rejected:
-                    out(f"  ? 넣지 않음(빈 서식인 별지): {', '.join(outcome.rejected)}")
+                    out(f"  ? 넣지 않음(빈 서식인 별지·글 없는 붙임): {', '.join(outcome.rejected)}")
                 if outcome.unmatched:
                     out("  ! 번호 불일치: 상세 응답에는 빠진 별표가 없음")
                 for reason, detail in outcome.failures:

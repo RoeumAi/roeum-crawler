@@ -300,16 +300,18 @@ def last_article_index(rows: list) -> int:
 
 def repair_document(repo, kind: Kind, document: StoredDocument, record: Optional[dict],
                     extract: Optional[Callable] = None,
-                    should_stop: Callable[[], bool] = lambda: False, body: str = "") -> RepairResult:
+                    should_stop: Callable[[], bool] = lambda: False, body: str = "",
+                    attachments: bool = False) -> RepairResult:
     """상세 응답에 있고 저장 행에 없는 별표만 받아 넣는다. 조문 행·기존 별표 행의 본문은 건드리지 않는다.
     should_stop 은 별표마다 시작 전에 묻고, True 면 남은 별표를 deferred 로 돌려준다.
     body(저장 본문)를 주면 자료 별지도 채운다. 일일 대조는 주지 않는다 — 새 고시는 저장 경로가 넣고, 받아 보고서야
-    서식으로 드러나는 별지를 날마다 다시 받지 않는다. 이미 저장된 고시는 수동 fix:annex 가 채운다."""
+    서식으로 드러나는 별지를 날마다 다시 받지 않는다. 이미 저장된 고시는 수동 fix:annex 가 채운다.
+    attachments(붙임·별첨)도 같은 이유로 일일 대조는 주지 않고 fix:annex 만 켠다."""
     result = RepairResult()
     if record is None:
         result.failures.append((LAWGOKR_API_ERROR, "별표 목록 조회 실패(상세 API)"))
         return result
-    absent = absent_annexes(kind.annexes(record, body), document.annex_numbers)
+    absent = absent_annexes(kind.annexes(record, body, attachments=attachments), document.annex_numbers)
     if not absent:
         result.unmatched = True
         return result
@@ -435,7 +437,7 @@ def find_gaps(kind: Kind, documents: list, upcoming_ids: set, listed: Optional[d
             if record is None:
                 unreadable.append(document.doc_id)
                 continue
-            count = len(absent_annexes(kind.annexes(record, ""), document.annex_numbers))
+            count = len(absent_annexes(kind.annexes(record, "", attachments=False), document.annex_numbers))
         else:
             record = None
             if listed is None:
@@ -573,7 +575,7 @@ def fill_phase(repo, kind: Kind, gaps: list, titles: dict, fetch: Callable, extr
             url = (document.template.get("metadata") or {}).get("source_url") or ""
             record = gap.record or fetch(kind.record_target, document_seq(url, kind))
             if record is not None:
-                count = len(absent_annexes(kind.annexes(record, ""), document.annex_numbers))
+                count = len(absent_annexes(kind.annexes(record, "", attachments=False), document.annex_numbers))
             result = repair_document(repo, kind, document, record, extract=extract, should_stop=out_of_time)
         except Exception as e:  # noqa: BLE001 - 문서 하나의 실패가 나머지 대조를 막지 않게
             logger.error(f"별표 채우기 오류: {document.doc_id}: {type(e).__name__}: {e}")

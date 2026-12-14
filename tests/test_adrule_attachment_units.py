@@ -2,10 +2,18 @@
 import json
 import unittest
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from scripts.core.annex_audit import absent_annexes, missing_count
+from scripts.adrule.logic.attachment_body import notice_files
+from scripts.core.annex_audit import (
+    KINDS,
+    StoredDocument,
+    absent_annexes,
+    missing_count,
+    repair_document,
+)
 from scripts.core.annex_units import (
     is_form_annex_number,
     is_unlisted_annex_number,
@@ -13,6 +21,7 @@ from scripts.core.annex_units import (
 )
 from scripts.core.database.change_detector import ArticleDiffBuilder
 from scripts.core.lawgokr_annex import adrule_annexes, annex_articles, law_annexes
+from scripts.utils.document_extraction import EmptyDocumentText
 
 RECORDS = json.loads((Path(__file__).parent / "fixtures" / "adrule_attachment_units.json").read_text(encoding="utf-8"))
 SUBCONTRACT, ZEB = "2100000231384", "2100000229118"
@@ -66,6 +75,50 @@ class AttachmentUnitTest(unittest.TestCase):
         self.assertEqual(build([article], [article, attachment]), [])
         changed = build([article, attachment], [article, {**attachment, "content": "다"}])
         self.assertEqual([d["article_number"] for d in changed], ["별표-붙임1"])
+
+    def test_daily_audit_without_body_ignores_attachments(self):
+        record = RECORDS[SUBCONTRACT]
+        self.assertEqual(KINDS["adrule"].annexes(record, "", attachments=False), [])
+        # 일일 대조의 채우기(repair_document 기본값)는 붙임을 받지 않고, fix:annex(attachments=True)만 받는다
+        document = StoredDocument("1", rows=[])
+        fetched = []
+
+        def extract(data, name):
+            fetched.append(name)
+            raise RuntimeError("stop")
+
+        self.assertTrue(repair_document(None, KINDS["adrule"], document, record, extract=extract).unmatched)
+        with mock.patch("scripts.core.lawgokr_annex.download_and_extract", lambda url, name, extract: extract(b"", name)):
+            result = repair_document(None, KINDS["adrule"], document, record, extract=extract, attachments=True)
+        self.assertEqual((len(fetched), len(result.failures)), (3, 3))
+
+    def test_empty_attachment_file_falls_back_to_api_text_or_is_skipped(self):
+        def empty(url, name, extract):
+            raise EmptyDocumentText("failed")
+
+        annex = adrule_annexes(RECORDS[ZEB], "")[0]
+        with mock.patch("scripts.core.lawgokr_annex.download_and_extract", empty):
+            (row,) = annex_articles([annex], extract=parsed)
+            self.assertIn("인증기관명", row["content"])
+            self.assertEqual(row["annex"]["pdf_extraction_status"], "api_text")
+            self.assertEqual(annex_articles([replace(annex, layout="")], extract=parsed), [])
+            with self.assertRaises(EmptyDocumentText):  # 별표는 지금처럼 문서 실패
+                annex_articles([replace(annex, article_number="별표1")], extract=parsed)
+
+    def test_attachment_unit_files_are_not_read_as_notice_body(self):
+        def files(*names):
+            return {"첨부파일링크": [f"l{i}" for i in range(len(names))], "첨부파일명": list(names)}
+
+        unit = {"별표구분": "붙임", "별표번호": "0001", "별표제목": "정규직 전환 가이드라인"}
+        record = {"AdmRulService": {"첨부파일": files("고용 기준 고시.hwp", "[붙임 1] 정규직 전환 가이드라인.hwp", "붙임2.hwp"),
+                                    "별표": {"별표단위": [unit]}}}
+        self.assertEqual([name for _, name in notice_files(record)], ["고용 기준 고시.hwp"])
+        # 고시 전문을 "붙임" 이름으로 올린 문서는 그대로 읽는다(단위가 있든 없든)
+        record["AdmRulService"]["첨부파일"] = files("붙임3_위원회 운영 규정 전문.hwpx")
+        self.assertEqual(len(notice_files(record)), 1)
+        del record["AdmRulService"]["별표"]
+        record["AdmRulService"]["첨부파일"] = files("(붙임)2030 자문단 규정.hwp")
+        self.assertEqual(len(notice_files(record)), 1)
 
 
 if __name__ == "__main__":

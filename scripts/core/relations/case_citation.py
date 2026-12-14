@@ -89,13 +89,13 @@ def statute_edges(text: str, resolve: Callable[[str], Optional[str]], decided_at
         if "unparsed" in ref:
             edges.append({"type": "unparsed", "text": ref["unparsed"][:200]})
             continue
-        law_id = resolve(ref["name"])
+        # 확실하지 않으면 현행 조문에 잇지 않는다(lawname: 키 + pre_full_revision None).
+        law_id = None if ref["old_law"] else resolve(ref["name"])
         found = history(law_id) if law_id else LawHistory()
-        # 약칭으로만 맞은 이름은 옛 법일 수 있다(폐지된 "노동조합법"과 지금 법의 약칭 "노동조합법"). "구" 표시가 있거나
-        # 그 법 제정 전 선고면 조 번호가 전혀 다른 법이라 잇지 않는다.
-        if law_id and not is_official(law_id, ref["name"]) and (
-                ref["old_law"] or (found.enacted and decided_at and decided_at < found.enacted)):
-            law_id = None
+        if law_id and decided_at and found.enacted and decided_at < found.enacted:
+            law_id = None  # 그 법 제정 전 선고
+        elif law_id and not decided_at and (found.full_revisions or not is_official(law_id, ref["name"])):
+            law_id = None  # 언제 판결인지 몰라 옛 번호·옛 법인지 가릴 수 없다
         key = keys.article_key(law_id, ref["article"]) if law_id else keys.lawname_key(ref["name"], ref["article"])
         to = {"key": key, "article": ref["article"], "paragraph": ref["paragraph"], "item": ref["item"],
               "name": ref["name"]}
@@ -103,7 +103,7 @@ def statute_edges(text: str, resolve: Callable[[str], Optional[str]], decided_at
         if law_id:
             to["law_id"] = law_id
         edge = {"type": "법령", "to": to, "old_law": ref["old_law"], "text": ref["text"],
-                "pre_full_revision": bool(dates and decided_at and decided_at < dates[-1])}
+                "pre_full_revision": bool(dates and decided_at and decided_at < dates[-1]) if law_id else None}
         if ref["version_note"]:
             edge["version_note"] = ref["version_note"][:200]
         if ref["current_text"]:
@@ -212,7 +212,9 @@ def run_case_sync(database, *, apply: bool, owner_ids: Optional[List[str]] = Non
         if law_id not in cache:
             sleep(pause_seconds)
             try:
-                cache[law_id] = law_history(law_former_titles.fetch_history(law_id, get))
+                rows = law_former_titles.fetch_history(law_id, get)
+                # 현행으로 해석된 법인데 연혁이 비면 확인하지 못한 것이다.
+                cache[law_id] = law_history(rows) if rows else None
             except Exception as exc:  # noqa: BLE001 - 그 법을 인용한 판례만 건너뛴다
                 logger.warning("연혁 조회 실패 법령ID %s: %s", law_id, type(exc).__name__)
                 cache[law_id] = None
@@ -226,8 +228,9 @@ def run_case_sync(database, *, apply: bool, owner_ids: Optional[List[str]] = Non
         stored = stored_owners(store, name)
         wanted = set(map(str, owner_ids)) if owner_ids else None
         doc_ids = [d for d in live if wanted is None or str(d) in wanted]
+        live_ids = set(map(str, live))
         gone = [found for owner, found in sorted(stored.items())
-                if owner not in set(map(str, live)) and (wanted is None or owner in wanted)]
+                if owner not in live_ids and (wanted is None or owner in wanted)]
         for doc_id, rows in _batches(collection, doc_ids):
             summary.counts["documents"] += 1
             existing = store.get(doc.doc_id(KIND, f"doc:{name}:{doc_id}"))

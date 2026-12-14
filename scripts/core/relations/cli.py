@@ -48,7 +48,7 @@ def cmd_sync_cases(args) -> int:
     if sizes:
         print(f"  문서 {len(sizes)}개 · JSON 합계 {sum(sizes) / 1024 / 1024:.2f}MB · "
               f"중앙값 {sizes[len(sizes) // 2]:,}B · 최대 {sizes[-1]:,}B")
-    print("  법령ID 로 바꾸지 못한 이름(많은 순):", summary.lawnames.most_common(20))
+    print("  현행 법령에 잇지 않은 이름(많은 순):", summary.lawnames.most_common(20))
     for sample in random.Random(0).sample(summary.previews, min(args.sample, len(summary.previews))):
         print(json.dumps(sample, ensure_ascii=False, indent=1))
     return 1 if summary.failed_targets else 0

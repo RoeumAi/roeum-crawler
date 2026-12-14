@@ -9,7 +9,7 @@ from scripts.case.logic.scraper import extract_judgment_date
 from scripts.core.relations import keys
 
 # 읽는 규칙이 바뀌면 올린다(저장된 판례 인용 문서를 다시 계산한다).
-CITATION_PARSER_VERSION = 4
+CITATION_PARSER_VERSION = 5
 
 _ARTICLE = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?")
 # 조 번호 뒤의 항·호. "제1항 제4호", "제1호"
@@ -17,7 +17,7 @@ _PARAGRAPH = re.compile(r"\s*제\s*(\d+)\s*항")
 _ITEM = re.compile(r"\s*제\s*(\d+)\s*호(?:\s*의\s*(\d+))?")
 # 앞 조를 이어받는 "제2항", "제4호"(조 번호 없이)
 _MORE = re.compile(r"\s*(?:,|및|또는|ㆍ|·)\s*(?=제\s*\d+\s*[항호])")
-_MARKER = re.compile(r"[\[［〔]\s*(?:별표\s*)?\d*\s*[\]］〕]|(?<![가-힣])[가나다라마바사아자차카타파하](?:\s*\.)+|(?<!\d)\d\s*\.\s*(?=[^\d\s])|\s/\s|/\s*(?=\[)")
+_MARKER = re.compile(r"[\[［〔]\s*\d*\s*[\]］〕]|(?<![가-힣])[가나다라마바사아자차카타파하](?:\s*\.)+|(?<!\d)\d\s*\.\s*(?=[^\d\s])|\s/\s|/\s*(?=\[)")
 # 이름 앞에 남은 목록 표시·앞 인용의 꼬리("목,", "[행정처분일반]", "이 사건 …")를 끊는 자리
 _NAME_BREAK = re.compile(r"[,\]］〕\[\"“”‘’「」～①-⑮]|(?<=[가-힣])\.\s|생략\s")
 _NAME_LEAD = re.compile(r"^(?:(?:부분|등|중|목|항|호|및|또는|내지|와|과|이 사건(?: \S*법률)?)\s+)+")
@@ -38,9 +38,17 @@ _GU = re.compile(r"(?:^|[\s,\]］〕/])구\s")
 _LEFTOVER = re.compile(
     r"^(?:[\s,.;/·ㆍ∼~～()]|부터(?![가-힣])|까지(?:의(?:\s*규정)?)?(?![가-힣])|(?:같은|동)\s*조(?![가-힣])|(?:단서|본문|전단|후단|각\s*호)(?![가-힣])"
     r"|제\s*\d+\s*[항호목](?:\s*의\s*\d+)?|(?<![가-힣])[가-하]\s*목(?![가-힣])|(?:및|또는|내지|의)(?![가-힣]))*")
-_CLAUSE_WORD = re.compile(r"제\s*\d+\s*[항호]|(?:같은|동)\s*조(?![가-힣])")
+_CLAUSE_WORD = re.compile(r"제\s*\d+\s*[항호목]|(?<![가-힣])[가-하]\s*목(?![가-힣])|(?:같은|동)\s*조(?![가-힣])")
 _PARENTHESIZED = re.compile(r"[(（][^()（）]*[)）]")
 _MAX_RANGE = 30
+# 조문 뒤의 별표 표기. 법령 이름 자리에 남으면 뒤 조문이 법 이름을 잃는다.
+_ANNEX = re.compile(r"[\[［〔]\s*별표[^\[\]［］〔〕]*[\]］〕]|(?<![가-힣])별표\s*\d+(?:\s*의\s*\d+)?")
+# '제17조 내지 19조' 처럼 끝 조에 "제"가 없는 범위.
+_BARE_END = re.compile(r"(제\s*\d+\s*조(?:\s*의\s*\d+)?(?:\s*제\s*\d+\s*[항호])*\s*(?:내지|부터|~|∼|～)\s*)(?=\d+\s*조)")
+# 읽지 않아도 잃는 것이 없는 말(연결어·단서/본문 따위). 이 말과 문장부호를 빼고 남는 글은 unparsed 로 남긴다.
+_FILLER = re.compile(r"(?<![가-힣])(?:구|및|또는|와|과|내지|부터|까지(?:의(?:\s*규정)?)?|의|중|등|부분|이 사건(?: \S*법률)?|단서|본문|전단|후단|각\s*호)(?![가-힣])")
+_CONTENT = re.compile(r"[가-힣A-Za-z0-9]")
+_DERIVED = re.compile(r"\s*(?:시행령|시행규칙|시행세칙)$")
 
 # 사건 부호 자리의 낱말("9. 24. 선고 85누…"의 24+선고+85)은 번호가 아니다. 읽으면 뒤의 진짜 번호를 놓친다.
 _NOT_CODE = r"(?!(?:선고|대법원?|헌재|고법|지법|판결|결정|공)(?![가-힣]))"
@@ -177,9 +185,25 @@ def _numbers(match) -> str:
     return keys.article_number(match.group(1), match.group(2))
 
 
+def _meaningful(text: str) -> bool:
+    return bool(_CONTENT.search(_FILLER.sub(" ", text)))
+
+
+def _expand(low: str, high: str) -> Optional[List[str]]:
+    """범위 두 끝 사이의 조 번호. 본번호끼리, 또는 같은 본번호의 가지번호끼리만 펼친다. 확정할 수 없으면 None."""
+    (low_base, _, low_branch), (high_base, _, high_branch) = low.partition("."), high.partition(".")
+    if not low_branch and not high_branch and low_base.isdigit() and high_base.isdigit():
+        if 0 < int(high_base) - int(low_base) <= _MAX_RANGE:
+            return [str(n) for n in range(int(low_base) + 1, int(high_base))]
+    if low_base == high_base and low_branch.isdigit() and high_branch.isdigit():
+        if 0 < int(high_branch) - int(low_branch) <= _MAX_RANGE:
+            return [f"{low_base}.{n}" for n in range(int(low_branch) + 1, int(high_branch))]
+    return None
+
+
 def parse_statute_refs(text: str) -> List[dict]:
     """참조조문 글 → [{name, article, paragraph, item, old_law, current_text, text}] 와 {"unparsed": 글}."""
-    source = " ".join(str(text or "").split())
+    source = _BARE_END.sub(r"\1제", " ".join(str(text or "").split()))
     notes: List[str] = []
 
     def keep(pattern, label, value):
@@ -191,7 +215,18 @@ def parse_statute_refs(text: str) -> List[dict]:
     # 괄호 속 조 번호가 본문 인용으로 읽히지 않게 먼저 자리표시자로 바꾼다.
     source = keep(_CURRENT, "c", source)
     source = keep(_PROMULGATION, "p", source)
-    source = re.sub(r"\([^()\x00]*(?:\([^()]*\))?[^()\x00]*\)", " ", source)
+    dropped: List[str] = []
+
+    def drop(match):
+        if "별표" in match.group(0):
+            dropped.append(match.group(0))
+        return " "
+    source = re.sub(r"\([^()\x00]*(?:\([^()]*\))?[^()\x00]*\)", drop, source)
+
+    def annex(match):
+        dropped.append(match.group(0))
+        return " "
+    source = _ANNEX.sub(annex, source)
     source = _MARKER.sub(" , ", source)
 
     found: List[dict] = []
@@ -199,6 +234,7 @@ def parse_statute_refs(text: str) -> List[dict]:
     old_law: Optional[str] = None
     version_note: Optional[str] = None
     marks: dict = {}  # 법령 이름 → 마지막으로 이름을 적어 인용했을 때의 (옛 법 표시, 판본 메모)
+    base_name, base_mark = None, (None, None)  # 바로 앞에 적힌 기본 법과 그 표시("같은 법"이 가리키는 것)
     previous_article: Optional[str] = None
     position = 0
     note_mark = re.compile(r"\x00([cp])(\d+)\x00")
@@ -237,14 +273,21 @@ def parse_statute_refs(text: str) -> List[dict]:
                 marked = promulgation if promulgation and (gu or _OLD_NOTE.search(promulgation)) else \
                     ("구" if gu else None)
                 note = promulgation if promulgation and not marked else None
-                # 이름을 적은 인용은 앞의 옛 법 표시를 잇지 않는다. "같은 법"·"같은 법 시행령"·번호만 적은 것은 잇는다.
+                before = bare[:max(bare.rfind(written), 0)]
+                if _meaningful(before):
+                    found.append({"unparsed": before.strip(_SEPARATORS)})
+                base = _DERIVED.sub("", name)
+                # 이름을 적은 인용은 앞의 옛 법 표시를 잇지 않는다. "같은 법"·"같은 법 시행령"은 바로 앞 기본 법의 것을 잇는다.
                 if written == name or marked or note:
                     old_law, version_note = marked, note
-                elif name in marks:
-                    old_law, version_note = marks[name]
-                else:  # "구 X법 …, 같은 법 시행령": 시행령도 옛 것이다(X법의 공포 번호는 옮기지 않는다)
-                    old_law, version_note = ("구" if old_law else None), None
+                elif name == base:
+                    old_law, version_note = base_mark
+                else:  # 시행령: 기본 법이나 앞서 적은 그 시행령이 옛 것이면 옛 것(공포 번호는 옮기지 않는다)
+                    old = base_mark[0] or marks.get(name, (None, None))[0]
+                    old_law, version_note = ("구" if old else None), None
                 marks[name] = (old_law, version_note)
+                if written == name and (name == base or base != base_name):
+                    base_name, base_mark = base, (old_law, version_note)
                 last_name = name
         else:
             name = last_name
@@ -275,10 +318,11 @@ def parse_statute_refs(text: str) -> List[dict]:
             previous_article = None
             continue
         if previous_article and ranged:
-            low, high = previous_article, article
-            if low.isdigit() and high.isdigit() and 0 < int(high) - int(low) <= _MAX_RANGE:
-                for between in range(int(low) + 1, int(high)):
-                    found.append(_ref(name, str(between), None, None, old_law, version_note, source[match.start():position]))
+            between = _expand(previous_article, article)
+            if between is None:
+                found.append({"unparsed": f"{name} {previous_article} ~ {article}"})
+            for number_between in between or []:
+                found.append(_ref(name, number_between, None, None, old_law, version_note, source[match.start():position]))
         for paragraph_value, item_value in refs or [(None, None)]:
             found.append(_ref(name, article, paragraph_value, item_value, old_law, version_note,
                               f"{name} {source[match.start():position].strip(_SEPARATORS)}"))
@@ -288,9 +332,10 @@ def parse_statute_refs(text: str) -> List[dict]:
         if kind == "c" and found and "article" in found[-1]:
             found[-1]["current_text"] = notes[int(index)]
     tail = note_mark.sub(" ", source[position:]).strip(_SEPARATORS)
-    if found and _CLAUSE_WORD.search(tail):
+    if found and _meaningful(tail):
         found.append({"unparsed": tail})
-    if not found and note_mark.sub("", source).strip(_SEPARATORS):
+    found += [{"unparsed": text} for text in dropped]
+    if not any("article" in f or "unparsed" in f for f in found) and note_mark.sub("", source).strip(_SEPARATORS):
         found.append({"unparsed": note_mark.sub(" ", source).strip(_SEPARATORS)})
     return found
 

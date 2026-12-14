@@ -55,13 +55,13 @@ def _rows(statute="근로기준법 제30조", precedent="대법원 1993. 2. 9. �
             {**base, "doc_type": "참조판례", "content": precedent, "content_hash": "b"}]
 
 
-def _history(dates=("2007-04-11",)):
-    found = case_citation.LawHistory(list(dates), "1997-03-13")
+def _history(dates=("2007-04-11",), enacted="1953-08-10"):
+    found = case_citation.LawHistory(list(dates), enacted)
     return lambda _id: found
 
 
-def _build(rows, law_id="001872", dates=("2007-04-11",), official=True):
-    return case_citation.build_case_doc("case", "1", rows, lambda name: law_id, _history(dates),
+def _build(rows, law_id="001872", dates=("2007-04-11",), official=True, enacted="1953-08-10"):
+    return case_citation.build_case_doc("case", "1", rows, lambda name: law_id, _history(dates, enacted),
                                         lambda _id, _name: official, "v1")
 
 
@@ -83,16 +83,18 @@ def test_unknown_law_keeps_name_key_and_no_edges_means_no_document():
 
 def test_abbreviation_is_not_linked_to_an_older_law():
     # "노동조합법"은 지금 법의 약칭이지만 1997년 전 판례와 "구" 인용은 폐지된 다른 법이다.
-    old = _build(_rows(statute="노동조합법 제39조"), official=False)
+    old = _build(_rows(statute="노동조합법 제39조"), official=False, enacted="1997-03-13")
     assert "lawname:노동조합법:39" in old["to_keys"] and not any(k.startswith("law:") for k in old["to_keys"])
     later = _rows(statute="구 노동조합법(1996. 12. 31. 법률 제5244호로 폐지되기 전의 것) 제36조")
     for row in later:
         row["metadata"] = {"effective": "2001-05-08"}
-    assert "lawname:노동조합법:36" in _build(later, official=False)["to_keys"]
+    assert "lawname:노동조합법:36" in _build(later, official=False, enacted="1997-03-13")["to_keys"]
     current = _rows(statute="노동조합법 제39조")
     for row in current:
         row["metadata"] = {"effective": "2001-05-08"}
-    assert "law:001872:39" in _build(current, official=False)["to_keys"]
+    assert "law:001872:39" in _build(current, official=False, enacted="1997-03-13")["to_keys"]
+    # 공식 이름이어도 제정 전 선고면 잇지 않는다
+    assert "lawname:근로기준법:30" in _build(_rows(), enacted="1997-03-13")["to_keys"]
 
 
 def test_law_history_reads_enactment_and_full_revisions():
@@ -284,3 +286,65 @@ def test_unread_number_after_pronouncement_is_kept_as_unparsed():
     text = "대법원 1985. 9. 24. 선고 85누 판결"
     assert citation_text.parse_case_refs(text) == []
     assert [e["type"] for e in case_citation.precedent_edges(text, None)] == ["unparsed"]
+
+
+def _statute(rows_text, **kwargs):
+    return _build(_rows(statute=rows_text, precedent=""), **kwargs)["edges"]
+
+
+def test_marked_old_law_is_not_linked_even_with_official_name():
+    for text in ("구 근로기준법 제23조",
+                 "근로기준법(1997. 3. 13. 법률 제5305호로 폐지되기 전의 것) 제23조"):
+        (edge,) = _statute(text)
+        assert edge["to"]["key"] == "lawname:근로기준법:23" and edge["pre_full_revision"] is None
+        assert "law_id" not in edge["to"]
+
+
+def test_unknown_decision_date_links_only_laws_that_never_renumbered():
+    rows = [{**r, "sub_title": "", "metadata": {}} for r in _rows(precedent="")]
+    assert _build(rows)["to_keys"] == ["lawname:근로기준법:30"]
+    assert _build(rows, dates=())["to_keys"] == ["law:001872:30"]
+    assert _build(rows, dates=(), official=False)["to_keys"] == ["lawname:근로기준법:30"]
+
+
+def test_empty_history_of_a_resolved_law_is_a_failure(monkeypatch):
+    monkeypatch.setattr(case_citation, "load_owners", lambda database, scope: [])
+    monkeypatch.setattr(case_citation, "build_resolver", lambda owners: _Resolver())
+    monkeypatch.setattr(case_citation.law_former_titles, "fetch_history", lambda law_id, get=None: [])
+    database = _DB(case=_Collection(_rows()))
+    summary = case_citation.run_case_sync(database, apply=True, sleep=lambda s: None)
+    assert summary.failed_targets == ["case:1"] and database["law_relation"].saved == {}
+
+
+class _Resolver:
+    def version(self):
+        return "v"
+
+    def resolve(self, name):
+        return "001872"
+
+    def name_of(self, law_id):
+        return "근로기준법"
+
+
+def test_leftover_names_annexes_and_ranges_are_kept():
+    assert _refs("근로기준법 제23조 [별표 5]")[-1] == "[별표 5]"
+    assert _refs("근로기준법 시행령 제10조(별표 1)")[-1] == "(별표 1)"
+    assert _refs("근로기준법 제23조 참조조문 없음")[-1] == "참조조문 없음"
+    assert "별표 3" in _refs("별표 3, 근로기준법 제23조")
+    after = _refs("산업재해보상보험법 제57조 제2항 [별표 2], 제58조, 제59조")
+    assert [r for r in after if r != "[별표 2]"] == [("산업재해보상보험법", "57", 2, None),
+                                                    ("산업재해보상보험법", "58", None, None),
+                                                    ("산업재해보상보험법", "59", None, None)]
+    assert _refs("근로기준법 제23조 제1항 단서, 민법 제3조 본문") == [
+        ("근로기준법", "23", 1, None), ("민법", "3", None, None)]
+    assert [r[1] for r in _refs("근로기준법 제17조 내지 19조")] == ["17", "18", "19"]
+    assert [r[1] for r in _refs("근로기준법 제17조의2 내지 제17조의5")] == ["17.2", "17.3", "17.4", "17.5"]
+    wide = _refs("근로기준법 제17조 내지 제19조의2")
+    assert "근로기준법 17 ~ 19.2" in wide and ("근로기준법", "19.2", None, None) in wide
+
+
+def test_same_law_follows_the_base_law_written_last():
+    found = citation_text.parse_statute_refs("구 근로기준법 제1조, 근로기준법 시행령 제2조, 같은 법 제3조, "
+                                             "민법 제4조, 구 민법 제5조, 같은 법 제6조")
+    assert [bool(f["old_law"]) for f in found] == [True, False, True, False, True, True]

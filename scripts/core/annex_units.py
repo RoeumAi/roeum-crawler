@@ -125,6 +125,11 @@ def _markdown_data(lines: list) -> Optional[bool]:
     return data if found else None
 
 
+def has_fill_in(text: str) -> bool:
+    """작성자가 채우는 빈칸(서명·귀하 등)이 있는가."""
+    return bool(_FILL_IN.search(str(text or "")))
+
+
 def table_has_values(text: str) -> Optional[bool]:
     """글의 표(선 그림·Markdown) 데이터 칸에 값이 있는가. 판단할 표가 없으면 None."""
     lines = [line.strip() for line in str(text or "").splitlines()]
@@ -134,7 +139,7 @@ def table_has_values(text: str) -> Optional[bool]:
 
 def is_blank_form(text: str) -> bool:
     """작성용 빈 서식의 글인가: 작성자 빈칸(서명·귀하 등)이 있거나, 표는 있는데 데이터 칸이 모두 비었다."""
-    return bool(_FILL_IN.search(str(text or ""))) or table_has_values(text) is False
+    return has_fill_in(text) or table_has_values(text) is False
 
 
 def stored_body(rows) -> str:

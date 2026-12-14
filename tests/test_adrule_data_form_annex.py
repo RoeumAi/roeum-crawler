@@ -42,8 +42,8 @@ def _form(number="0000", title="요율표", text="| 업종 | 요율 |", **extra)
             "별표서식PDF파일링크": "/LSW/flDownload.do?flSeq=1", **extra}
 
 
-def _parsed(text):
-    return lambda data, name: {"structured_text": text, "extraction_status": "complete", "is_success": True}
+def _parsed(text, status="complete"):
+    return lambda data, name: {"structured_text": text, "extraction_status": status, "is_success": True}
 
 
 class DataFormAnnexTest(unittest.TestCase):
@@ -99,6 +99,22 @@ class DataFormAnnexTest(unittest.TestCase):
             rows, failed = collect_annex_articles("adrule", record, Mock(), extract=_parsed(blank),
                                                   body="요율은 별지와 같다.")
         self.assertEqual((rows, failed, report.annex_counts["form_rejected"]), ([], 1, 0))
+
+    def test_incomplete_extraction_without_api_text_is_retried_not_dropped(self):
+        record = _with_units(_form(text=""))
+        head = "| 업종 | 요율 |\n| --- | --- |"
+        for status, text in (("partial", head), ("failed", head), ("partial", "머리글만"), ("partial", head + "\n| 광업 | 35 |")):
+            with self.subTest(f"{status} {text}"):
+                report = start_run_report("adrule")
+                with patch("scripts.core.lawgokr_annex.requests.get"):
+                    rows, failed = collect_annex_articles("adrule", record, Mock(), body="요율은 별지와 같다.",
+                                                          extract=_parsed(text, status))
+                self.assertEqual((rows, failed, report.annex_counts["form_rejected"]), ([], 1, 0))
+
+    def test_fill_in_form_is_dropped_even_when_partial(self):
+        with patch("scripts.core.lawgokr_annex.requests.get"):
+            self.assertEqual(annex_articles(_annexes(_with_units(_form(text=""))),
+                                            extract=_parsed("신청인 (서명 또는 인)", "partial")), [])
 
     def test_rejected_form_is_counted_not_failed(self):
         report = start_run_report("adrule")

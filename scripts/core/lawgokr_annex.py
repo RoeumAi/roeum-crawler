@@ -21,7 +21,7 @@ import requests
 
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
 from scripts.core.annex_units import (
-    DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, is_annex_unit, is_blank_form, is_data_form_unit,
+    DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, has_fill_in, is_annex_unit, is_data_form_unit,
     is_deleted_title, is_form_annex_number, table_has_values,
 )
 from scripts.core.run_report import (
@@ -185,6 +185,18 @@ def stored_unrestored_annexes(collection, doc_id) -> set[str]:
             != TABLE_RESTORED_QUALITY["table_source"]}
 
 
+def _is_rejected_form(annex: Annex, content: str, status: Optional[str]) -> bool:
+    """자료 별지를 저장할 글로 한 번 더 본다. 버리는 것은 작성 빈칸이 있거나, 온전히 읽었는데 데이터 칸이 빈 경우뿐이다.
+    추출이 온전하지 않아 비었는지 알 수 없으면 예외로 올려 다음 실행이 다시 받는다(`save_incomplete`)."""
+    if has_fill_in(content):
+        return True
+    blank = table_has_values(content) is False
+    incomplete = status in {"partial", "failed"}
+    if (incomplete and (blank or not annex.layout.strip())) or (blank and table_has_values(annex.layout)):
+        raise ValueError(f"{annex.article_number}: 별지 표의 값을 추출하지 못함({status})")
+    return blank or not content.strip()
+
+
 def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str], dict]] = None,
                    reference_text: str = "", keep_pdf_tables: Collection[str] = ()) -> list[dict]:
     """별표마다 조문과 같은 모양의 행을 만든다. 하나라도 못 읽으면 예외(호출하는 쪽이 실패로 센다).
@@ -218,13 +230,9 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
         else:
             # 원본 파일이 없는 별표: Open API 가 준 글(선 그림 표)을 그대로 쓴다.
             content, status, source, blocks, failed_pages, quality = annex.text.strip(), "api_text", "", [], [], {}
-        # 자료 별지는 저장할 글로 한 번 더 본다(`별표내용` 이 없거나 제목뿐이면 여기서 처음 판정된다).
-        if is_form_annex_number(annex.article_number) and (not content.strip() or is_blank_form(content)):
-            if table_has_values(content) is False and table_has_values(annex.layout):
-                # API 표에는 값이 있는데 파일 표만 비었다 — 추출 실패로 올려 다음 실행이 다시 받는다.
-                raise ValueError(f"{annex.article_number}: 별지 표의 값을 추출하지 못함")
+        if is_form_annex_number(annex.article_number) and _is_rejected_form(annex, content, status):
             note_annex("form_rejected")
-            logger.warning("%s %s: 글이 없거나 빈 서식인 별지라 넣지 않음", annex.article_number, annex.title)
+            logger.warning("%s %s: 빈 서식인 별지라 넣지 않음", annex.article_number, annex.title)
             continue
         articles.append({
             "article_number": annex.article_number,

@@ -200,6 +200,15 @@ python3 manual.py fix:annex --only tables --apply --backup annex-tables-backup.j
 python3 manual.py fix:annex --only missing --apply                 # ECS run-task (위 import:adrule-history 와 같은 방식)
 ```
 
+#### 칸 안 줄바꿈이 흩어진 요율표 (`fix:annex-wrapped`)
+
+두 단 표에서 한 칸만 두 줄이면 PDF 추출이 그 행의 다른 칸을 두 줄 사이에 끼워 둔다(2024년도 산재보험료율 "금속제련업 10 6"). 새로 읽는 별표는 수집 때 API 선 그림과 대조해 잇고, 이미 저장된 행(연혁 판본 포함)은 이 도구로 고친다. 낱말 끝만 넘어간 칸(두 줄, 둘째 줄 4자 이하)이고 선 그림의 칸 줄바꿈과 저장 글의 줄이 정확히 맞는 곳만, `content` 와 `document_blocks` 를 함께 바꾼다. 붙일지 띄울지 글에서 확인하지 못하거나 블록 쪽이 같은 수만큼 맞지 않으면 그 행은 건드리지 않는다. 검색 조각으로 나뉜 행은 알리기만 한다.
+
+```bash
+python3 manual.py fix:annex-wrapped                                  # 미리 보기: 바뀌는 행과 전후 줄
+python3 manual.py fix:annex-wrapped --doc-id 2100000234686 --apply --backup annex-wrapped-backup.jsonl
+```
+
 #### 별표 본문 `<br>` 정리 (`fix:annex-text`)
 
 `law`·`adrule` 활성 별표 행(대표 행과 검색 조각)의 본문에 남은 `<br>`을 걷어 낸다. 표 칸 안은 공백 하나, 표 밖은 줄바꿈이다(`scripts/utils/annex_text.py`, 새로 저장하는 별표에도 같은 함수를 쓴다). 글자·숫자는 그대로이고 `document_blocks` 표 구조는 건드리지 않는다. API·추출 서버 호출이 없어 DB만 읽고 쓴다.
@@ -234,6 +243,7 @@ ECS 일회성 실행(`aws ecs run-task` 명령 덮어쓰기)은 끝나면 파일
 | 작업 | 등급 | 하는 일 |
 |---|---|---|
 | `fix:annex-reextract` | 기본=목록 | 깨진 기호·못 읽은 쪽 별표를 원본에서 다시 추출(위 "깨진 기호·못 읽은 쪽 다시 추출") |
+| `fix:annex-wrapped` | 기본=미리보기 | PDF 추출이 흩어 놓은 별표 칸 안 줄바꿈을 API 선 그림으로 잇는다(연혁 판본 포함) |
 | `fix:annex-text` | 기본=미리보기 | 별표 본문의 `<br>` 흔적 정리와 못 고치는 품질 문제 건수 확인(위 "별표 본문 `<br>` 정리") |
 | `fix:annex` | 기본=미리보기 | 빠진 법령·행정규칙 별표를 채우고 깨진 표를 법령 API 선 그림으로 되살린다(위 "빠진 별표·깨진 표") |
 | `fix:law-meta` | 기본=미리보기 | 법령(`law`) 켜진 문서마다 상세 API(`target=law&MST=`)를 한 번 불러 **대표 행**(별표 아닌 조문 행 중 `article_index` 가 가장 앞선 행, 문서당 하나)의 `metadata` 에 `addenda`(부칙)·`revision_reason`(제개정이유)·`abbreviation`(약칭)·`contact_departments`(담당부서·전화)·`article_effective_dates`(문서 시행일과 다른 조문 시행일)·`deleted_articles`(삭제 조 `article_number`·`deleted_on`, 시행 전이면 `effective`)·`forms`(별지 서식 목록 `number`·`title`·`pdf_url`·`hwp_url`, 삭제 자리는 `deleted`)를 넣는다. 본문·`content_hash`·`embedding_hash` 는 그대로(재임베딩 없음), 값이 바뀐 대표 행만 `updated_at` 갱신. 일일 수집은 새로 저장하는 문서에 같은 칸을 넣고 이미 저장된 문서는 이 도구로 한 번 채운다. 되돌리기: 대표 행에서 위 일곱 칸을 지운다. 서식 목록을 다 읽지 못한 문서는 `forms` 만 쓰지 않고(`forms_unreadable`) 종료코드 1. `--doc-id`·`--limit`·`--samples` |

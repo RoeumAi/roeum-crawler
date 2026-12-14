@@ -19,7 +19,7 @@ from scripts.core.database.unified_repository import UnifiedDocumentRepository
 from scripts.core.lawgokr_markup import SUBTITLE_LOCATOR, TITLE_LOCATOR
 from scripts.core.identifiers import article_chunk_id, normalize_article_number
 from scripts.adrule.logic.attachment_body import POINTER, attachment_need, notice_files, stated_period
-from scripts.core.annex_units import is_form_annex_number, stored_body
+from scripts.core.annex_units import is_unlisted_annex_number, stored_body
 from scripts.core.lawgokr_annex import (
     adrule_annexes, annex_metadata, collect_annex_articles, download_and_extract, stored_unrestored_annexes,
 )
@@ -417,15 +417,15 @@ def save_to_mongodb(chunks: list, doc_title: str, doc_id: str, url: str, dept_co
 
 
 def _skipped_form_rows(repo, doc_id: str, annexes, saved_rows: list) -> list[str]:
-    """고른 자료 별지 중 이번에 만들지 못한 것(빈 서식·빈 글)의 저장돼 있는 활성 행. 다시 저장할 때 끄지 않는다."""
+    """고른 자료 별지·붙임·별첨 중 이번에 만들지 못한 것(빈 서식·빈 글)의 저장돼 있는 활성 행. 다시 저장할 때 끄지 않는다."""
     saved = {row["article_number"] for row in saved_rows}
     kept = []
     for annex in annexes:
-        if not is_form_annex_number(annex.article_number) or annex.article_number in saved:
+        if not is_unlisted_annex_number(annex.article_number) or annex.article_number in saved:
             continue
         chunk_id = article_chunk_id("adrule", doc_id, normalize_article_number(annex.article_number, fallback=""))
         if repo.collection.find_one({"chunk_id": chunk_id, "metadata.is_active": {"$ne": False}}):
-            logger.warning(f"{doc_id} {annex.article_number}: 이번에 읽지 못한 별지라 저장된 행을 유지")
+            logger.warning(f"{doc_id} {annex.article_number}: 이번에 읽지 못한 별지·붙임이라 저장된 행을 유지")
             note_annex("form_kept")
             kept.append(chunk_id)
     return kept

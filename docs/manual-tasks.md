@@ -80,6 +80,9 @@ python3 manual.py <작업> [인자...]    # 실행
 - 넣지 않고 실패로 세는 판본: 저장 실패·일부 추출(`save_incomplete`·`pdf_extraction_status=partial`)·행정규칙ID 확인 실패·본문과 연혁의 시행일 불일치, 본문이 "별지(N)와 같다"인데 그 번호의 별지가 저장 행에 없는 경우(별표로는 대신하지 않는다). 다음 실행에서 다시 시도한다.
 - **본문 자료 별지**(산재보험료율 요율표, crawler#99): 저장 본문(첨부 원문이 본문인 고시는 그 글)이 "별지(N)와 같다"로 내용을 넘기고, 제목이 서식·삭제가 아니며, 작성자 빈칸(서명·귀하·접수번호 등)이 없는 `별지` 는 일일 수집·`fix:annex` 가 별표 행으로 저장한다(`annex_units.is_data_form_unit`). 번호는 `별표-별지N`(번호 없으면 `별표-별지`), 제목은 `[별지 N] …` 다. 빈 서식 판정은 작성자 빈칸과 '표의 데이터 칸이 모두 빔'이고, API 별표 글(`별표내용`)과 저장할 파일 글에 모두 적용한다. 파일 결과별 처리는 `lawgokr_annex._form_verdict` 의 표를 따른다. 요약: API 글(제목 줄 말고도 내용이 있는 것)이 있으면 파일 글이 없거나 파일 표가 비어도 API 글을 저장한다(`api_text`). 그 밖의 별지는 빈 서식이라 뺀다.
   - **이미 저장된 문서는 `fix:annex --collections adrule --only missing --doc-id <doc_id> --apply` 를 한 번 돌린다.** 일일 수집은 시행일이 같으면 다시 받지 않고, 일일 별표 대조는 별표 목록(`admbyl`, 별지 제외)으로 후보를 골라 별지만 빠진 문서는 잡지 않는다. 일일 대조는 자료 별지를 아예 다루지 않는다(새 고시는 저장 경로가 넣는다). 받아 보고서야 서식으로 드러난 별지를 날마다 다시 받지 않게 하려는 것이다.
+- **행정규칙 `붙임`·`별첨` 단위**: 일일 수집이 `별표-붙임N`·`별표-별첨N` 행으로 저장한다. 이미 저장된 문서는 시행일이 같아 다시 받지 않고 일일 별표 대조 후보(별표 목록)에도 없으므로 `python3 manual.py fix:annex --collections adrule --only missing --doc-id 2100000231384 --doc-id 2100000229118`(미리 보기) 뒤 `--apply` 를 붙여 한 번 채운다. 추출 서버가 필요하다.
+  - `2100000229118`(제로에너지건축물 인증기관)은 저장 본문이 첨부 고시 PDF 에서 읽은 것이고 그 PDF 안에 별첨 표가 함께 들어 있다. 별첨 행을 채우면 같은 표가 본문과 별첨 행에 있다. 본문을 다시 저장(`fix:adrule-attachment-body`)해도 같은 PDF 를 읽으므로 없어지지 않아, 따로 돌릴 단계는 없다.
+  - 붙임·별첨 단위의 파일이 첨부에도 **같은 파일 식별자(flSeq)** 로 올라온 경우에만 본문에서 뺀다. 식별자가 다른 사본은 빼지 않아 중복 저장될 수 있다.
 - law.go.kr 연혁 검색(`nw=2`)에서 같은 행정규칙ID의 확정 고시만 고른다. "…안 고시"(결정 전 공고), 적용 종료일이 오늘 이후인 판본(현행·시행예정은 일일 수집 몫), 자기 시행일에 뒤 발령본으로 바뀐 버전, 이미 `adrule` 에 있는 버전은 넣지 않는다.
 - **기존 행은 지우거나 교체하지 않는다.** `adrule` 에 이미 있는 판본(행정규칙ID 나 doc_id 로 찾는다)은 다시 넣지 않는다.
 - 일일 수집이 꺼 둔 판본은 '이미 있음(꺼진 판본 N건)'으로 알리기만 한다(서버 연혁에는 `history` 표시가 있는 행만 보인다).
@@ -199,6 +202,15 @@ python3 manual.py fix:annex --only tables --apply --backup annex-tables-backup.j
 python3 manual.py fix:annex --only missing --apply                 # ECS run-task (위 import:adrule-history 와 같은 방식)
 ```
 
+#### 칸 안 줄바꿈이 흩어진 요율표 (`fix:annex-wrapped`)
+
+두 단 표에서 한 칸만 두 줄이면 PDF 추출이 그 행의 다른 칸을 두 줄 사이에 끼워 둔다(2024년도 산재보험료율 "금속제련업 10 6"). 새로 읽는 별표는 수집 때 API 선 그림과 대조해 잇고, 이미 저장된 행(연혁 판본 포함)은 이 도구로 고친다. 낱말 끝만 넘어간 칸(두 줄, 둘째 줄 4자 이하)이고 선 그림의 칸 줄바꿈과 저장 글의 줄이 정확히 맞는 곳만, `content` 와 `document_blocks` 를 함께 바꾼다. 붙일지 띄울지 글에서 확인하지 못하거나 블록 쪽이 같은 수만큼 맞지 않으면 그 행은 건드리지 않는다. 검색 조각으로 나뉜 행은 알리기만 한다.
+
+```bash
+python3 manual.py fix:annex-wrapped                                  # 미리 보기: 바뀌는 행과 전후 줄
+python3 manual.py fix:annex-wrapped --doc-id 2100000234686 --apply --backup annex-wrapped-backup.jsonl
+```
+
 #### 별표 본문 `<br>` 정리 (`fix:annex-text`)
 
 `law`·`adrule` 활성 별표 행(대표 행과 검색 조각)의 본문에 남은 `<br>`을 걷어 낸다. 표 칸 안은 공백 하나, 표 밖은 줄바꿈이다(`scripts/utils/annex_text.py`, 새로 저장하는 별표에도 같은 함수를 쓴다). 글자·숫자는 그대로이고 `document_blocks` 표 구조는 건드리지 않는다. API·추출 서버 호출이 없어 DB만 읽고 쓴다.
@@ -233,6 +245,7 @@ ECS 일회성 실행(`aws ecs run-task` 명령 덮어쓰기)은 끝나면 파일
 | 작업 | 등급 | 하는 일 |
 |---|---|---|
 | `fix:annex-reextract` | 기본=목록 | 깨진 기호·못 읽은 쪽 별표를 원본에서 다시 추출(위 "깨진 기호·못 읽은 쪽 다시 추출") |
+| `fix:annex-wrapped` | 기본=미리보기 | PDF 추출이 흩어 놓은 별표 칸 안 줄바꿈을 API 선 그림으로 잇는다(연혁 판본 포함) |
 | `fix:annex-text` | 기본=미리보기 | 별표 본문의 `<br>` 흔적 정리와 못 고치는 품질 문제 건수 확인(위 "별표 본문 `<br>` 정리") |
 | `fix:annex` | 기본=미리보기 | 빠진 법령·행정규칙 별표를 채우고 깨진 표를 법령 API 선 그림으로 되살린다(위 "빠진 별표·깨진 표") |
 | `fix:law-meta` | 기본=미리보기 | 법령(`law`) 켜진 문서마다 상세 API(`target=law&MST=`)를 한 번 불러 **대표 행**(별표 아닌 조문 행 중 `article_index` 가 가장 앞선 행, 문서당 하나)의 `metadata` 에 `addenda`(부칙)·`revision_reason`(제개정이유)·`abbreviation`(약칭)·`contact_departments`(담당부서·전화)·`article_effective_dates`(문서 시행일과 다른 조문 시행일)·`deleted_articles`(삭제 조 `article_number`·`deleted_on`, 시행 전이면 `effective`)·`forms`(별지 서식 목록 `number`·`title`·`pdf_url`·`hwp_url`, 삭제 자리는 `deleted`)를 넣는다. 본문·`content_hash`·`embedding_hash` 는 그대로(재임베딩 없음), 값이 바뀐 대표 행만 `updated_at` 갱신. 일일 수집은 새로 저장하는 문서에 같은 칸을 넣고 이미 저장된 문서는 이 도구로 한 번 채운다. 되돌리기: 대표 행에서 위 일곱 칸을 지운다. 서식 목록을 다 읽지 못한 문서는 `forms` 만 쓰지 않고(`forms_unreadable`) 종료코드 1. `--doc-id`·`--limit`·`--samples` |

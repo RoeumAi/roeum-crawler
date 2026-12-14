@@ -102,6 +102,8 @@ TASKS = [
          "별표 본문의 <br> 흔적 정리(--apply --backup 으로 저장)와 깨진 수식 글자·재검토 필요·못 읽은 쪽 건수 확인"),
     Task("fix:annex-reextract", "scripts.migrations.annex_reextract", "데이터 정비", DRY_RUN_DEFAULT,
          "깨진 기호·못 읽은 쪽이 남은 별표를 원본 PDF 에서 다시 추출(기본 목록만, --extract 미리 보기, --apply --backup 으로 저장)"),
+    Task("fix:annex-wrapped", "scripts.migrations.annex_wrapped_cells", "데이터 정비", DRY_RUN_DEFAULT,
+         "PDF 추출이 흩어 놓은 별표 칸 안 줄바꿈을 API 선 그림으로 잇기(연혁 판본 포함, --apply --backup 으로 저장)"),
     Task("fix:law-meta", "scripts.migrations.law_meta_backfill", "데이터 정비", DRY_RUN_DEFAULT,
          "법령 대표 행 metadata 에 부칙·제개정이유·약칭·담당부서·조문 시행일·삭제 조문 목록 채우기(--apply 로 저장)"),
     Task("fix:former-titles", "scripts.migrations.law_former_titles_backfill", "데이터 정비", DRY_RUN_DEFAULT,

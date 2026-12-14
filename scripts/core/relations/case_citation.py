@@ -116,7 +116,8 @@ def precedent_edges(text: str, own_key: Optional[str]) -> List[dict]:
     """법원을 알 수 없는 번호는 키를 만들지 않고 unparsed 로 남긴다."""
     return [{"type": "판례", "to": {"key": ref["key"]}, "text": ref["text"][:200]} if ref["key"]
             else {"type": "unparsed", "text": ref["text"][:200]}
-            for ref in citation_text.parse_case_refs(text) if ref["key"] is None or ref["key"] != own_key]
+            for ref in citation_text.parse_case_refs(text) if ref["key"] is None or ref["key"] != own_key] \
+        + [{"type": "unparsed", "text": found[:200]} for found in citation_text.unread_case_refs(text)]
 
 
 def _unique(edges: List[dict]) -> List[dict]:

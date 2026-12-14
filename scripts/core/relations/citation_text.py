@@ -9,7 +9,7 @@ from scripts.case.logic.scraper import extract_judgment_date
 from scripts.core.relations import keys
 
 # 읽는 규칙이 바뀌면 올린다(저장된 판례 인용 문서를 다시 계산한다).
-CITATION_PARSER_VERSION = 3
+CITATION_PARSER_VERSION = 4
 
 _ARTICLE = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?")
 # 조 번호 뒤의 항·호. "제1항 제4호", "제1호"
@@ -42,8 +42,12 @@ _CLAUSE_WORD = re.compile(r"제\s*\d+\s*[항호]|(?:같은|동)\s*조(?![가-힣
 _PARENTHESIZED = re.compile(r"[(（][^()（）]*[)）]")
 _MAX_RANGE = 30
 
-_DOCKET = re.compile(r"(?<![\d가-힣])(\d{2}|(?:19|20|42)\d{2})\s*(헌[가나다라마바사아]|[가-힣]{1,3})\s*(\d{1,7})(?!\d)"
+# 사건 부호 자리의 낱말("9. 24. 선고 85누…"의 24+선고+85)은 번호가 아니다. 읽으면 뒤의 진짜 번호를 놓친다.
+_NOT_CODE = r"(?!(?:선고|대법원?|헌재|고법|지법|판결|결정|공)(?![가-힣]))"
+_DOCKET = re.compile(r"(?:(?<![\d가-힣])|(?<=선고))(\d{2}|(?:19|20|42)\d{2})\s*" + _NOT_CODE +
+                     r"(헌[가나다라마바사아]|[가-힣]{1,3})\s*(\d{1,7})(?!\d)"
                      r"(?![시분초명개일회원번층년월조항호])")
+_PRONOUNCED = re.compile(r"선고[\s,.]*")
 _MORE_SERIAL = re.compile(r"\s*[,ㆍ·]\s*(\d{1,7})(?![\d가-힣]|\s*\.)")
 # 지원 이름은 본원에 붙여 읽는다. 본원 없이 지원만 적혀 있으면 법원을 확정하지 않는다(앞 법원도 잇지 않는다).
 _COURT = re.compile(r"대법원|대법(?![관원])|헌법재판소|헌재|[가-힣]*(?:고등법원|지방법원|행정법원|가정법원|특허법원|고법|지법|행법|가법)"
@@ -101,6 +105,13 @@ def parse_case_refs(text: str) -> List[dict]:
                 seen.add((court, number))
                 found.append({"key": key, "court": court, "number": number, "text": plain[match.start():position]})
     return found
+
+
+def unread_case_refs(text: str) -> List[str]:
+    """"선고" 뒤에 사건번호를 읽지 못한 조각들. 버리지 않고 unparsed 간선으로 남긴다."""
+    plain = " ".join(str(text or "").split())
+    return [plain[max(0, m.start() - 30):m.end() + 30] for m in _PRONOUNCED.finditer(plain)
+            if not _DOCKET.match(plain, m.end())]
 
 
 def parse_subtitle(subtitle: str) -> Tuple[Optional[str], Optional[str]]:

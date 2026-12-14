@@ -267,3 +267,20 @@ def test_branch_court_is_part_of_the_court_name():
         assert found["court"] == court
     alone = citation_text.parse_case_refs("대법원 2000. 1. 1. 선고 99다1 판결, 강릉지원 2001. 1. 1. 선고 2000가합1 판결")
     assert alone[1]["key"] is None
+
+
+def test_words_are_not_case_codes_and_the_real_number_is_read():
+    for text in ("대법원 1985. 9. 24 선고 85누311 판결", "대법원 1985. 9. 24. 선고85누311 판결",
+                 "대법원 1985.9.24 선고, 85누311 판결"):
+        assert [(f["court"], f["number"]) for f in citation_text.parse_case_refs(text)] == [("대법원", "85누311")], text
+        assert citation_text.unread_case_refs(text) == []
+    text = "판례집 22-1하, 74, 81-82 대법원 2011. 3. 17. 선고 2007도482 판결, 243 헌재 2010. 1. 1. 2009헌바1"
+    assert [f["number"] for f in citation_text.parse_case_refs(text)] == ["2007도482", "2009헌바1"]
+    for code in ("1985.5.22. 자 85프1", "대법원 1983. 4. 2.자 83로8 결정"):
+        assert len(citation_text.parse_case_refs(code)) == 1, code
+
+
+def test_unread_number_after_pronouncement_is_kept_as_unparsed():
+    text = "대법원 1985. 9. 24. 선고 85누 판결"
+    assert citation_text.parse_case_refs(text) == []
+    assert [e["type"] for e in case_citation.precedent_edges(text, None)] == ["unparsed"]

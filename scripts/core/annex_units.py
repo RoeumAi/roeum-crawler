@@ -69,9 +69,12 @@ FORM_NUMBER = r"(?:\s*(?:제\s*)?(\d+)(?:\s*호)?(?:\s*의\s*(\d+))?(?:\s*호)?)
 _FORM_MARK = re.compile(rf"^\s*[{FORM_OPEN}]\s*별지{FORM_NUMBER}[^{FORM_CLOSE}\n]{{0,10}}[{FORM_CLOSE}]")
 _FORM_WORD = (r"(?:서식|양식|대장|명부|위촉장|확인증|"
               r"(?:신청|청구|신고|보고|확인|통지|통보|증명|계획|동의|명세|결정|확약|위임)서)")
-# 글 첫머리의 단위 머리표("[별지 1]"·"[붙임 1]"·"<별첨>")
+# 글 첫머리의 단위 머리표("[별지 1]"·"(붙임 1)"·"<별첨>", 괄호 없는 "붙임 1."·"별첨")
+_ATTACHMENT_HEAD = r"(?:붙\s*임|별\s*첨)"
 _UNIT_MARK = re.compile(
-    rf"^\s*[{FORM_OPEN}]\s*(?:별지|붙\s*임|별\s*첨){FORM_NUMBER}[^{FORM_CLOSE}\n]{{0,10}}[{FORM_CLOSE}]")
+    rf"^\s*(?:[{FORM_OPEN}(（]\s*(?:별지|{_ATTACHMENT_HEAD}){FORM_NUMBER}[^{FORM_CLOSE})）\n]{{0,10}}[{FORM_CLOSE})）]"
+    rf"|{_ATTACHMENT_HEAD}{FORM_NUMBER}(?:\s*[.:]|(?=\s*$))"
+    rf"|{_ATTACHMENT_HEAD}\s*\d+(?:\s*의\s*\d+)?(?=\s))")
 # 본문이 표를 별지로 넘기는 말("별지와 같다"·"별지 제1호와 같다"). "…호 서식과 같다", "…와 같은 신청서"는 빈 양식을 가리키므로
 # 해당하지 않는다.
 FORM_REFERENCE = re.compile(

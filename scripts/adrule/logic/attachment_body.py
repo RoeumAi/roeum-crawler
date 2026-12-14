@@ -17,7 +17,7 @@ import re
 from datetime import date
 from typing import Optional
 
-from scripts.core.annex_units import annex_number, attachment_kind, dict_units, raw_units
+from scripts.core.annex_units import attachment_kind, dict_units, raw_units
 from scripts.core.lawgokr_annex import adrule_attachment_files
 
 POINTER_TO_ATTACHMENT = re.compile(r"자세한\s*내용은.{0,40}버튼을\s*이용")
@@ -25,19 +25,14 @@ EMBEDDED_IMAGE = re.compile(r"<img\b", re.IGNORECASE)
 # 고시 원문이 아닌 부속 첨부.
 SUPPLEMENT_NAME = re.compile(r"별표|이유서|신구|대비표|대조표|의견서|검토|확인증|설명자료|참고자료|양식")
 # 파일 이름의 붙임·별첨 표시와 번호("[붙임 1]", "(별첨)", "붙임3_", "붙임 1의2"). 묶음: 구분·번호·가지 번호
-ATTACHMENT_MARK = re.compile(r"(붙\s*임|별\s*첨)\s*(?:(?:제\s*)?(\d+)(?:\s*호)?(?:\s*의\s*(\d+))?)?")
 # 확정 전 안(案) 이름. 다른 후보가 없을 때만 원문으로 쓴다.
 DRAFT_NAME = re.compile(r"개정안|고시안|\(안\)")
 
 
-def _letters(value) -> str:
-    return re.sub(r"[\W_]+", "", str(value or ""))
-
-
-def _attachment_key(mark: re.Match) -> tuple[str, str]:
-    """파일 이름의 표시 → (구분, 번호). 번호는 저장 번호와 같은 모양("1", "1의2", 없으면 "")."""
-    return re.sub(r"\s", "", mark.group(1)), annex_number(mark.group(2) or "", mark.group(3) or "")
-
+def _file_id(url) -> str:
+    """법제처 파일 주소의 파일 식별자(flSeq). 없으면 ""."""
+    found = re.search(r"[?&]flSeq=(\d+)", str(url or ""))
+    return found.group(1) if found else ""
 
 def _service(record: Optional[dict]) -> dict:
     return (record or {}).get("AdmRulService") or {}
@@ -67,21 +62,14 @@ def needs_attachment_body(record: Optional[dict]) -> bool:
 
 def notice_files(record: Optional[dict]) -> list[tuple[str, str]]:
     """고시 원문 첨부 [(https 주소, 파일 이름)]. 첨부 순서를 지키고, 같은 이름의 PDF·HWP 는 PDF 하나로 줄인다."""
-    units = {(kind, annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", "")), _letters(unit.get("별표제목")))
-             for unit in dict_units(raw_units(_service(record))) if (kind := attachment_kind(unit))}
-
-    def is_unit_file(stem: str) -> bool:
-        """붙임·별첨 단위의 파일인가(별표 행으로 따로 저장한다). 구분·번호와 남은 이름이 모두 단위와 같아야 한다 —
-        "붙임3_…전문" 처럼 고시 전문을 붙임 이름으로 올렸거나 "…전문(붙임 … 포함)" 인 본문 파일은 빼지 않는다."""
-        mark = ATTACHMENT_MARK.search(stem)
-        if not mark:
-            return False
-        rest = _letters(stem[:mark.start()] + stem[mark.end():])
-        return (*_attachment_key(mark), rest) in units
+    # 붙임·별첨 단위의 파일은 별표 행으로 따로 저장한다. 이름이 아니라 법제처가 준 파일 식별자가 같은 것만 뺀다 —
+    # 단위에 파일 식별자가 없거나 첨부가 다른 식별자의 사본이면 빼지 않는다(본문을 잃는 것보다 중복이 낫다).
+    unit_files = {_file_id(unit.get(key)) for unit in dict_units(raw_units(_service(record))) if attachment_kind(unit)
+                  for key in ("별표서식파일링크", "별표서식PDF파일링크")} - {""}
 
     by_stem = adrule_attachment_files(record, lambda stem: not SUPPLEMENT_NAME.search(stem))
-    # 빼고 나서 본문 파일이 하나도 없으면 빼지 않는다
-    by_stem = {stem: file for stem, file in by_stem.items() if not is_unit_file(stem)} or by_stem
+    # 빼면 본문 파일이 하나도 남지 않으면 빼지 않는다.
+    by_stem = {stem: file for stem, file in by_stem.items() if _file_id(file[0]) not in unit_files} or by_stem
     final = {stem: file for stem, file in by_stem.items() if not DRAFT_NAME.search(stem)}
     return list((final or by_stem).values())
 

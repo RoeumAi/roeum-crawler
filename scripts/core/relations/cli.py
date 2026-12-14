@@ -2,9 +2,12 @@
 import argparse
 import csv
 import io
+import json
+import random
 import sys
 
 from scripts.core.relations import doc
+from scripts.core.relations.case_citation import KIND, run_case_sync, stale_case_documents
 from scripts.core.relations.store import RelationStore
 from scripts.core.relations.sync import KIND_LABELS, load_owners, run_sync
 
@@ -16,6 +19,8 @@ def _db():
 
 def cmd_sync(args) -> int:
     kinds = [k for k in args.kind.split(",") if k] if args.kind else None
+    if kinds == [KIND]:
+        return cmd_sync_cases(args)
     bad = [k for k in kinds or [] if k not in KIND_LABELS]
     if bad:
         print(f"이번 판에서 지원하지 않는 종류: {bad} (지원: {', '.join(KIND_LABELS)})", file=sys.stderr)
@@ -30,6 +35,22 @@ def cmd_sync(args) -> int:
         total += row["bytes"]
         print(f"  {row['kind']:<10} {row['verdict']:<9} 간선 {row['edges']:>5} · {row['bytes'] / 1024:>7.1f}KB  {row['owner']}")
     print(f"  문서 {len(summary.previews)}개 합계 {total / 1024 / 1024:.2f}MB")
+    return 1 if summary.failed_targets else 0
+
+
+def cmd_sync_cases(args) -> int:
+    """판례 인용. 일일 단계에는 없고 이 명령으로만 계산한다."""
+    owner_ids = [o for o in args.owner.split(",") if o] if args.owner else None
+    summary = run_case_sync(_db(), apply=args.apply, owner_ids=owner_ids, force=args.force, pause_seconds=args.pause)
+    mode = "저장" if args.apply else "미리 보기(쓰기 없음)"
+    print(f"[{mode}] {summary.as_dict()}")
+    sizes = sorted(len(json.dumps(d, ensure_ascii=False).encode("utf-8")) for d in summary.previews)
+    if sizes:
+        print(f"  문서 {len(sizes)}개 · JSON 합계 {sum(sizes) / 1024 / 1024:.2f}MB · "
+              f"중앙값 {sizes[len(sizes) // 2]:,}B · 최대 {sizes[-1]:,}B")
+    print("  현행 법령에 잇지 않은 이름(많은 순):", summary.lawnames.most_common(20))
+    for sample in random.Random(0).sample(summary.previews, min(args.sample, len(summary.previews))):
+        print(json.dumps(sample, ensure_ascii=False, indent=1))
     return 1 if summary.failed_targets else 0
 
 
@@ -50,7 +71,7 @@ def cmd_prune(args) -> int:
     db = _db()
     live = {o.key for o in load_owners(db, "all")}  # 범위(core)와 무관하게 현행 법령 전체가 주인 후보
     store = RelationStore(db)
-    stale = store.stale_owners(live)
+    stale = store.stale_owners(live) + stale_case_documents(db, store)
     print(f"주인이 현행 범위에 없는 관계 문서 {len(stale)}개")
     for doc_id in stale[:50]:
         print(" ", doc_id)
@@ -81,10 +102,11 @@ def cmd_report(args) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="법령 관계 정보 수동 명령")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sync = sub.add_parser("sync", help="위임·체계도 계산(기본 미리 보기)")
+    sync = sub.add_parser("sync", help="위임·체계도·판례 인용 계산(기본 미리 보기)")
     sync.add_argument("--apply", action="store_true", help="운영 law_relation 에 쓴다")
-    sync.add_argument("--kind", default="", help="delegation,hierarchy")
-    sync.add_argument("--owner", default="", help="법령ID(쉼표). 비우면 범위 전체")
+    sync.add_argument("--kind", default="", help="delegation,hierarchy 또는 case_citation(단독)")
+    sync.add_argument("--owner", default="", help="법령ID(판례 인용은 판례 doc_id, 쉼표). 비우면 전체")
+    sync.add_argument("--sample", type=int, default=3, help="판례 인용 미리 보기에 보일 문서 수")
     sync.add_argument("--scope", choices=("core", "all"), default="core")
     sync.add_argument("--recheck", action="store_true", help="판본이 같아도 다시 계산한다(급감 막이는 유지)")
     sync.add_argument("--force", action="store_true", help="판정·간선 급감 막이를 무시하고 다시 쓴다")

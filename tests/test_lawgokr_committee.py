@@ -57,6 +57,59 @@ class ParseTest(unittest.TestCase):
         self.assertEqual((d.metadata["registered_at"], d.metadata["dept_name"]), ("2025-03-27", "전북지방노동위원회"))
         self.assertNotIn("OOO", d.title + d.sub_title)
 
+    def test_nlrc_swaps_back_when_department_and_case_number_are_exchanged(self):
+        body = dict(load("nlrc_decision"), 담당부서="2026교섭○○○", 사건번호="서울지방노동위원회", 기관명="노동위원회")
+        d = com.parse_decision("nlrc", body, "420561")
+        self.assertEqual((d.metadata["committee"], d.metadata["dept_name"]), ("서울지방노동위원회",) * 2)
+        self.assertEqual(d.metadata["masked_case_number"], "2026교섭○○○")
+        self.assertTrue(d.sub_title.startswith("서울지방노동위원회 2025-03-27 등록 · "), d.sub_title)
+        self.assertNotIn("○", d.sub_title)
+
+    def test_nlrc_without_a_committee_name_uses_the_organization_for_agency_only(self):
+        for organization, agency, head in (("노동위원회", "노동위원회", "노동위원회 2025-03-27 등록 · "),
+                                           ("", None, "2025-03-27 등록 · ")):
+            with self.subTest(organization=organization):
+                body = dict(load("nlrc_decision"), 담당부서="2026단위○○○", 사건번호="", 기관명=organization)
+                d = com.parse_decision("nlrc", body, "1")
+                self.assertNotIn("committee", d.metadata)
+                self.assertEqual(d.metadata.get("dept_name"), agency)
+                self.assertEqual(d.metadata["masked_case_number"], "2026단위○○○")
+                self.assertTrue(d.sub_title.startswith(head), d.sub_title)
+
+    def test_nlrc_generic_organization_name_does_not_hide_a_swapped_name(self):
+        body = dict(load("nlrc_decision"), 담당부서="", 사건번호="서울지방노동위원회", 기관명="노동위원회")
+        d = com.parse_decision("nlrc", body, "1")
+        self.assertEqual(d.metadata["committee"], "서울지방노동위원회")
+        self.assertNotIn("masked_case_number", d.metadata)
+
+    def test_nlrc_committee_and_number_table(self):
+        seoul, central = "서울지방노동위원회", "중앙노동위원회"
+        cases = [  # (담당부서, 사건번호, 기관명) -> (위원회, 사건번호)
+            ((seoul, "2024부해OOO", "노동위원회"), (seoul, "2024부해OOO")),
+            (("2026교섭○○○", seoul, "노동위원회"), (seoul, "2026교섭○○○")),
+            (("", seoul, "노동위원회"), (seoul, "")),
+            (("노동위원회", seoul, ""), (seoul, "")),
+            ((seoul, "노동위원회", ""), (seoul, "")),
+            (("2026교섭○○○", "노동위원회", "노동위원회"), ("", "2026교섭○○○")),
+            (("2026단위○○○", "", "노동위원회"), ("", "2026단위○○○")),
+            (("중앙2026부해○○○", central, "노동위원회"), (central, "중앙2026부해○○○")),
+            (("2026교섭○○○", "", central), (central, "2026교섭○○○")),
+            (("2026단위○○○", "2024부해OOO", ""), ("", "2024부해OOO")),
+            (("심판1과", "2024BUHAOOO", seoul), (seoul, "2024BUHAOOO")),
+            ((seoul, "2024부해○○○OOO", ""), (seoul, "2024부해○○○OOO")),
+            (("", "", "노동위원회"), ("", "")),
+            # 사건번호 칸 값은 꼴이 낯설어도 버리지 않는다
+            ((seoul, "서울특별시지방2026부해1", ""), (seoul, "서울특별시지방2026부해1")),
+            ((seoul, "2024-부해-12", ""), (seoul, "2024-부해-12")),
+            ((seoul, "20○○부해○○○", ""), (seoul, "20○○부해○○○")),
+            ((seoul, "2024buhaooo", ""), (seoul, "2024buhaooo")),
+            ((seoul, "중앙행정심판위원회", ""), (seoul, "")),
+            (("2024BUHAOOO", "심판1과", seoul), (seoul, "2024BUHAOOO")),
+        ]
+        for given, expected in cases:
+            with self.subTest(given=given):
+                self.assertEqual(com.nlrc_committee_and_number(*given), expected)
+
     def test_nlrc_length_rule_follows_total_section_text(self):
         body = load("nlrc_decision")
         self.assertFalse(com.parse_decision("nlrc", body, "1").body_excluded)  # 표본 요지는 500자를 넘는다
@@ -258,6 +311,26 @@ class ScrapeSaveTest(unittest.TestCase):
     def scrape(self, target, seq, body, store=None):
         item = {"target": target, "seq": seq, "doc_id": f"{target}_{seq}"}
         return com.scrape_one(item, get=detail_get({target: body}), store=store or Store())
+
+    def test_nlrc_recollection_without_a_committee_name_removes_the_stored_number(self):
+        body = dict(load("nlrc_decision"), 담당부서="2026단위○○○", 사건번호="", 기관명="노동위원회")
+        stale = {"_id": 1, "doc_id": "nlrc_9", "doc_type": "판정요지", "chunk_seq": 1,
+                 "metadata": {"committee": "2026단위○○○", "dept_name": "2026단위○○○"}}
+        self.db["nlrc_decision"].docs.append(stale)
+        self.assertEqual(self.scrape("nlrc", "9", body)["status"], "success")
+        for r in self.db["nlrc_decision"].docs:
+            self.assertNotIn("committee", r["metadata"])
+            self.assertEqual(r["metadata"]["dept_name"], "노동위원회")   # 서버 내보내기의 기관 칸
+            self.assertTrue(r["sub_title"].startswith("노동위원회 2025-03-27 등록 · "), r["sub_title"])
+
+    def test_nlrc_recollection_removes_a_stored_number_field_that_is_now_empty(self):
+        body = dict(load("nlrc_decision"), 담당부서="", 사건번호="서울지방노동위원회", 기관명="노동위원회")
+        self.db["nlrc_decision"].docs.append({"_id": 1, "doc_id": "nlrc_9", "doc_type": "판정요지", "chunk_seq": 1,
+                                              "metadata": {"masked_case_number": "서울지방노동위원회"}})
+        self.assertEqual(self.scrape("nlrc", "9", body)["status"], "success")
+        for r in self.db["nlrc_decision"].docs:
+            self.assertNotIn("masked_case_number", r["metadata"])
+            self.assertEqual(r["metadata"]["committee"], "서울지방노동위원회")
 
     def test_rows_carry_provenance_and_public_page_url(self):
         result = self.scrape("iaciac", "12699", load("iaciac_decision"))

@@ -90,6 +90,8 @@ TASKS = [
          "주요판정사례 부제에 본문의 판정일을 싣고 놓친 사건번호를 채운다"),
     Task("fix:case-judgment-date", "scripts.migrations.case_judgment_date", "데이터 정비", DRY_RUN_DEFAULT,
          "판례의 빈 선고일(metadata.effective)을 부제와 법제처 API 가 같을 때만 채우기(--apply --backup 으로 저장)"),
+    Task("fix:nlrc-committee", "scripts.migrations.nlrc_committee_swap", "데이터 정비", DRY_RUN_DEFAULT,
+         "노동위 결정문의 뒤바뀐 위원회 이름·사건번호 칸 바로잡기(--apply --backup 으로 저장)"),
     Task("fix:adrule-record-meta", "scripts.migrations.adrule_record_meta", "데이터 정비", DRY_RUN_DEFAULT,
          "행정규칙에 고시일·고시번호·소관부처·제개정 구분을 상세 API 로 채우기(--apply 로 저장)"),
     Task("fix:adrule-attachment-body", "scripts.migrations.adrule_attachment_body", "데이터 정비", DRY_RUN_DEFAULT,

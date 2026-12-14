@@ -11,8 +11,12 @@ from scripts.core.annex_audit import (
     KINDS, PROJECTION, StoredDocument, absent_annexes, document_body, find_gaps, missing_count, repair_document, stored_documents,
 )
 from scripts.core.annex_units import data_form_references, is_blank_form, is_data_form_unit, stored_body
+from scripts.core.database.change_detector import ArticleDiffBuilder
 from scripts.core.database.memory_db import MemoryDB
+from scripts.core.flows.refresh_current_status_flow import comparable_articles
 from scripts.core.lawgokr_annex import adrule_annexes, annex_articles, collect_annex_articles, law_annexes
+from scripts.core.run_report import start_run_report
+from scripts.notify.daily_summary import annex_lines
 
 RECORDS = json.loads((Path(__file__).parent / "fixtures" / "adrule_form_annexes.json").read_text(encoding="utf-8"))
 
@@ -86,6 +90,37 @@ class DataFormAnnexTest(unittest.TestCase):
         blank = "| 연번 | 사업장명 |\n| --- | --- |\n|  |  |"
         with patch("scripts.core.lawgokr_annex.requests.get"):
             self.assertEqual(annex_articles(_annexes(record), extract=_parsed(blank)), [])
+
+    def test_blank_file_table_with_values_in_api_table_is_an_extraction_failure(self):
+        blank = "| 업종 | 요율 |\n| --- | --- |\n|  |  |"
+        record = _with_units(_form(text="| 업종 | 요율 |\n| --- | --- |\n| 광업 | 35 |"))
+        report = start_run_report("adrule")
+        with patch("scripts.core.lawgokr_annex.requests.get"):
+            rows, failed = collect_annex_articles("adrule", record, Mock(), extract=_parsed(blank),
+                                                  body="요율은 별지와 같다.")
+        self.assertEqual((rows, failed, report.annex_counts["form_rejected"]), ([], 1, 0))
+
+    def test_rejected_form_is_counted_not_failed(self):
+        report = start_run_report("adrule")
+        with patch("scripts.core.lawgokr_annex.requests.get"):
+            rows, failed = collect_annex_articles(
+                "adrule", _with_units(_form(text="")), Mock(), body="요율은 별지와 같다.",
+                extract=_parsed("| 업종 | 요율 |\n| --- | --- |\n|  |  |"))
+        self.assertEqual((rows, failed, report.annex_counts["form_rejected"]), ([], 0, 1))
+        (line,) = annex_lines({"adrule": {"annex": dict(report.annex_counts)}})
+        self.assertIn("빈 서식으로 뺀 별지 1", line)
+
+    def test_form_rows_are_not_new_against_a_version_without_them(self):
+        body, annex = {"article_number": "1", "content": "a"}, {"article_number": "별표1", "content": "x"}
+        form = {"article_number": "별표-별지", "content": "요율"}
+
+        def changed(old, new):
+            return [(d["article_number"], d["change_type"]) for d in ArticleDiffBuilder.build(old, new)]
+
+        self.assertEqual(changed(*comparable_articles([body, annex], [body, annex, form])), [])  # 승격 경로
+        self.assertEqual(changed([body], [body, form]), [])                                     # 시행 예정 경로
+        self.assertEqual(changed([body], [body, annex, form]), [("별표1", "신설")])              # 진짜 별표는 그대로
+        self.assertEqual(changed([body, form], [body, {**form, "content": "새 요율"}]), [("별표-별지", "개정")])
 
     def test_form_or_deleted_title_is_excluded(self):
         for title in ("지급 신청서", "현황 통보 서식", "삭제 <2025. 1. 1.>"):

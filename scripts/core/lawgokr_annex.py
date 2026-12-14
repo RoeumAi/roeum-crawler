@@ -22,7 +22,7 @@ import requests
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
 from scripts.core.annex_units import (
     DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, is_annex_unit, is_blank_form, is_data_form_unit,
-    is_deleted_title, is_form_annex_number,
+    is_deleted_title, is_form_annex_number, table_has_values,
 )
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
@@ -220,6 +220,10 @@ def annex_articles(annexes: list[Annex], extract: Optional[Callable[[bytes, str]
             content, status, source, blocks, failed_pages, quality = annex.text.strip(), "api_text", "", [], [], {}
         # 자료 별지는 저장할 글로 한 번 더 본다(`별표내용` 이 없거나 제목뿐이면 여기서 처음 판정된다).
         if is_form_annex_number(annex.article_number) and (not content.strip() or is_blank_form(content)):
+            if table_has_values(content) is False and table_has_values(annex.layout):
+                # API 표에는 값이 있는데 파일 표만 비었다 — 추출 실패로 올려 다음 실행이 다시 받는다.
+                raise ValueError(f"{annex.article_number}: 별지 표의 값을 추출하지 못함")
+            note_annex("form_rejected")
             logger.warning("%s %s: 글이 없거나 빈 서식인 별지라 넣지 않음", annex.article_number, annex.title)
             continue
         articles.append({

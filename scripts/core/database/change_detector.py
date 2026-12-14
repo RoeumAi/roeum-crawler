@@ -13,6 +13,7 @@ from typing import Dict, List, Optional
 from datetime import datetime
 
 from scripts.core.annex_compare import same_annex_text
+from scripts.core.annex_units import is_form_annex_number
 from scripts.core.law_subtitle import strip_subtitle_noise
 
 
@@ -286,6 +287,9 @@ class ArticleDiffBuilder:
         """
         old_rows = {a["article_number"]: a for a in old_articles if a.get("article_number")}
         new_rows = {a["article_number"]: a for a in new_articles if a.get("article_number")}
+        # 옛 판본에 자료 별지 행이 하나도 없으면(별지를 저장하기 전 판본) 새 판본의 별지는 비교에서 뺀다.
+        if not any(is_form_annex_number(n) for n in old_rows):
+            new_rows = {n: row for n, row in new_rows.items() if not is_form_annex_number(n)}
 
         diffs = []
         for article_number in set(old_rows) | set(new_rows):

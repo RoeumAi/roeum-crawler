@@ -209,6 +209,25 @@ def relation_line(relation: dict | None) -> tuple[str | None, bool]:
     return line, bool(held or failed or removed or _n(relation, "pending_new") or relation.get("stopped_early"))
 
 
+DATAGOKR_NAMES = {"rulings": "산재 판결문", "disease": "질병판정서", "review": "심사결정서"}
+DATAGOKR_STATUS = {"not_loaded": "초기 적재 전", "unchanged": "변경 없음", "failed": "실패"}
+
+def datagokr_line(datagokr: dict | None) -> tuple[str | None, bool]:
+    """산재 3종 증분 한 줄과 WARN 여부. 결과가 없으면 줄을 만들지 않는다."""
+    if not datagokr:
+        return None, False
+    parts = []
+    for key, result in (datagokr.get("datasets") or {}).items():
+        text = DATAGOKR_STATUS.get(result.get("status"))
+        if result.get("status") == "synced":
+            text = f"저장 {_n(result, 'saved'):,}"
+            if _n(result, "deferred"):
+                text += f"·다음 실행 {_n(result, 'deferred'):,}"
+            if _n(result, "failed"):
+                text += f"·실패 {_n(result, 'failed'):,}"
+        parts.append(f"{DATAGOKR_NAMES.get(key, key)} {text}")
+    return f"🏥 산재 자료: {', '.join(parts) or '실행 실패'}", bool(datagokr.get("failed"))
+
 def build_message(
     scrapers: dict,
     *,
@@ -223,6 +242,7 @@ def build_message(
     log_location: str = DEFAULT_LOG_LOCATION,
     lawgokr_maintenance: str | None = None,
     relation: dict | None = None,
+    datagokr: dict | None = None,
 ) -> dict:
     """Discord 웹훅 payload(embed 한 장).
 
@@ -271,6 +291,8 @@ def build_message(
         severity, status, icon = "WARN", "처리 못 한 자료 있음", "⚠️"
     elif annex_unchecked:
         severity, status, icon = "WARN", "별표 대조 못 함", "⚠️"
+    elif datagokr_line(datagokr)[1]:
+        severity, status, icon = "WARN", "산재 자료 일부 못 함", "⚠️"
     elif relation_line(relation)[1]:
         severity, status, icon = "WARN", "관계 정보 갱신 일부 못 함", "⚠️"
     else:
@@ -288,6 +310,9 @@ def build_message(
     relation_text, _ = relation_line(relation)
     if relation_text:
         lines += ["", relation_text]
+    datagokr_text, _ = datagokr_line(datagokr)
+    if datagokr_text:
+        lines += ["", datagokr_text]
 
     reasons = failure_reasons(scrapers)
     attachment_line = attachment_summary(failed_document_rows(scrapers))
@@ -345,8 +370,10 @@ def main(argv=None):
     parser.add_argument('--exit-code', type=int, default=0, help='마지막 crawl.py 종료코드')
     parser.add_argument('--refresh-exit-code', type=int, default=0, help='버전 재계산 종료코드')
     parser.add_argument('--relation-json', default='', help='관계 동기화 결과 JSON(없거나 비면 줄을 만들지 않음)')
+    parser.add_argument('--datagokr-json', default='', help='산재 3종 증분 결과 JSON')
     args = parser.parse_args(argv)
 
+    datagokr = load_attempt(args.datagokr_json) if args.datagokr_json else None
     relation = None
     if args.relation_json and os.path.exists(args.relation_json):
         try:
@@ -370,6 +397,7 @@ def main(argv=None):
         target=args.target, env=args.env or get_env_name(),
         log_location=os.environ.get("CRAWLER_LOG_LOCATION") or DEFAULT_LOG_LOCATION,
         lawgokr_maintenance=maintenance, relation=relation,
+        datagokr=datagokr,
     )
     try:
         rows = failed_document_rows(scrapers)

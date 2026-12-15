@@ -14,13 +14,14 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..
 sys.path.append(project_root)
 
 # --- 로거 설정 ---
-from scripts.core.run_report import retry_detail_fetch_async
+from scripts.core.run_report import record_failure, retry_detail_fetch_async
 from scripts.core.lawgokr_markup import TITLE_SELECTOR, content_html as lawgokr_content_html, subtitle_text
 from scripts.utils.html_text import block_text
 from scripts.utils.logger_config import get_logger
 from scripts.core.database.section_chunks import save_section_chunks
 from scripts.core import provenance as prov
 from scripts.case.logic import screening, screened_out
+from scripts.datagokr import supersede
 logger = get_logger(__name__, scraper_type='case')
 
 def clean_spaces(text: str) -> str:
@@ -168,7 +169,7 @@ def parse_case_law_content(html: str, doc_id: str, url: str, doc_title: str):
     
     return chunks
 
-async def scrape_and_save(url: str, output_dir: str, output_name: str, process_chunks: bool = True, save_to_db: bool = True, dept_code: str = None, save_jsonl: bool = True):
+async def scrape_and_save(url: str, output_dir: str, output_name: str, process_chunks: bool = True, save_to_db: bool = True, dept_code: str = None, save_jsonl: bool = True, accept=None):
     """
     requests로 판례 페이지를 가져와 청크로 분리 후 MongoDB에 저장합니다.
     law.go.kr 판례는 JS 렌더링 불필요 — requests + BeautifulSoup으로 처리합니다.
@@ -223,6 +224,11 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
             doc_filename = os.path.join(output_dir, f'{output_name}_document.jsonl')
             save_to_file({"doc_id": doc_id, "title": doc_title, "subtitle": doc_subtitle, "source_url": url}, doc_filename)
 
+        # 수동 적재(datagokr 법제처 산재판례)가 저장할 판결을 고를 때만 쓴다. 본문을 못 읽은 건은 재시도 경로에 맡긴다.
+        if accept is not None and not all((c.get("metadata") or {}).get("is_metadata_only") for c in chunks) \
+                and not accept(chunks):
+            return {"doc_id": doc_id, "status": "success", "action": "rejected"}
+
         manual = None
         if save_to_db:
             try:
@@ -268,6 +274,8 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
             )
             if success:
                 logger.info(f"✅ {doc_id}: MongoDB 저장 성공")
+                if not is_case_body_too_short(chunks):
+                    await asyncio.to_thread(retire_supplement, doc_id, doc_subtitle)
             else:
                 logger.error(f"❌ {doc_id}: MongoDB 저장 실패")
                 return {
@@ -292,6 +300,15 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
     except Exception as e:
         logger.error(f"스크레이핑 중 에러 발생: {e}", exc_info=True)
         return {"doc_id": None, "status": "failed", "error": f"{type(e).__name__}: {e}"}
+def retire_supplement(doc_id: str, doc_subtitle: str) -> None:
+    """같은 (법원, 번호)의 data.go.kr 보충 문서가 있으면 끈다. 실패해도 이 판례 저장은 성공이다."""
+    try:
+        from scripts.core.database.mongo_client import get_mongo_db
+        if supersede.supersede_comwel(get_mongo_db(), doc_id, doc_subtitle):
+            logger.info(f"🔁 {doc_id}: 같은 사건의 data.go.kr 보충 문서를 껐습니다")
+    except Exception as exc:  # noqa: BLE001 - 중복이 남으므로 실패 목록에 남긴다
+        record_failure(f"comwel-supersede:{doc_id}", exc)
+
 def save_to_file(data, filename):
     """파싱된 데이터를 JSONL 형식으로 파일에 저장합니다."""
     if not isinstance(data, list): data = [data]

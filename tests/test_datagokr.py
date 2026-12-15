@@ -564,6 +564,11 @@ def test_ordinary_case_adds_exactly_one_comwel_lookup(db):
 def test_mask_star_tail_resident_number_but_not_numbers():
     assert "800503" not in records.mask_personal("주민번호 800503*******")
     assert "800503" not in records.mask_personal("주민번호 800503-*******")
+    for masked in ("800503-1XXXXXX", "800503-1◯◯◯◯◯◯", "800503XXXXXXX", "800503-2xxxxxx"):
+        assert "800503" not in records.mask_personal(f"주민번호 {masked}"), masked
+    # 숫자 사이 영문 X·사건번호는 건드리지 않는다
+    for keep in ("2019X12345", "모델 123456X", "2023구합12345"):
+        assert records.mask_personal(keep) == keep, keep
     for keep in ("사건 2018누41008 판결", "2018. 5. 3. 선고", "금액 1,234,560원", "번호 123456*7 확인"):
         assert records.mask_personal(keep) == keep
 

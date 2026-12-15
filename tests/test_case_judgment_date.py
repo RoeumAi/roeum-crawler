@@ -6,7 +6,7 @@ import pytest
 from bson import json_util
 
 from scripts.case.logic.scraper import extract_judgment_date
-from scripts.migrations.case_judgment_date import parse_args, run
+from scripts.migrations.case_judgment_date import cited_dates, citation_date, instance_date, parse_args, run
 
 # 운영 case 에서 선고일이 비어 있던 부제 꼴(2026-12-14 조사)
 READABLE = [
@@ -74,8 +74,8 @@ def database(rows):
     return {"case": collection}, collection
 
 
-def args(backup=None):
-    return SimpleNamespace(apply=bool(backup), backup=backup, samples=5)
+def args(backup=None, from_citations=False):
+    return SimpleNamespace(apply=bool(backup), backup=backup, samples=5, from_citations=from_citations)
 
 
 def silent(_):
@@ -112,7 +112,8 @@ def test_skips_mismatch_mixed_instances_and_counts_failures(tmp_path):
         return "00010101"
 
     db, collection = database([row(1, "mismatch"), row(2, "fail"), row(3, "mixed", UNREADABLE[0])])
-    stat = run(args(str(tmp_path / "b.jsonl")), db, out=silent, fetch=fetch, sleep=silent)
+    unmatched = {"선고일자": "20250115", "법원명": "", "사건번호": ""}
+    stat = run(args(str(tmp_path / "b.jsonl")), db, out=silent, fetch=fetch, sleep=silent, detail=lambda _: unmatched)
     collection.update_one.assert_not_called()
     assert (stat["mismatched"], stat["failed"], stat["unreadable"], stat["docs"]) == (1, 1, 1, 0)
 
@@ -120,3 +121,54 @@ def test_skips_mismatch_mixed_instances_and_counts_failures(tmp_path):
 def test_apply_requires_backup():
     with pytest.raises(SystemExit):
         parse_args(["--apply"])
+
+
+def test_picks_the_instance_named_by_the_api_from_a_mixed_subtitle():
+    mixed = UNREADABLE[0]
+    assert instance_date(mixed, "수원지방법원", "2024구합60672") == "2025-01-15"
+    assert instance_date(mixed, "수원고등법원", "2025누695") == "2025-12-12"
+    assert instance_date(mixed, "서울행정법원", "2024구합60672") is None
+    assert instance_date(mixed, "", "") is None
+
+
+def test_fills_mixed_subtitle_only_when_instance_and_api_agree():
+    body = {"선고일자": "20250115", "법원명": "수원지방법원", "사건번호": "2024구합60672"}
+    db, _ = database([row(1, "618235", UNREADABLE[0])])
+    stat = run(args(), db, out=silent, sleep=silent, detail=lambda _: body)
+    assert (stat["docs"], stat["by_basis"]["instance"]) == (1, 1)
+    db, _ = database([row(1, "618235", UNREADABLE[0])])
+    stat = run(args(), db, out=silent, sleep=silent, detail=lambda _: {**body, "선고일자": "20250116"})
+    assert (stat["docs"], stat["mismatched"]) == (0, 1)
+
+
+def citing(doc_id, content):
+    return {"doc_id": doc_id, "content": content}
+
+
+def test_citation_date_requires_one_agreed_date_from_another_document():
+    subtitle = "서울행정법원 2009구합6780"
+    text = "【제1심판결】 서울행정법원 2009. 10. 1. 선고 2009구합6780 판결"
+    cited = cited_dates([citing("2", text), citing("3", "서울행법 2009.10.1. 선고 2009구합6780")])
+    assert citation_date("1", subtitle, cited) == "2009-10-01"
+    assert citation_date("2", subtitle, cited_dates([citing("2", text)])) is None  # 자기 글만
+    other = cited_dates([citing("2", text), citing("3", "서울행정법원 2009. 10. 8. 선고 2009구합6780 판결")])
+    assert citation_date("1", subtitle, other) is None
+    early = cited_dates([citing("2", "서울행정법원 2008. 10. 1. 선고 2009구합6780 판결")])
+    assert citation_date("1", subtitle, early) is None  # 접수 연도보다 이른 선고
+    assert cited_dates([citing("2", "2009. 10. 1. 선고 2009구합6780"), citing("3", "서울행정법원 2009구합6780")]) == {}
+
+
+def test_citation_fill_is_opt_in_and_yields_to_a_real_api_date():
+    target = row(1, "369110", "서울행정법원 2009구합6780")
+    source = citing("2", "서울행정법원 2009. 10. 1. 선고 2009구합6780 판결")
+
+    def db():
+        collection = MagicMock()
+        collection.find.side_effect = lambda query, *_: [target] if "metadata.effective" in query else [source]
+        return {"case": collection}
+
+    assert run(args(), db(), out=silent, fetch=lambda _: "00010101", sleep=silent)["docs"] == 0
+    stat = run(args(from_citations=True), db(), out=silent, fetch=lambda _: "00010101", sleep=silent)
+    assert (stat["docs"], stat["by_basis"]["citation"]) == (1, 1)
+    stat = run(args(from_citations=True), db(), out=silent, fetch=lambda _: "20091002", sleep=silent)
+    assert (stat["docs"], stat["mismatched"]) == (0, 1)

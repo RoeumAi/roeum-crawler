@@ -444,9 +444,18 @@ def test_moleg_stores_short_and_counts_it(db, config):
     assert db["case"].docs[0]["metadata"]["acquisition_source"] == moleg.ACQUISITION_SOURCE
 
 
+SUBTITLE_KEY = ("서울고등법원", "2018누41008")
+
+
+def seed_comwel_doc(db):
+    db["case"].docs.append({"doc_id": records.ruling_doc_id(*SUBTITLE_KEY), "doc_type": "이유", "chunk_seq": 1,
+                            "metadata": {"is_active": True, "public_hidden": False}})
+
+
 @pytest.mark.parametrize("parsed,retired", [("짧다", False), ("판단한다 " * 300, True)])
 def test_retire_supplement_only_with_enough_body(db, parsed, retired):
     from scripts.case.logic import scraper
+    seed_comwel_doc(db)
     calls = []
     with patch.object(scraper.supersede, "supersede_comwel", lambda *a: calls.append(a) or 0):
         scrape_case(SEQ_URL, parsed)
@@ -461,6 +470,7 @@ def test_retire_supplement_failure_does_not_fail_the_case(db):
 
     from scripts.core.run_report import start_run_report
     report = start_run_report("case")
+    seed_comwel_doc(db)
     with patch.object(scraper.supersede, "supersede_comwel", boom):
         assert scrape_case(SEQ_URL, "판단한다 " * 300)["action"] == "insert"
     assert not report.failed_targets
@@ -503,3 +513,65 @@ def test_daily_without_key_does_nothing(monkeypatch, tmp_path, capsys):
     out = tmp_path / "out.json"
     daily.main(["--out", str(out)])
     assert not out.exists() and "건너뜀" in capsys.readouterr().out
+
+
+def test_unmarked_recollect_of_old_comwel_case_is_masked_and_retires_nothing_unmasked(db):
+    """표시 없는 재수집이라도 같은 사건의 comwel- 문서가 있으면 산재판례로 보고 가린 채 저장한다."""
+    from scripts.case.logic import scraper
+    seed_comwel_doc(db)
+    calls = []
+    with patch.object(scraper.supersede, "supersede_comwel", lambda *a: calls.append(a) or 0):
+        scrape_case(SEQ_URL, SECRET + "판단한다 " * 300)
+    stored = [d for d in db["case"].docs if d["doc_id"] == "7"]
+    assert stored and "1965" not in json.dumps(stored, ensure_ascii=False) and "800503" not in stored[0]["content"]
+    assert calls  # 가림을 거쳤으니 보충 문서를 끈다
+
+
+def test_unmarked_recollect_without_evidence_does_not_retire(db):
+    """산재판례라는 증거가 없으면(일반 판례) 보충 문서를 끄는 호출도 하지 않는다."""
+    from scripts.case.logic import scraper
+    calls = []
+    with patch.object(scraper.supersede, "supersede_comwel", lambda *a: calls.append(a) or 0):
+        scrape_case(SEQ_URL, SECRET + "판단한다 " * 300)
+    assert not calls and "1965" in db["case"].docs[0]["content"]
+
+
+def test_hidden_save_does_not_retire_supplement(db):
+    from scripts.case.logic import scraper
+    seed_comwel_doc(db)
+    calls = []
+    with patch.object(scraper.supersede, "supersede_comwel", lambda *a: calls.append(a) or 0):
+        scrape_case({"url": SEQ_URL, "data_provider": moleg.PROVIDER}, "판단한다 " * 100)  # 500~900자 → 숨김
+    assert db["case"].docs[-1]["metadata"]["public_hidden"] is True and not calls
+
+
+def test_comwel_evidence_read_failure_fails_instead_of_saving_unmasked(db):
+    from scripts.case.logic import scraper
+    with patch.object(scraper, "is_comwel_case", side_effect=RuntimeError("down")):
+        assert scrape_case(SEQ_URL, SECRET + "판단한다 " * 300)["status"] == "failed"
+    assert not [d for d in db["case"].docs if d["doc_id"] == "7"]
+
+
+def test_ordinary_case_adds_exactly_one_comwel_lookup(db):
+    from scripts.case.logic import scraper
+    real = scraper.is_comwel_case
+    calls = []
+    with patch.object(scraper, "is_comwel_case", lambda *a: calls.append(a) or real(*a)):
+        scrape_case(SEQ_URL, "판단한다 " * 300)
+    assert len(calls) == 1
+
+
+def test_mask_star_tail_resident_number_but_not_numbers():
+    assert "800503" not in records.mask_personal("주민번호 800503*******")
+    assert "800503" not in records.mask_personal("주민번호 800503-*******")
+    for keep in ("사건 2018누41008 판결", "2018. 5. 3. 선고", "금액 1,234,560원", "번호 123456*7 확인"):
+        assert records.mask_personal(keep) == keep
+
+
+def test_hidden_then_released_when_body_grows(db):
+    scrape_case({"url": SEQ_URL, "data_provider": moleg.PROVIDER}, "짧다")
+    assert all(d["metadata"]["public_hidden"] and d["metadata"]["is_searchable"] is False for d in db["case"].docs)
+    scrape_case({"url": SEQ_URL, "data_provider": moleg.PROVIDER}, "판단한다 " * 300)
+    active = [d for d in db["case"].docs if d["metadata"]["is_active"]]
+    assert active and all(d["metadata"]["public_hidden"] is False and "is_searchable" not in d["metadata"]
+                          and "body_missing" not in d["metadata"] for d in active)

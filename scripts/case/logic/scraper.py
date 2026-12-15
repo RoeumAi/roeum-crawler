@@ -262,6 +262,13 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
 
         if save_to_db:
             logger.info(f"📝 {doc_id}: MongoDB 저장 시작...")
+            try:
+                # 산재판례 여부는 저장 전에 한 번 정한다: 표시가 있거나, 저장된 표시가 있거나, 같은 사건의 comwel- 문서가 있을 때.
+                comwel = data_provider == records.COMWEL_PROVIDER or await asyncio.to_thread(
+                    is_comwel_case, doc_id, doc_subtitle)
+            except Exception as exc:  # noqa: BLE001 - 산재판례인지 모르면 가리지 않은 채 저장하지 않고 실패로 돌려 다시 시도한다
+                logger.error(f"{doc_id}: 산재판례 여부 읽기 실패: {type(exc).__name__}")
+                return {"doc_id": doc_id, "status": "failed", "error": "comwel check failed"}
             success = await save_case_chunks_to_mongodb_async(
                 base_doc_id=doc_id,
                 doc_title=doc_title,
@@ -270,11 +277,13 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
                 chunks=chunks,
                 keyword_hit=keyword_hit,
                 data_provider=data_provider,
-                source_tag=source_tag
+                source_tag=source_tag,
+                comwel=comwel,
             )
             if success:
                 logger.info(f"✅ {doc_id}: MongoDB 저장 성공")
-                if not is_case_body_too_short(chunks):
+                # 가림을 거친 산재판례만, 숨김 저장이 아닐 때, 본문이 충분할 때 같은 사건의 보충 문서를 끈다.
+                if comwel and not comwel_hidden(doc_title, doc_subtitle, chunks) and not is_case_body_too_short(chunks):
                     await asyncio.to_thread(retire_supplement, doc_id, doc_subtitle)
             else:
                 logger.error(f"❌ {doc_id}: MongoDB 저장 실패")
@@ -328,7 +337,8 @@ def save_case_chunks_to_mongodb(
     chunks: list,
     keyword_hit: dict | None = None,
     data_provider: str | None = None,
-    source_tag: str | None = None
+    source_tag: str | None = None,
+    comwel: bool | None = None
 ) -> bool:
     """판례 청크를 공용 섹션 저장으로 저장한다(동기 함수).
 
@@ -346,12 +356,11 @@ def save_case_chunks_to_mongodb(
         source_meta, keyword_options = keyword_case_meta(url, too_short, keyword_hit)
         options.update(keyword_options)
         extra_meta.update(source_meta)
-    if data_provider == records.COMWEL_PROVIDER or stored_as_comwel(base_doc_id):
+    if comwel is None:
+        comwel = data_provider == records.COMWEL_PROVIDER or is_comwel_case(base_doc_id, doc_subtitle)
+    if comwel:
         doc_title, doc_subtitle, chunks = mask_case(doc_title, doc_subtitle, chunks)
-        hidden = records.is_short_ruling(
-            "\n".join(c.get("text", "") for c in chunks if c.get("title") not in NON_BODY_SECTIONS
-                      and not (c.get("metadata") or {}).get("is_metadata_only")),
-            load_datagokr_config().short_chars)
+        hidden = _short_ruling(chunks)
         meta = {"data_provider": records.COMWEL_PROVIDER, "public_hidden": hidden,
                 **prov.search_exclusion_meta(hidden)}
         if source_tag:
@@ -381,15 +390,31 @@ def is_case_body_too_short(chunks: list) -> bool:
         if c.get("title") not in NON_BODY_SECTIONS and not (c.get("metadata") or {}).get("is_metadata_only"))
 
 
-def stored_as_comwel(doc_id: str) -> bool:
-    """이미 산재판례로 표시해 저장한 문서인지. 출처를 모르는 재수집(수동 문단 정비 등)이 가린 본문을 되돌리지 않게.
+def _short_ruling(chunks: list) -> bool:
+    return records.is_short_ruling(
+        "\n".join(c.get("text", "") for c in chunks if c.get("title") not in NON_BODY_SECTIONS
+                  and not (c.get("metadata") or {}).get("is_metadata_only")),
+        load_datagokr_config().short_chars)
 
-    읽지 못하면 예외를 올려 저장을 실패로 돌린다.
+
+def comwel_hidden(title: str, subtitle: str, chunks: list) -> bool:
+    """산재판례로 저장할 때 숨김이 되는지(가린 본문 기준)."""
+    return _short_ruling(mask_case(title, subtitle, chunks)[2])
+
+
+def is_comwel_case(doc_id: str, subtitle: str = "") -> bool:
+    """산재판례라는 증거가 있는지(조회 1회). 출처 표시 없는 재수집(수동 문단 정비·일반 경로)이 산재판례를
+    가리지 않은 채 저장하고 보충 문서를 끄지 않게 한다.
+
+    증거: 이미 산재판례로 표시해 저장됨, 또는 같은 (법원, 번호)의 comwel- 문서가 있음. 읽지 못하면 예외를 올린다.
     """
     from scripts.core.database.mongo_client import get_mongo_db
-    return get_mongo_db()["case"].find_one(
-        {"doc_id": doc_id, "$or": [{"metadata.data_provider": records.COMWEL_PROVIDER},
-                                   {"metadata.acquisition_source": "moleg_comwel"}]}, {"_id": 1}) is not None
+    clauses = [{"doc_id": doc_id, "metadata.data_provider": records.COMWEL_PROVIDER},
+               {"doc_id": doc_id, "metadata.acquisition_source": "moleg_comwel"}]
+    ids = [records.ruling_doc_id(court, number) for court, number in records.keys_from_subtitle(subtitle)]
+    if ids:
+        clauses.append({"doc_id": {"$in": ids}})
+    return get_mongo_db()["case"].find_one({"$or": clauses}, {"_id": 1}) is not None
 
 
 def mask_case(title: str, subtitle: str, chunks: list) -> tuple[str, str, list]:
@@ -442,7 +467,8 @@ async def save_case_chunks_to_mongodb_async(
     executor=None,
     keyword_hit: dict | None = None,
     data_provider: str | None = None,
-    source_tag: str | None = None
+    source_tag: str | None = None,
+    comwel: bool | None = None
 ) -> bool:
     """MongoDB 청크 저장을 async로 처리"""
     loop = asyncio.get_running_loop()
@@ -458,7 +484,8 @@ async def save_case_chunks_to_mongodb_async(
             chunks,
             keyword_hit,
             data_provider,
-            source_tag
+            source_tag,
+            comwel
         )
     except Exception as e:
         logger.error(f"MongoDB 비동기 청크 저장 실패: {e}")

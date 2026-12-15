@@ -38,14 +38,13 @@ def build_document(dataset: str, item: dict, config, *, short: bool = False) -> 
     if dataset == "rulings":
         court = (item.get("courtname") or "").strip()
         court_key, numbers = records.court_base(court), records.case_numbers(number)
-        doc_id = records.ruling_doc_id(court_key, numbers[0])
+        number_key = records.primary_number(numbers)
+        doc_id = records.ruling_doc_id(court_key, number_key)
         sub_title = f"{court} {number}"
         title = title or "산업재해 사건"
         markers = records.RULING_MARKERS
         meta.update(effective=None, case_result=kind_a, case_type=kind_b, injury_type=kind_c,
-                    case_key=f"{court_key}|{numbers[0]}")
-        if short:
-            meta.update(public_hidden=True, **search_exclusion_meta(True))
+                    case_key=f"{court_key}|{number_key}", public_hidden=short, **search_exclusion_meta(short))
     elif dataset == "disease":
         doc_id = number
         meta.update(industry=title, result=kind_a, occupation=kind_b, disease_type=kind_c,
@@ -55,7 +54,7 @@ def build_document(dataset: str, item: dict, config, *, short: bool = False) -> 
         markers = records.DISEASE_MARKERS
     else:
         doc_id = number
-        meta.update(result=kind_a, claim_type=kind_b, issue=kind_c, case_year=number[:4])
+        meta.update(result=kind_a, claim_type=kind_b, issue=kind_c, case_year=number[:4], public_hidden=False)
         title = title or "산업재해보상보험 심사결정"
         sub_title = f"근로복지공단 심사결정 {number}"
         markers = records.REVIEW_MARKERS
@@ -73,6 +72,8 @@ def save_document(dataset: str, document: dict) -> bool:
     return save_section_chunks(
         COLLECTION[dataset], document["doc_id"], document["title"], document["sub_title"], source_url(dataset),
         document["chunks"], hash_skip=True, extra_chunk_meta=document["meta"],
+        # 짧아서 숨겼던 판결이 길어지면 검색 제외 표시를 푼다(크롤러가 붙인 행만 지운다).
+        clear_search_exclusion=dataset == "rulings" and not document["meta"]["public_hidden"],
         refresh_meta=document["meta"], insert_only_meta={"acquired_at": now})
 
 

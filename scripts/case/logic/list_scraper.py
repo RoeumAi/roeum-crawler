@@ -24,6 +24,7 @@ from scripts.utils.logger_config import get_logger
 from scripts.case.logic import keywords, screened_out
 from scripts.core.lawgokr_openapi import MAX_WORKERS, jurisdiction_laws, search
 from scripts.core.run_report import record_failure, time_budget_exhausted
+from scripts.datagokr.records import COMWEL_PROVIDER
 
 logger = get_logger(__name__, scraper_type='case')
 
@@ -37,7 +38,10 @@ def _item(row: dict) -> dict | None:
     if not seq.isdigit():
         return None
     name = re.sub(r'[\\/*?:"<>|]', "", (row.get("사건명") or "").strip()).strip()
-    return {"name": name or f"case_{seq}", "url": DETAIL_URL.format(seq=seq)}
+    item = {"name": name or f"case_{seq}", "url": DETAIL_URL.format(seq=seq)}
+    if str(row.get("데이터출처명") or "").strip() == COMWEL_PROVIDER:
+        item["data_provider"] = COMWEL_PROVIDER    # 저장할 때 생년월일을 가리는 표시
+    return item
 
 
 def collect_items(max_pages_arg: int | None = None, get=None, laws: dict | None = None) -> list:

@@ -20,7 +20,6 @@ def parse_args(argv=None):
     parser.add_argument("--dataset", choices=(*DATASETS, "all"), default="all")
     parser.add_argument("--yes", action="store_true", help="저장한다(없으면 미리 보기)")
     parser.add_argument("--limit", type=int, help="이번에 저장할 문서 수 상한")
-    parser.add_argument("--include-short", action="store_true", help="정형 기각문·900자 미만 판결도 받는다(숨김 표시)")
     parser.add_argument("--force", action="store_true", help="moleg 가 남아 있어도 rulings 를 저장한다")
     args = parser.parse_args(argv)
     if args.yes and args.dataset == "all":
@@ -37,15 +36,13 @@ def run(db, args, config) -> list[dict]:
             continue
         try:
             if dataset == "moleg":
-                results.append(moleg.sync_moleg(db, config, apply=args.yes, limit=args.limit,
-                                                include_short=args.include_short or None))
+                results.append(moleg.sync_moleg(db, config, apply=args.yes, limit=args.limit))
             elif dataset == "rulings":
                 if args.yes and not args.force:
-                    left = len(moleg.list_missing(db, include_short=args.include_short or config.include_short)[0])
+                    left = len(moleg.list_missing(db)[0])
                     if left:
                         raise sync.SyncFailed(f"법제처 산재판례 {left}건이 아직 없습니다(--dataset moleg 먼저)")
-                results.append(sync.sync_rulings(db, config, apply=args.yes, limit=args.limit,
-                                                 include_short=args.include_short or None))
+                results.append(sync.sync_rulings(db, config, apply=args.yes, limit=args.limit))
             else:
                 results.append(sync.sync_simple(db, dataset, config, apply=args.yes, limit=args.limit))
         except Exception as exc:  # noqa: BLE001 - 한 자료의 실패가 다음 미리 보기를 막지 않는다

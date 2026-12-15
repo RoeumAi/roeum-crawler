@@ -14,14 +14,15 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..
 sys.path.append(project_root)
 
 # --- 로거 설정 ---
-from scripts.core.run_report import record_failure, retry_detail_fetch_async
+from scripts.core.run_report import retry_detail_fetch_async
 from scripts.core.lawgokr_markup import TITLE_SELECTOR, content_html as lawgokr_content_html, subtitle_text
 from scripts.utils.html_text import block_text
 from scripts.utils.logger_config import get_logger
 from scripts.core.database.section_chunks import save_section_chunks
 from scripts.core import provenance as prov
 from scripts.case.logic import screening, screened_out
-from scripts.datagokr import supersede
+from scripts.core.config import load_datagokr_config
+from scripts.datagokr import records, supersede
 logger = get_logger(__name__, scraper_type='case')
 
 def clean_spaces(text: str) -> str:
@@ -169,13 +170,14 @@ def parse_case_law_content(html: str, doc_id: str, url: str, doc_title: str):
     
     return chunks
 
-async def scrape_and_save(url: str, output_dir: str, output_name: str, process_chunks: bool = True, save_to_db: bool = True, dept_code: str = None, save_jsonl: bool = True, accept=None):
+async def scrape_and_save(url: str, output_dir: str, output_name: str, process_chunks: bool = True, save_to_db: bool = True, dept_code: str = None, save_jsonl: bool = True):
     """
     requests로 판례 페이지를 가져와 청크로 분리 후 MongoDB에 저장합니다.
     law.go.kr 판례는 JS 렌더링 불필요 — requests + BeautifulSoup으로 처리합니다.
     """
-    keyword_hit = None
+    keyword_hit, data_provider = None, None
     if isinstance(url, dict):
+        data_provider = url.get("data_provider")
         keyword_hit = url if url.get("acquisition_query") else None
         url = url.get("url", "")
     try:
@@ -224,11 +226,6 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
             doc_filename = os.path.join(output_dir, f'{output_name}_document.jsonl')
             save_to_file({"doc_id": doc_id, "title": doc_title, "subtitle": doc_subtitle, "source_url": url}, doc_filename)
 
-        # 수동 적재(datagokr 법제처 산재판례)가 저장할 판결을 고를 때만 쓴다. 본문을 못 읽은 건은 재시도 경로에 맡긴다.
-        if accept is not None and not all((c.get("metadata") or {}).get("is_metadata_only") for c in chunks) \
-                and not accept(chunks):
-            return {"doc_id": doc_id, "status": "success", "action": "rejected"}
-
         manual = None
         if save_to_db:
             try:
@@ -270,7 +267,8 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
                 doc_subtitle=doc_subtitle,
                 url=url,
                 chunks=chunks,
-                keyword_hit=keyword_hit
+                keyword_hit=keyword_hit,
+                data_provider=data_provider
             )
             if success:
                 logger.info(f"✅ {doc_id}: MongoDB 저장 성공")
@@ -306,8 +304,9 @@ def retire_supplement(doc_id: str, doc_subtitle: str) -> None:
         from scripts.core.database.mongo_client import get_mongo_db
         if supersede.supersede_comwel(get_mongo_db(), doc_id, doc_subtitle):
             logger.info(f"🔁 {doc_id}: 같은 사건의 data.go.kr 보충 문서를 껐습니다")
-    except Exception as exc:  # noqa: BLE001 - 중복이 남으므로 실패 목록에 남긴다
-        record_failure(f"comwel-supersede:{doc_id}", exc)
+    except Exception as exc:  # noqa: BLE001 - 판례 수집 실패로 세지 않는다. 다음 판결문 증분이 겹친 문서를 끈다
+        logger.warning(f"{doc_id}: data.go.kr 보충 문서 끄기 실패: {type(exc).__name__}")
+
 
 def save_to_file(data, filename):
     """파싱된 데이터를 JSONL 형식으로 파일에 저장합니다."""
@@ -325,7 +324,8 @@ def save_case_chunks_to_mongodb(
     doc_subtitle: str,
     url: str,
     chunks: list,
-    keyword_hit: dict | None = None
+    keyword_hit: dict | None = None,
+    data_provider: str | None = None
 ) -> bool:
     """판례 청크를 공용 섹션 저장으로 저장한다(동기 함수).
 
@@ -343,6 +343,17 @@ def save_case_chunks_to_mongodb(
         source_meta, keyword_options = keyword_case_meta(url, too_short, keyword_hit)
         options.update(keyword_options)
         extra_meta.update(source_meta)
+    if data_provider == records.COMWEL_PROVIDER or stored_as_comwel(base_doc_id):
+        doc_title, doc_subtitle, chunks = mask_case(doc_title, doc_subtitle, chunks)
+        hidden = records.is_short_ruling(
+            "\n".join(c.get("text", "") for c in chunks if c.get("title") not in NON_BODY_SECTIONS
+                      and not (c.get("metadata") or {}).get("is_metadata_only")),
+            load_datagokr_config().short_chars)
+        meta = {"data_provider": records.COMWEL_PROVIDER, "public_hidden": hidden,
+                **prov.search_exclusion_meta(hidden)}
+        extra_meta.update(meta)
+        options["refresh_meta"] = {**options.get("refresh_meta", {}), **meta}
+        options["clear_search_exclusion"] = not (hidden or too_short)
     return save_section_chunks(
         "case", base_doc_id, doc_title, doc_subtitle, url, chunks,
         hash_skip=True,
@@ -352,14 +363,32 @@ def save_case_chunks_to_mongodb(
     )
 
 
-# 참조 목록 섹션은 판결 본문이 아니다. 연관판결 줄만 있는 문서를 본문 있는 것으로 세지 않는다.
-NON_BODY_SECTIONS = {"참조조문", "참조판례", "연관판결", "메타데이터"}
+NON_BODY_SECTIONS = records.NON_BODY_SECTIONS
 
 
 def is_case_body_too_short(chunks: list) -> bool:
     return prov.is_body_too_short(
         c.get("text", "") for c in chunks
         if c.get("title") not in NON_BODY_SECTIONS and not (c.get("metadata") or {}).get("is_metadata_only"))
+
+
+def stored_as_comwel(doc_id: str) -> bool:
+    """이미 산재판례로 표시해 저장한 문서인지. 출처를 모르는 재수집(수동 문단 정비 등)이 가린 본문을 되돌리지 않게.
+
+    읽지 못하면 예외를 올려 저장을 실패로 돌린다.
+    """
+    from scripts.core.database.mongo_client import get_mongo_db
+    return get_mongo_db()["case"].find_one(
+        {"doc_id": doc_id, "$or": [{"metadata.data_provider": records.COMWEL_PROVIDER},
+                                   {"metadata.acquisition_source": "moleg_comwel"}]}, {"_id": 1}) is not None
+
+
+def mask_case(title: str, subtitle: str, chunks: list) -> tuple[str, str, list]:
+    """산재판례의 제목·부제·본문에서 생년월일 같은 개인정보를 가린다(원본 청크는 그대로 둔다)."""
+    masked = [{**c, "text": records.mask_personal(c.get("text", "")),
+               "metadata": {k: records.mask_personal(v) if isinstance(v, str) else v
+                            for k, v in (c.get("metadata") or {}).items()}} for c in chunks]
+    return records.mask_personal(title), records.mask_personal(subtitle), masked
 
 
 def case_full_text(chunks: list) -> str:
@@ -402,7 +431,8 @@ async def save_case_chunks_to_mongodb_async(
     url: str,
     chunks: list,
     executor=None,
-    keyword_hit: dict | None = None
+    keyword_hit: dict | None = None,
+    data_provider: str | None = None
 ) -> bool:
     """MongoDB 청크 저장을 async로 처리"""
     loop = asyncio.get_running_loop()
@@ -416,7 +446,8 @@ async def save_case_chunks_to_mongodb_async(
             doc_subtitle,
             url,
             chunks,
-            keyword_hit
+            keyword_hit,
+            data_provider
         )
     except Exception as e:
         logger.error(f"MongoDB 비동기 청크 저장 실패: {e}")

@@ -79,6 +79,20 @@ class FakeCollection:
     def find(self, filter_=None, projection=None):
         return [d for d in self.docs if _match(filter_, d)]
 
+    def aggregate(self, pipeline, **kwargs):
+        """$group(_id: "$칸", 이름: {"$addToSet": "$칸"}) 한 단계만 흉내 낸다."""
+        [stage] = pipeline
+        spec = dict(stage["$group"])
+        key = spec.pop("_id").lstrip("$")
+        groups: dict = {}
+        for doc in self.docs:
+            row = groups.setdefault(_get(doc, key), {"_id": _get(doc, key), **{name: [] for name in spec}})
+            for name, op in spec.items():
+                value = _get(doc, op["$addToSet"].lstrip("$"))
+                if value is not None and value not in row[name]:
+                    row[name].append(value)
+        return list(groups.values())
+
     def find_one(self, filter_=None, projection=None):
         found = self.find(filter_)
         return found[0] if found else None

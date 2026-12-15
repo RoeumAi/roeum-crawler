@@ -8,8 +8,8 @@ import time
 from collections import Counter
 from datetime import datetime
 
-from scripts.core.provenance import KST
-from scripts.datagokr import client, records, store
+from scripts.core.provenance import KST, is_body_too_short
+from scripts.datagokr import client, records, store, supersede
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +23,8 @@ class SyncFailed(Exception):
 
 def _result(dataset: str) -> dict:
     return {"dataset": dataset, "total": 0, "received": 0, "new": 0, "update": 0, "unchanged": 0,
-            "saved": 0, "failed": 0, "deferred": 0, "complete": False, "skipped": Counter()}
+            "saved": 0, "failed": 0, "deferred": 0, "short": 0, "superseded": 0, "complete": False,
+            "skipped": Counter()}
 
 
 def check_total(total: int, previous: int) -> None:
@@ -115,14 +116,20 @@ def sync_simple(db, dataset: str, config, *, apply: bool = False, limit=None, de
 
 
 def existing_case_keys(db) -> tuple[dict, dict]:
-    """(data.go.kr 가 넣지 않은 `case` 의 {(법원, 번호): doc_id}, {번호: 법원 집합}). 꺼진 행도 '있음'으로 본다."""
+    """(data.go.kr 가 넣지 않은 `case` 의 {(법원, 번호): doc_id}, {번호: 법원 집합}). 꺼진 행도 '있음'으로 본다.
+
+    `case` 는 문서 하나가 여러 행이라, 문서 단위로 묶어 부제만 받는다.
+    """
     keys, courts = {}, {}
-    for row in db["case"].find({}, {"doc_id": 1, "sub_title": 1}):
-        if str(row.get("doc_id", "")).startswith("comwel-"):
+    pipeline = [{"$group": {"_id": "$doc_id", "sub_titles": {"$addToSet": "$sub_title"}}}]
+    for row in db["case"].aggregate(pipeline, allowDiskUse=True):
+        doc_id = row["_id"]
+        if str(doc_id).startswith("comwel-"):
             continue
-        for key in records.keys_from_subtitle(row.get("sub_title") or ""):
-            keys.setdefault(key, row["doc_id"])
-            courts.setdefault(key[1], {})[key[0]] = row["doc_id"]
+        for sub_title in row.get("sub_titles") or []:
+            for key in records.keys_from_subtitle(sub_title or ""):
+                keys.setdefault(key, doc_id)
+                courts.setdefault(key[1], {})[key[0]] = doc_id
     return keys, courts
 
 
@@ -136,17 +143,52 @@ def fetch_case_subtitle(doc_id: str, get=None) -> str:
     return subtitle_text(BeautifulSoup(response.text, "html.parser")).strip().strip("[]")
 
 
-def rejected_case_keys(db, subtitle=fetch_case_subtitle, sleep=time.sleep) -> set:
-    """사람이 '넣지 않음'으로 닫은 판례의 (법원, 번호). 기록에 번호가 없어 법제처 부제를 읽는다."""
-    keys = set()
-    for row in db["case_screened_out"].find({"manual_verdict": "out"}, {"doc_id": 1}):
+def rejected_case_keys(db, *, persist: bool = False, deadline=None, clock=time.monotonic,
+                       subtitle=fetch_case_subtitle, sleep=time.sleep) -> set:
+    """사람이 '넣지 않음'으로 닫은 판례의 (법원, 번호).
+
+    기록에 번호가 없어 처음 한 번만 법제처 부제를 읽어 `case_keys` 에 남기고(persist), 다음부터는 저장된 값만 쓴다.
+    읽지 못한 건은 그 건만 건너뛰고 다음 실행에서 다시 읽는다. 실행 시한(deadline)이 지나면 더 읽지 않는다.
+    """
+    keys, fetched, missed = set(), 0, 0
+    collection = db["case_screened_out"]
+    for row in collection.find({"manual_verdict": "out"}, {"doc_id": 1, "case_keys": 1}):
+        stored = row.get("case_keys")
+        if stored is not None:
+            keys.update((court, number) for court, number in stored)
+            continue
+        if deadline is not None and clock() > deadline:
+            missed += 1
+            continue
+        if fetched:
+            sleep(SCREENED_PAUSE_SECONDS)
+        fetched += 1
         try:
-            found = records.keys_from_subtitle(subtitle(str(row["doc_id"])))
-        except Exception as exc:  # noqa: BLE001
-            raise SyncFailed(f"제외 판례 {row['doc_id']} 번호 확인 실패: {type(exc).__name__}") from None
+            text = subtitle(str(row["doc_id"]))
+            if not text:
+                raise ValueError("부제 없음")
+            found = records.keys_from_subtitle(text)
+            if persist:
+                collection.update_one({"doc_id": row["doc_id"]}, {"$set": {"case_keys": [list(k) for k in found]}})
+        except Exception as exc:  # noqa: BLE001 - 그 건만 건너뛴다
+            logger.warning("제외 판례 %s 번호 확인 실패: %s", row.get("doc_id"), type(exc).__name__)
+            missed += 1
+            continue
         keys.update(found)
-        sleep(SCREENED_PAUSE_SECONDS)
+    if missed:
+        logger.warning("제외 판례 %d건은 번호를 확인하지 못해 이번 비교에서 빠졌습니다", missed)
     return keys
+
+
+def _has_body(db, doc_id: str) -> bool:
+    """보충 문서를 대신할 만큼 본문이 저장된 판례인지(켜진 행, 일부 저장 아님, 500자 이상)."""
+    rows = list(db["case"].find({"doc_id": doc_id, "metadata.is_active": {"$ne": False}},
+                                {"content": 1, "doc_type": 1, "metadata": 1}))
+    if not rows or any((r.get("metadata") or {}).get("save_incomplete") for r in rows):
+        return False
+    return not is_body_too_short(
+        r.get("content") or "" for r in rows
+        if r.get("doc_type") not in records.NON_BODY_SECTIONS and not (r.get("metadata") or {}).get("is_metadata_only"))
 
 
 def _same_body(db, doc_id: str, body: str) -> bool:
@@ -170,7 +212,7 @@ def pick_rulings(pages, config, result) -> tuple[dict, set]:
             if not court or not numbers:
                 result["skipped"]["unparsed"] += 1
                 continue
-            doc_id = records.ruling_doc_id(court, numbers[0])
+            doc_id = records.ruling_doc_id(court, records.primary_number(numbers))
             seen.add(doc_id)
             body = records.compact(item.get("noncontent", ""))
             if len(body) < config.min_body_chars:
@@ -185,11 +227,10 @@ def pick_rulings(pages, config, result) -> tuple[dict, set]:
     return {doc_id: (keys, item) for doc_id, (keys, item, _) in best.items()}, seen
 
 
-def sync_rulings(db, config, *, apply: bool = False, limit=None, deadline=None, include_short=None,
+def sync_rulings(db, config, *, apply: bool = False, limit=None, deadline=None,
                  fetch=client.fetch_page, save=store.save_document, clock=time.monotonic,
                  rejected=rejected_case_keys) -> dict:
     result = _result("rulings")
-    include_short = config.include_short if include_short is None else include_short
     collection = db["case"]
     ours = {"metadata.source_id": store.SOURCE_ID["rulings"]}
     previous = store.previous_total(collection, ours)
@@ -203,7 +244,13 @@ def sync_rulings(db, config, *, apply: bool = False, limit=None, deadline=None, 
     # 우리가 이미 넣은 열쇠를 먼저 봐야 본문이 같은 다른 번호가 새 문서가 되지 않는다.
     for doc_id in sorted(picked, key=lambda d: (d not in existing, d)):
         item_keys, item = picked[doc_id]
-        if any(k in keys for k in item_keys):
+        overlap = next((keys[k] for k in item_keys if k in keys), None)
+        if overlap is not None:
+            # 같은 사건이 판례로 들어와 있는데 보충 문서가 켜져 있으면(저장 뒤 끄기 실패 등) 여기서 끈다.
+            if existing.get(doc_id, (None, False))[1] and _has_body(db, overlap):
+                result["superseded"] += 1
+                if apply:
+                    supersede.disable(db, [doc_id], overlap)
             result["skipped"]["in_case"] += 1
             continue
         digest = hashlib.sha1(records.compact(item.get("noncontent", "")).encode("utf-8")).hexdigest()
@@ -216,15 +263,13 @@ def sync_rulings(db, config, *, apply: bool = False, limit=None, deadline=None, 
                 for _, number in item_keys for other in courts.get(number, {}).values()):
             result["skipped"]["other_court_same_body"] += 1
             continue
-        body = item.get("noncontent", "")
-        boilerplate = records.is_boilerplate_dismissal(body)
-        short = boilerplate or len(records.compact(body)) < config.short_chars
-        if short and not include_short and doc_id not in existing:
-            result["skipped"]["boilerplate" if boilerplate else "short"] += 1
-            continue
+        short = records.is_short_ruling(item.get("noncontent", ""), config.short_chars)
+        result["short"] += short
         candidates.append((doc_id, item_keys, item, short))
 
-    blocked = rejected(db) if any(c[0] not in existing for c in candidates) else set()
+    blocked = set()
+    if any(c[0] not in existing for c in candidates):
+        blocked = rejected(db, persist=apply, deadline=deadline, clock=clock)
     for doc_id, item_keys, item, short in candidates:
         if doc_id not in existing and any(k in blocked for k in item_keys):
             result["skipped"]["screened_out"] += 1

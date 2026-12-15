@@ -81,9 +81,10 @@ run_daily.sh (일일 실행, ECS 진입점 docker/entrypoint.sh 가 호출)
 | 산재 심사결정서 15110818 | `comwel_review_decision` | totalCount 가 바뀔 때만 |
 
 - 일일 증분은 **수동 초기 적재가 끝까지 성공한 자료만** 돈다(`metadata.source_total` 이 있을 때). 자료당 하루 500건까지, 실행 상한까지 남은 시간이 5분 미만이면 건너뛴다. 키(`DATA_GO_KR_SERVICE_KEY`)가 없으면 건너뛴다.
-- 판결문은 법제처 산재판례(`manual.py datagokr:sync --dataset moleg`)가 먼저다. 이미 `case`(꺼진 행 포함)나 '넣지 않음' 기록에 있는 (법원, 번호)는 건너뛰고 기존 문서를 덮어쓰지 않는다. 판례 수집기가 같은 사건을 저장하면 보충 문서를 끈다(`metadata.superseded_by`, 삭제 안 함).
-- 본문 100자 미만(취하)은 받지 않는다. 심리불속행 정형문·900자 미만은 기본으로 받지 않는다(법제처 경로는 `case_screened_out` 에 `rule='moleg_short'`). **서버 공개 내보내기는 `case` 에 숨김 칸을 보지 않으므로**, 서버가 `metadata.public_hidden` 을 거르기 전에는 `DATAGOKR_INCLUDE_SHORT` 를 켜지 않는다.
-- 생년월일·생년·주민등록번호·휴대전화 표기는 가리고 저장한다(`records.mask_personal`, data.go.kr 경로만). 질병판정서는 `metadata.public_hidden=true`(기본).
+- 판결문은 법제처 산재판례(`manual.py datagokr:sync --dataset moleg`)가 먼저다. 이미 `case`(꺼진 행 포함)나 '넣지 않음' 기록에 있는 (법원, 번호)는 건너뛰고 기존 문서를 덮어쓰지 않는다. 판례 수집기가 같은 사건을 저장하면 보충 문서를 끈다(`metadata.superseded_by`, 삭제 안 함). 끄기에 실패했으면 다음 판결문 증분이 겹친 문서를 끈다.
+- '넣지 않음' 판례의 (법원, 번호)는 처음 한 번 법제처 부제를 읽어 `case_screened_out.case_keys` 에 남기고 그 뒤로는 저장된 값만 쓴다. 읽지 못한 건은 그 건만 비교에서 빠지고 다음 실행에서 다시 읽는다.
+- 본문 100자 미만(취하)은 받지 않는다. 심리불속행 정형문·900자 미만 판결은 저장하되 `metadata.public_hidden=true` 와 검색 제외 표시를 남긴다(법제처 산재판례도 같은 기준, 본문이 길어지면 풀린다). **서버가 `case` 의 `metadata.public_hidden` 을 거르는 수정이 운영에 반영된 뒤에만 초기 적재를 한다.**
+- 생년월일·생년·주민등록번호·전화번호 표기는 가리고 저장한다(`records.mask_personal`). data.go.kr 3종과, `case` 중 데이터출처명이 `근로복지공단산재판례` 인 판결(일일 판례 수집·법제처 경로)에 적용한다. 다른 판례는 바꾸지 않는다. 질병판정서는 `metadata.public_hidden=true`(기본).
 - 전체 totalCount 가 0 이거나 1% 넘게 줄면 아무것도 바꾸지 않고 실패한다. 저쪽에서 사라진 판결문은 지우지 않고 `metadata.missing_since` 만 남긴다.
 - AI 검색·임베딩 포함 여부는 이 저장소 밖(AI 영역)이다.
 

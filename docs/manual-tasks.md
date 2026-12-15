@@ -253,8 +253,9 @@ python3 manual.py datagokr:sync --dataset rulings --yes                    # 3) 
 python3 manual.py datagokr:sync --dataset disease --limit 5000 --yes       # 4) 질병판정서(나눠서 반복)
 ```
 
+- 2)·3)은 서버가 `metadata.public_hidden` 을 거르는 수정이 운영에 반영된 뒤에만 `--yes` 로 실행한다(짧은 판결이 숨김 표시로 저장된다).
 - `--limit` 으로 나누면 마지막 실행(남김 0, 실패 0)에서만 `metadata.source_total` 이 남고, 그때부터 일일 증분이 돈다.
-- 되돌리기(운영 DB 삭제라 미리 건수 확인 후): 새 컬렉션 2개는 컬렉션 삭제. `case` 는 `metadata.acquisition_source` 가 `data_go_kr_comwel`(보충분) 또는 `moleg_comwel`(법제처분)인 행 삭제, `metadata.superseded_by` 로 끈 행은 `is_active` 를 되살린다. `case_screened_out` 의 `rule='moleg_short'` 기록 삭제.
+- 되돌리기(운영 DB 삭제라 미리 건수 확인 후): 새 컬렉션 2개는 컬렉션 삭제. `case` 는 `metadata.acquisition_source` 가 `data_go_kr_comwel`(보충분) 또는 `moleg_comwel`(법제처분)인 행 삭제, `metadata.superseded_by` 로 끈 행은 `is_active` 를 되살린다. `case_screened_out.case_keys` 는 남겨도 된다.
 
 ### 데이터 정비 (문단·텍스트 정리)
 | 작업 | 등급 | 하는 일 |

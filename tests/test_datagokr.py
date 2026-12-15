@@ -48,7 +48,7 @@ def db():
         yield fake
 
 
-def no_rejected(db):
+def no_rejected(db, **kwargs):
     return set()
 
 
@@ -130,14 +130,22 @@ def test_keys_from_subtitle(sub_title, expected):
     ("근무한 78년생 남자", "근무한 ○○년생 남자"), ("아들(‘66.년생, 남", "아들(‘○○.년생, 남"),
     ("현직력(70년생 남,", "현직력(○○년생 남,"), ("1970년생 남성", "○○○○년생 남성"),
     ("1970년 3월생", "○○○○년 ○월생"), ("생년월일: 1970년 ○월", "생년월일: ○○○○년 ○월"),
-    ("1965. 3. 2. 출생", "○○○○. ○. ○. 출생"), ("1970년 출생하여", "○○○○년 출생하여")])
+    ("1965. 3. 2. 출생", "○○○○. ○. ○. 출생"), ("1970년 출생하여", "○○○○년 출생하여"),
+    ("19750305생", "○○○○○○○○생"), ("750305생 남", "○○○○○○생 남"),
+    ("주민등록번호 800503 1234567", "주민등록번호 ○○○○○○-○○○○○○○"), ("8005031234567", "○○○○○○-○○○○○○○"),
+    ("(800503-1)", "(○○○○○○-○)"), ("생년월일: 1970. 3.", "생년월일: ○○○○. ○."),
+    ("원고는 1970. 3.생으로", "원고는 ○○○○. ○.생으로"), ("1965년 3월 5일에 태어난", "○○○○. ○. ○.에 태어난"),
+    ("1965년 3월에 태어난", "○○○○년 ○월에 태어난"), ("1965년에 태어난", "○○○○년에 태어난"),
+    ("전화 02-123-4567", "전화 ○○○-○○○○-○○○○"), ("(031) 123-4567", "○○○-○○○○-○○○○"),
+    ("070 1234 5678", "○○○-○○○○-○○○○")])
 def test_mask_personal(raw, expected):
     assert records.mask_personal(raw) == expected
 
 
 @pytest.mark.parametrize("text", ["2016. 3. 13.발생한 사고", "2016. 3. 2. 생긴 통증", "2016년 생산직으로 입사",
                                   "2016. 9. 2. 원고에 대하여 1,483,410원", "만 52세",
-                                  "2016년생산을 시작", "20년 생활"])
+                                  "2016년생산을 시작", "20년 생활", "2016. 3. 생산 라인", "사건 2018-1",
+                                  "금액 1234567890123원", "2016. 3. 2. 1,000원", "제02-1234호"])
 def test_mask_leaves_other_dates(text):
     assert records.mask_personal(text) == text
 
@@ -176,18 +184,87 @@ def test_ruling_other_court_same_body_is_skipped(db, config):
     assert same["skipped"] == {"other_court_same_body": 1} and different["new"] == 1
 
 
-def test_ruling_short_and_boilerplate_are_off_by_default(db, config):
-    boiler = "주문\n상고를 기각한다.\n이유\n상고심절차에 관한 특례법 제4조에 해당하여 심리불속행한다. " + "가" * 100
-    items = (ruling("2019두1", "대법원", body=boiler), ruling("2019누3", body="이유\n" + "짧다 " * 100))
+BOILER = "주문\n상고를 기각한다.\n이유\n상고심절차에 관한 특례법 제4조에 해당하여 심리불속행한다. " + "가" * 100
+
+
+def test_ruling_short_and_boilerplate_are_stored_hidden(db, config):
+    items = (ruling("2019두1", "대법원", body=BOILER), ruling("2019누3", body="이유\n" + "짧다 " * 100), ruling())
     result = rulings(db, config, *items, apply=True)
-    assert result["skipped"] == {"boilerplate": 1, "short": 1} and not db["case"].docs
-    included = rulings(db, config, *items, apply=True, include_short=True)
-    assert included["saved"] == 2
-    assert all(d["metadata"]["public_hidden"] and d["metadata"]["is_searchable"] is False for d in db["case"].docs)
+    assert (result["saved"], result["short"]) == (3, 2)
+    hidden = {d["sub_title"]: d["metadata"]["public_hidden"] for d in db["case"].docs}
+    assert hidden == {"대법원 2019두1": True, "서울고등법원 2019누3": True, "서울고등법원 2018누41008": False}
+    assert all(d["metadata"].get("is_searchable") is False for d in db["case"].docs if d["metadata"]["public_hidden"])
+
+
+def test_hidden_ruling_becomes_visible_when_body_grows(db, config):
+    rulings(db, config, ruling(body="이유\n" + "짧다 " * 100), apply=True)
+    assert all(d["metadata"]["public_hidden"] for d in db["case"].docs)
+    assert rulings(db, config, ruling(), apply=True)["update"] == 1
+    active = [d["metadata"] for d in db["case"].docs if d["metadata"]["is_active"]]
+    assert active and all(m["public_hidden"] is False and "body_missing" not in m and "is_searchable" not in m
+                          for m in active)
+
+
+def test_review_states_public_hidden_and_disease_toggle(db, config, monkeypatch):
+    assert store.build_document("review", review(), config)["meta"]["public_hidden"] is False
+    monkeypatch.setenv("DATAGOKR_DISEASE_PUBLIC", "1")
+    assert store.build_document("disease", review(), load_datagokr_config())["meta"]["public_hidden"] is False
+
+
+def test_merged_number_order_keeps_doc_id(db, config):
+    rulings(db, config, ruling("2008두1,2", "대법원"), apply=True)
+    again = rulings(db, config, ruling("2008두2, 2008두1", "대법원"))
+    assert again["new"] == 0 and again["update"] == 1
+
+
+def test_overlapping_case_turns_supplement_off(db, config):
+    rulings(db, config, ruling(), apply=True)
+    db["case"].insert_one({"doc_id": "7", "sub_title": "서울고등법원 2018누41008", "doc_type": "이유",
+                           "content": "짧다", "metadata": {"is_active": True}})
+    assert rulings(db, config, ruling(), apply=True)["superseded"] == 0   # 본문 없는 판례로는 끄지 않는다
+    db["case"].docs[-1]["content"] = "가" * 600
+    assert rulings(db, config, ruling())["superseded"] == 1 and db["case"].docs[0]["metadata"]["is_active"]
+    assert rulings(db, config, ruling(), apply=True)["superseded"] == 1
+    assert db["case"].docs[0]["metadata"]["superseded_by"] == "7" and not db["case"].docs[0]["metadata"]["is_active"]
+
+
+def test_existing_case_keys_ignores_supplements(db, config):
+    rulings(db, config, ruling(), apply=True)
+    for doc_type in ("주문", "이유"):
+        db["case"].insert_one({"doc_id": "7", "doc_type": doc_type, "sub_title": "대법원 2000두10151"})
+    keys, courts = sync.existing_case_keys(db)
+    assert keys == {("대법원", "2000두10151"): "7"} and courts == {"2000두10151": {"대법원": "7"}}
+
+
+def test_rejected_keys_are_fetched_once_and_failure_skips_only_that_row(db):
+    for seq in ("1", "2", "3"):
+        db["case_screened_out"].insert_one({"doc_id": seq, "manual_verdict": "out"})
+    calls = []
+
+    def subtitle(doc_id):
+        calls.append(doc_id)
+        if doc_id == "2":
+            raise OSError("down")
+        return f"대법원 2000두{doc_id}" if doc_id == "1" else ""
+
+    options = dict(subtitle=subtitle, sleep=lambda s: None)
+    assert sync.rejected_case_keys(db, **options) == {("대법원", "2000두1")}
+    assert "case_keys" not in db["case_screened_out"].docs[0]          # 미리 보기는 쓰지 않는다
+    assert sync.rejected_case_keys(db, persist=True, **options) == {("대법원", "2000두1")}
+    calls.clear()
+    assert sync.rejected_case_keys(db, persist=True, **options) == {("대법원", "2000두1")}
+    assert calls == ["2", "3"]                                          # 저장된 1번은 다시 읽지 않는다
+
+
+def test_rejected_keys_stop_fetching_after_deadline(db):
+    db["case_screened_out"].insert_one({"doc_id": "1", "manual_verdict": "out", "case_keys": [["대법원", "2000두1"]]})
+    db["case_screened_out"].insert_one({"doc_id": "2", "manual_verdict": "out"})
+    found = sync.rejected_case_keys(db, deadline=10, clock=lambda: 11, subtitle=lambda d: pytest.fail("읽음"))
+    assert found == {("대법원", "2000두1")}
 
 
 def test_ruling_rejected_by_human_is_not_stored(db, config):
-    result = rulings(db, config, ruling(), apply=True, rejected=lambda _: {("서울고등법원", "2018누41008")})
+    result = rulings(db, config, ruling(), apply=True, rejected=lambda _, **kwargs: {("서울고등법원", "2018누41008")})
     assert result["skipped"] == {"screened_out": 1} and not db["case"].docs
 
 
@@ -286,35 +363,84 @@ def test_moleg_lists_only_missing_and_preview_does_not_scrape(db, config):
     scraped = []
     assert moleg.sync_moleg(db, config, searcher=searcher, scrape=scraped.append)["new"] == 2 and not scraped
     result = moleg.sync_moleg(db, config, apply=True, limit=1, searcher=searcher, sleep=lambda s: None,
-                              scrape=lambda url, accept: scraped.append(url) or {"status": "success"})
+                              scrape=lambda url: scraped.append(url) or {"status": "success"})
     assert (result["saved"], result["deferred"]) == (1, 1) and scraped[0].endswith("precSeq=3")
 
 
-def test_moleg_short_ruling_is_recorded_not_stored_until_enabled(db, config):
-    rows = [{"판례일련번호": "7", "데이터출처명": moleg.PROVIDER}]
-    searcher = lambda *a, **k: iter(rows)
-
-    def scrape(url, accept):
-        ok = accept([{"title": "이유", "text": "짧다"}])
-        return {"status": "success", "action": "insert" if ok else "rejected"}
-
-    result = moleg.sync_moleg(db, config, apply=True, searcher=searcher, scrape=scrape)
-    assert result["short_skipped"] == 1 and db["case_screened_out"].docs[0]["rule"] == moleg.SHORT_RULE
-    assert moleg.list_missing(db, searcher)[0] == []
-    assert moleg.list_missing(db, searcher, include_short=True)[0] == ["7"]
-
-
-def test_case_scraper_accept_false_stores_nothing(db):
+def scrape_case(url, parsed, subtitle="[서울고등법원 2018. 1. 2. 선고 2018누41008 판결]", **kwargs):
     import asyncio
     from scripts.case.logic import scraper
-    html = '<div><h2>사건</h2></div>'
+    html = f'<div><h2>원고(1965. 3. 2.생) 사건</h2></div>'
     response = type("R", (), {"text": html, "raise_for_status": lambda self: None})()
     with patch.object(scraper.requests, "get", lambda *a, **k: response), \
-         patch.object(scraper, "parse_case_law_content", lambda *a: [{"title": "이유", "text": "짧다", "metadata": {}}]), \
-         patch.object(scraper, "TITLE_SELECTOR", "h2"):
-        result = asyncio.run(scraper.scrape_and_save("https://x/?precSeq=7", "", "t", save_jsonl=False,
-                                                     accept=lambda chunks: False))
-    assert result["action"] == "rejected" and not db["case"].docs
+         patch.object(scraper, "parse_case_law_content",
+                      lambda *a: [{"title": "이유", "text": parsed, "metadata": {"chapter": "1965. 3. 2.생"}}]), \
+         patch.object(scraper, "TITLE_SELECTOR", "h2"), \
+         patch.object(scraper, "subtitle_text", lambda soup: subtitle), \
+         patch.object(scraper.screened_out, "manual_verdict", lambda doc_id: None):
+        return asyncio.run(scraper.scrape_and_save(url, "", "t", save_jsonl=False, **kwargs))
+
+
+SEQ_URL = "https://x/?precSeq=7"
+SECRET = "원고(1965. 3. 2.생, 800503-1234567) "
+
+
+def test_comwel_provider_case_is_masked_and_short_one_hidden(db):
+    assert scrape_case({"url": SEQ_URL, "data_provider": moleg.PROVIDER}, SECRET + "짧다")["status"] == "success"
+    stored = db["case"].docs
+    assert stored and "1965" not in json.dumps(stored, ensure_ascii=False) and "800503" not in stored[0]["content"]
+    assert all(d["metadata"]["public_hidden"] and d["metadata"]["is_searchable"] is False for d in stored)
+    # 출처를 모르는 재수집도 가린 채로 두고, 본문이 길어지면 숨김·검색 제외가 풀린다
+    scrape_case(SEQ_URL, SECRET + "판단한다 " * 300)
+    active = [d for d in db["case"].docs if d["metadata"]["is_active"]]
+    assert active and "1965" not in json.dumps(active, ensure_ascii=False)
+    assert all(d["metadata"]["public_hidden"] is False and "body_missing" not in d["metadata"] for d in active)
+
+
+def test_ordinary_case_is_not_masked_or_hidden(db):
+    scrape_case(SEQ_URL, SECRET + "짧다")
+    assert "1965" in db["case"].docs[0]["content"] and "public_hidden" not in db["case"].docs[0]["metadata"]
+
+
+def test_list_items_carry_comwel_provider():
+    from scripts.case.logic.list_scraper import _item
+    assert _item({"판례일련번호": "1", "데이터출처명": moleg.PROVIDER})["data_provider"] == moleg.PROVIDER
+    assert "data_provider" not in _item({"판례일련번호": "1", "데이터출처명": "대법원"})
+
+
+def test_moleg_stores_short_and_counts_it(db, config):
+    rows = [{"판례일련번호": "7", "데이터출처명": moleg.PROVIDER}]
+    scrape = lambda url: scrape_case({"url": url, "data_provider": moleg.PROVIDER}, "짧다")
+    result = moleg.sync_moleg(db, config, apply=True, searcher=lambda *a, **k: iter(rows), scrape=scrape)
+    assert (result["saved"], result["short"]) == (1, 1) and not db["case_screened_out"].docs
+    assert db["case"].docs[0]["metadata"]["acquisition_source"] == moleg.ACQUISITION_SOURCE
+
+
+@pytest.mark.parametrize("parsed,retired", [("짧다", False), ("판단한다 " * 300, True)])
+def test_retire_supplement_only_with_enough_body(db, parsed, retired):
+    from scripts.case.logic import scraper
+    calls = []
+    with patch.object(scraper.supersede, "supersede_comwel", lambda *a: calls.append(a) or 0):
+        scrape_case(SEQ_URL, parsed)
+    assert bool(calls) is retired
+
+
+def test_retire_supplement_failure_does_not_fail_the_case(db):
+    from scripts.case.logic import scraper
+
+    def boom(*args):
+        raise RuntimeError("down")
+
+    from scripts.core.run_report import start_run_report
+    report = start_run_report("case")
+    with patch.object(scraper.supersede, "supersede_comwel", boom):
+        assert scrape_case(SEQ_URL, "판단한다 " * 300)["action"] == "insert"
+    assert not report.failed_targets
+
+
+def test_error_text_never_keeps_service_key():
+    from scripts.core.run_report import strip_oc
+    assert "SECRET" not in strip_oc("500 for url: https://apis.data.go.kr/x?serviceKey=SECRET&pageNo=1")
 
 
 def test_moleg_save_retires_supplement_without_deleting(db, config):

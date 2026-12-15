@@ -310,9 +310,8 @@ class DataGoKrConfig:
     rulings: bool          # 산재 판결문(→ case). 2025 접수분까지
     disease: bool          # 업무상질병 판정서(→ comwel_disease_verdict). 2021 에서 갱신이 멈췄다
     review: bool           # 심사결정서(→ comwel_review_decision). 2017 만 있다
-    include_short: bool    # 심리불속행 정형문·900자 미만 판결도 받는다. 서버가 public_hidden 을 거르기 전에는 끈다
     disease_public: bool   # 끄면 질병판정서에 metadata.public_hidden 을 남긴다(생년월일·병력)
-    short_chars: int = 900
+    short_chars: int = 900  # 이보다 짧은 판결·정형 기각문은 저장하되 public_hidden 을 남긴다
     min_body_chars: int = 100
     daily_max_new: int = 500
     daily_time_budget_seconds: int = 15 * 60
@@ -326,4 +325,4 @@ def load_datagokr_config() -> DataGoKrConfig:
     return DataGoKrConfig(
         enabled=_flag("DATAGOKR_ENABLED", "1"), rulings=_flag("DATAGOKR_RULINGS", "1"),
         disease=_flag("DATAGOKR_DISEASE", "1"), review=_flag("DATAGOKR_REVIEW", "1"),
-        include_short=_flag("DATAGOKR_INCLUDE_SHORT", "0"), disease_public=_flag("DATAGOKR_DISEASE_PUBLIC", "0"))
+        disease_public=_flag("DATAGOKR_DISEASE_PUBLIC", "0"))

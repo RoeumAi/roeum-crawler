@@ -1,4 +1,6 @@
 """판례 인용 관계: 참조조문·참조판례 읽기와 문서 만들기."""
+import pytest
+
 from scripts.core.relations import case_citation, citation_text, cli
 
 
@@ -379,3 +381,45 @@ def test_decree_version_note_is_not_moved_to_the_parent_law():
     assert found[0]["version_note"] and found[1]["version_note"] is None and found[1]["old_law"] is None
     old = citation_text.parse_statute_refs(f"구 근로기준법 시행령{note} 제2조, 같은 법 제3조")
     assert (old[1]["old_law"], old[1]["version_note"]) == ("구", None)
+
+
+def test_bare_article_after_issue_mark_is_not_read_as_the_preceding_decree():
+    """roeum-crawler#120. 운영 200187: 제28조(퇴직금)는 근로기준법이지 시행령이 아니다."""
+    assert _refs("가. 근로기준법 제19조, 근로기준법시행령 제31조 제1항 나. 제28조") == [
+        ("근로기준법", "19", None, None), ("근로기준법시행령", "31", 1, None), "제28조"]
+
+
+def test_bare_article_after_issue_mark_is_not_read_as_the_parent_law_either():
+    """운영 104209: 판결요지상 제71조·제82조는 근로기준법이다. 시행규칙의 모법(산업안전보건법)으로 읽어도 틀린다."""
+    found = _refs("가. 근로기준법 제70조 제1항, 산업안전보건법 제33조 제1항, 같은법시행규칙 제49조 "
+                  "나. 제71조 제3항, 제32조 제4항 다. 제82조제50조")
+    assert found[3:] == ["제71조", "제32조", "제82조", "제50조"]
+
+
+def test_issue_mark_still_carries_a_law_and_a_decree_named_again():
+    assert _refs("[1] 민법 제750조 [2] 제751조") == [("민법", "750", None, None), ("민법", "751", None, None)]
+    # 같은 쟁점 안에서는 시행령을 이어받는다
+    assert _refs("[1] 근로기준법 시행령 제30조, 제31조") == [
+        ("근로기준법 시행령", "30", None, None), ("근로기준법 시행령", "31", None, None)]
+    # 새 쟁점이라도 이름을 적으면 읽고, 버린 조 뒤의 이름 있는 인용에는 영향이 없다
+    assert _refs("[1] 근로기준법 시행령 제30조 [2] 제28조 [3] 민법 제2조") == [
+        ("근로기준법 시행령", "30", None, None), "제28조", ("민법", "2", None, None)]
+
+
+@pytest.mark.parametrize("text", [
+    "[1] 근로기준법 시행령 제30조 / 제31조",
+    "근로기준법 시행령 제30조 제1항 제2호 가. 제31조",
+    "근로기준법 시행령 제30조, 1. 제31조",
+])
+def test_separator_inside_an_issue_keeps_the_decree(text):
+    assert [r[:2] for r in _refs(text)] == [("근로기준법 시행령", "30"), ("근로기준법 시행령", "31")]
+
+
+@pytest.mark.parametrize("mark", ["[2]", "나.", "2."])
+def test_new_issue_mark_drops_the_decree(mark):
+    assert _refs(f"근로기준법 시행령 제30조 {mark} 제28조")[1:] == ["제28조"]
+
+
+def test_same_law_still_resolves_after_a_dropped_bare_article():
+    assert _refs("[1] 근로기준법 시행령 제30조 [2] 제28조 제29조 [3] 같은 법 제2조") == [
+        ("근로기준법 시행령", "30", None, None), "제28조", "제29조", ("근로기준법", "2", None, None)]

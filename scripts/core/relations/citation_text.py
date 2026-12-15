@@ -9,7 +9,7 @@ from scripts.case.logic.scraper import extract_judgment_date
 from scripts.core.relations import keys
 
 # 읽는 규칙이 바뀌면 올린다(저장된 판례 인용 문서를 다시 계산한다).
-CITATION_PARSER_VERSION = 7
+CITATION_PARSER_VERSION = 8
 
 _ARTICLE = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?")
 # 조 번호 뒤의 항·호. "제1항 제4호", "제1호"
@@ -19,6 +19,8 @@ _ITEM = re.compile(r"\s*제\s*(\d+)\s*호(?:\s*의\s*(\d+))?")
 _MORE = re.compile(r"\s*(?:,|및|또는|ㆍ|·)\s*(?=제\s*\d+\s*[항호])")
 _MARKER = re.compile(r"[\[［〔]\s*\d*\s*[\]］〕]|(?<![가-힣])[가나다라마바사아자차카타파하](?:\s*\.)+|(?<!\d)\d\s*\.\s*(?=[^\d\s])|\s/\s|/\s*(?=\[)")
 # 이름 앞에 남은 목록 표시·앞 인용의 꼬리("목,", "[행정처분일반]", "이 사건 …")를 끊는 자리
+# `_MARKER` 중 앞 쟁점이 끝났다고 볼 수 있는 것: `[n]`, 둘째부터의 `나.`·`2.`. `/`·`가.`·`1.` 은 같은 쟁점 안의 구분·목일 수 있다.
+_NEW_ISSUE = re.compile(r"\s*(?:[\[［〔]|[나다라마바사아자차카타파하2-9])")
 _NAME_BREAK = re.compile(r"[,\]］〕\[\"“”‘’「」～①-⑮]|(?<=[가-힣])\.\s|생략\s")
 _NAME_LEAD = re.compile(r"^(?:(?:부분|등|중|목|항|호|및|또는|내지|와|과|이 사건(?: \S*법률)?)\s+)+")
 _SEPARATORS = " \t\r\n,.;/ㆍ·∼~～()"
@@ -201,6 +203,19 @@ def _expand(low: str, high: str) -> Optional[List[str]]:
     return None
 
 
+def _split_issues(source: str) -> Tuple[str, List[int]]:
+    """쟁점 표시(`나.`, `[2]`, `/`)를 쉼표로 바꾸고, 바꾼 글에서 새 쟁점(`_NEW_ISSUE`)이 시작하는 자리를 함께 돌려준다."""
+    parts, starts, end, length = [], [], 0, 0
+    for match in _MARKER.finditer(source):
+        before = source[end:match.start()]
+        parts += [before, " , "]
+        if _NEW_ISSUE.match(match.group(0)):
+            starts.append(length + len(before))
+        length += len(before) + 3
+        end = match.end()
+    return "".join(parts) + source[end:], starts
+
+
 def parse_statute_refs(text: str) -> List[dict]:
     """참조조문 글 → [{name, article, paragraph, item, old_law, current_text, text}] 와 {"unparsed": 글}."""
     original = " ".join(str(text or "").split())
@@ -228,10 +243,11 @@ def parse_statute_refs(text: str) -> List[dict]:
         dropped.append(match.group(0))
         return " "
     source = _ANNEX.sub(annex, source)
-    source = _MARKER.sub(" , ", source)
+    source, issue_starts = _split_issues(source)
 
     found: List[dict] = []
     last_name: Optional[str] = None
+    unsure = False  # 쟁점이 바뀌어 이름 없는 조의 법을 모른다. last_name 은 "같은 법"의 기준으로 남긴다.
     old_law: Optional[str] = None
     version_note: Optional[str] = None
     marks: dict = {}  # 법령 이름 → 마지막으로 이름을 적어 인용했을 때의 (옛 법 표시, 판본 메모)
@@ -263,6 +279,7 @@ def parse_statute_refs(text: str) -> List[dict]:
             found.append({"unparsed": note_mark.sub(" ", source[position:match.end()]).strip(_SEPARATORS)})
             name = None
             last_name = None
+            unsure = False
         elif stripped and stripped not in ("구", "내지"):
             written = _name_from(bare)
             name = _resolve_same(written, last_name) if written else None
@@ -292,8 +309,15 @@ def parse_statute_refs(text: str) -> List[dict]:
                 elif written == name and base != base_name:  # 다른 법의 시행령만 적음: "구"만 옮기고 공포·판본 글은 옮기지 않는다
                     base_name, base_mark = base, ("구" if old_law else None, None)
                 last_name = name
+            unsure = False
         else:
             name = last_name
+            # 앞 쟁점이 하위 법령(시행령·시행규칙)으로 끝났으면 새 쟁점의 이름 없는 조가 어느 법인지 확정하지 않는다.
+            # 모법으로도 읽지 않는다: "근로기준법 …, 산업안전보건법 …, 같은법시행규칙 … 나. 제71조"의 제71조는 근로기준법이다.
+            if name and _DERIVED.search(name) and any(position <= start < match.start() for start in issue_starts):
+                unsure = True
+            if unsure:
+                name = None
             if name is None:
                 found.append({"unparsed": match.group(0)})
         end = match.end()

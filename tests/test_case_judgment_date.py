@@ -6,7 +6,7 @@ import pytest
 from bson import json_util
 
 from scripts.case.logic.scraper import extract_judgment_date
-from scripts.migrations.case_judgment_date import parse_args, run
+from scripts.migrations.case_judgment_date import cited_dates, citation_date, instance_date, parse_args, run
 
 # 운영 case 에서 선고일이 비어 있던 부제 꼴(2026-12-14 조사)
 READABLE = [
@@ -74,8 +74,9 @@ def database(rows):
     return {"case": collection}, collection
 
 
-def args(backup=None):
-    return SimpleNamespace(apply=bool(backup), backup=backup, samples=5)
+def args(backup=None, from_citations=False, min_citations=2):
+    return SimpleNamespace(apply=bool(backup), backup=backup, samples=5, from_citations=from_citations,
+                           min_citations=min_citations)
 
 
 def silent(_):
@@ -112,7 +113,8 @@ def test_skips_mismatch_mixed_instances_and_counts_failures(tmp_path):
         return "00010101"
 
     db, collection = database([row(1, "mismatch"), row(2, "fail"), row(3, "mixed", UNREADABLE[0])])
-    stat = run(args(str(tmp_path / "b.jsonl")), db, out=silent, fetch=fetch, sleep=silent)
+    unmatched = {"선고일자": "20250115", "법원명": "", "사건번호": ""}
+    stat = run(args(str(tmp_path / "b.jsonl")), db, out=silent, fetch=fetch, sleep=silent, detail=lambda _: unmatched)
     collection.update_one.assert_not_called()
     assert (stat["mismatched"], stat["failed"], stat["unreadable"], stat["docs"]) == (1, 1, 1, 0)
 
@@ -120,3 +122,109 @@ def test_skips_mismatch_mixed_instances_and_counts_failures(tmp_path):
 def test_apply_requires_backup():
     with pytest.raises(SystemExit):
         parse_args(["--apply"])
+
+
+def test_picks_the_instance_named_by_the_api_from_a_mixed_subtitle():
+    mixed = UNREADABLE[0]
+    assert instance_date(mixed, "수원지방법원", "2024구합60672") == "2025-01-15"
+    assert instance_date(mixed, "수원고등법원", "2025누695") == "2025-12-12"
+    assert instance_date(mixed, "서울행정법원", "2024구합60672") is None
+    assert instance_date(mixed, "", "") is None
+
+
+def test_fills_mixed_subtitle_only_when_instance_and_api_agree():
+    body = {"선고일자": "20250115", "법원명": "수원지방법원", "사건번호": "2024구합60672"}
+    db, _ = database([row(1, "618235", UNREADABLE[0])])
+    stat = run(args(), db, out=silent, sleep=silent, detail=lambda _: body)
+    assert (stat["docs"], stat["by_basis"]["instance"]) == (1, 1)
+    db, _ = database([row(1, "618235", UNREADABLE[0])])
+    stat = run(args(), db, out=silent, sleep=silent, detail=lambda _: {**body, "선고일자": "20250116"})
+    assert (stat["docs"], stat["mismatched"]) == (0, 1)
+
+
+def citing(doc_id, content):
+    return {"doc_id": doc_id, "content": content}
+
+
+def test_citation_date_requires_one_agreed_date_from_another_document():
+    subtitle = "서울행정법원 2009구합6780"
+    text = "【제1심판결】 서울행정법원 2009. 10. 1. 선고 2009구합6780 판결"
+    later = "서울행정법원 2009. 10. 8. 선고 2009구합6780 판결"
+    cited = cited_dates([citing("2", text), citing("3", "서울행법 2009.10.1. 선고 2009구합6780")])
+    assert citation_date("1", subtitle, cited) == ("2009-10-01", 2)
+    assert citation_date("2", subtitle, cited) == ("2009-10-01", 1)  # 자기 글은 근거 수에서 뺀다
+    assert citation_date("2", subtitle, cited_dates([citing("2", text)])) == (None, 0)  # 자기 글만
+    other = cited_dates([citing("2", text), citing("3", later)])
+    assert citation_date("1", subtitle, other) == (None, 2)
+    own = cited_dates([citing("1", later), citing("2", text), citing("3", text)])
+    assert citation_date("1", subtitle, own) == (None, 2)  # 자기 글의 다른 날짜
+    early = cited_dates([citing("2", "서울행정법원 2008. 10. 1. 선고 2009구합6780 판결")])
+    assert citation_date("1", subtitle, early) == (None, 0)  # 접수 연도보다 이른 선고
+    assert cited_dates([citing("2", "2009. 10. 1. 선고 2009구합6780"), citing("3", "서울행정법원 2009구합6780")]) == {}
+
+
+def citation_database(*sources):
+    target = row(1, "369110", "서울행정법원 2009구합6780")
+    collection = MagicMock()
+    collection.find.side_effect = lambda query, *_: [target] if "metadata.effective" in query else list(sources)
+    return {"case": collection}
+
+
+CITED = "서울행정법원 2009. 10. 1. 선고 2009구합6780 판결"
+
+
+def test_citation_fill_is_opt_in_and_yields_to_a_real_api_date():
+    def db():
+        return citation_database(citing("2", CITED), citing("3", CITED))
+
+    assert run(args(), db(), out=silent, fetch=lambda _: "00010101", sleep=silent)["docs"] == 0
+    stat = run(args(from_citations=True), db(), out=silent, fetch=lambda _: "00010101", sleep=silent)
+    assert (stat["docs"], stat["by_basis"]["citation"], stat["citation_sources"]) == (1, 1, {"1": 0, "2+": 1})
+    stat = run(args(from_citations=True), db(), out=silent, fetch=lambda _: "20091002", sleep=silent)
+    assert (stat["docs"], stat["mismatched"]) == (0, 1)
+
+
+def test_single_citation_is_filled_only_when_asked():
+    def never(_):
+        raise AssertionError("근거가 모자라면 API 를 부르지 않는다")
+
+    db = citation_database(citing("2", CITED))
+    stat = run(args(from_citations=True), db, out=silent, fetch=never, sleep=silent)
+    assert (stat["docs"], stat["citation_below_min"]) == (0, 1)
+    db = citation_database(citing("2", CITED))
+    stat = run(args(from_citations=True, min_citations=1), db, out=silent, fetch=lambda _: "00010101", sleep=silent)
+    assert (stat["docs"], stat["citation_sources"]) == (1, {"1": 1, "2+": 0})
+
+
+def test_conflicting_citation_dates_are_counted_and_skipped():
+    db = citation_database(citing("2", CITED), citing("369110", CITED.replace("10. 1.", "10. 8.")))
+    stat = run(args(from_citations=True, min_citations=1), db, out=silent, fetch=lambda _: "00010101", sleep=silent)
+    assert (stat["docs"], stat["citation_conflict"]) == (0, 1)
+
+
+def test_min_citations_defaults_to_two_and_rejects_zero():
+    assert parse_args([]).min_citations == 2
+    with pytest.raises(SystemExit):
+        parse_args(["--min-citations", "0"])
+
+
+def test_backup_line_holds_only_the_fields_that_existed(tmp_path):
+    path = tmp_path / "backup.jsonl"
+    bare = {"_id": 2, "doc_id": "84367", "sub_title": "대법원 2006. 2. 23. 자 2005부4 결정", "metadata": {}}
+    db, _ = database([row(1), bare])
+    run(args(str(path)), db, out=silent, fetch=lambda _: "20060223", sleep=silent)
+    assert [json_util.loads(line) for line in path.read_text().splitlines()] == [
+        {"collection": "case", "_id": 1, "doc_id": "84367",
+         "before": {"metadata.effective": None, "metadata.updated_at": "2026-07-05T12:17:03"}},
+        {"collection": "case", "_id": 2, "doc_id": "84367", "before": {}},
+    ]
+
+
+def test_write_failure_stops_the_run_with_previous_values_already_saved(tmp_path):
+    path = tmp_path / "backup.jsonl"
+    db, collection = database([row(1, "a"), row(2, "a"), row(3, "b")])
+    collection.update_one.side_effect = [MagicMock(modified_count=1), RuntimeError("write failed")]
+    with pytest.raises(RuntimeError):
+        run(args(str(path)), db, out=silent, fetch=lambda _: "20060223", sleep=silent)
+    assert collection.update_one.call_count == 2  # 다음 문서는 손대지 않는다
+    assert [json_util.loads(line)["_id"] for line in path.read_text().splitlines()] == [1, 2]

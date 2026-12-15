@@ -1,4 +1,6 @@
 """판례 인용 관계: 참조조문·참조판례 읽기와 문서 만들기."""
+import pytest
+
 from scripts.core.relations import case_citation, citation_text, cli
 
 
@@ -402,3 +404,22 @@ def test_issue_mark_still_carries_a_law_and_a_decree_named_again():
     # 새 쟁점이라도 이름을 적으면 읽고, 버린 조 뒤의 이름 있는 인용에는 영향이 없다
     assert _refs("[1] 근로기준법 시행령 제30조 [2] 제28조 [3] 민법 제2조") == [
         ("근로기준법 시행령", "30", None, None), "제28조", ("민법", "2", None, None)]
+
+
+@pytest.mark.parametrize("text", [
+    "[1] 근로기준법 시행령 제30조 / 제31조",
+    "근로기준법 시행령 제30조 제1항 제2호 가. 제31조",
+    "근로기준법 시행령 제30조, 1. 제31조",
+])
+def test_separator_inside_an_issue_keeps_the_decree(text):
+    assert [r[:2] for r in _refs(text)] == [("근로기준법 시행령", "30"), ("근로기준법 시행령", "31")]
+
+
+@pytest.mark.parametrize("mark", ["[2]", "나.", "2."])
+def test_new_issue_mark_drops_the_decree(mark):
+    assert _refs(f"근로기준법 시행령 제30조 {mark} 제28조")[1:] == ["제28조"]
+
+
+def test_same_law_still_resolves_after_a_dropped_bare_article():
+    assert _refs("[1] 근로기준법 시행령 제30조 [2] 제28조 제29조 [3] 같은 법 제2조") == [
+        ("근로기준법 시행령", "30", None, None), "제28조", "제29조", ("근로기준법", "2", None, None)]

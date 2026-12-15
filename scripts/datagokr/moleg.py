@@ -36,7 +36,7 @@ def list_missing(db, searcher=search) -> tuple[list[str], int]:
 def _scrape(url: str) -> dict:
     from scripts.case.logic import scraper
     # 출처를 함께 넘겨야 판례 수집기가 생년월일을 가리고 짧은 판결에 숨김 표시를 남긴다.
-    return asyncio.run(scraper.scrape_and_save({"url": url, "data_provider": PROVIDER}, "", "datagokr_moleg",
+    return asyncio.run(scraper.scrape_and_save({"url": url, "data_provider": PROVIDER, "source_tag": ACQUISITION_SOURCE}, "", "datagokr_moleg",
                                                process_chunks=False, save_jsonl=False))
 
 
@@ -57,8 +57,6 @@ def sync_moleg(db, config, *, apply: bool = False, limit=None, searcher=search, 
             result["failed"] += 1
         else:
             result["saved"] += 1
-            tag = {"metadata.acquisition_source": ACQUISITION_SOURCE}   # 되돌릴 때 이 표시로 찾는다
-            db["case"].update_many({"doc_id": seq}, {"$set": tag})
             result["short"] += bool(db["case"].find_one({"doc_id": seq, "metadata.public_hidden": True}, {"_id": 1}))
         if (index + 1) % 100 == 0:
             logger.info("법제처 산재판례 %d/%d (실패 %d)", index + 1, len(targets), result["failed"])

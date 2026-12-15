@@ -69,6 +69,10 @@ def save_document(dataset: str, document: dict) -> bool:
     if dataset != "rulings":
         from scripts.core.lawgokr_committee import ensure_indexes
         ensure_indexes(COLLECTION[dataset])
+    if dataset == "rulings" and document["meta"]["public_hidden"]:
+        # 더 짧게 바뀐 판결의 옛 조각이 새 조각을 쓰기 전이나 일부 실패 때 공개로 남지 않게 먼저 숨긴다.
+        from scripts.core.database.mongo_client import get_mongo_db
+        get_mongo_db()["case"].update_many({"doc_id": document["doc_id"]}, {"$set": {"metadata.public_hidden": True}})
     return save_section_chunks(
         COLLECTION[dataset], document["doc_id"], document["title"], document["sub_title"], source_url(dataset),
         document["chunks"], hash_skip=True, extra_chunk_meta=document["meta"],

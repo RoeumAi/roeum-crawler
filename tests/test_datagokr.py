@@ -374,7 +374,8 @@ def scrape_case(url, parsed, subtitle="[서울고등법원 2018. 1. 2. 선고 20
     response = type("R", (), {"text": html, "raise_for_status": lambda self: None})()
     with patch.object(scraper.requests, "get", lambda *a, **k: response), \
          patch.object(scraper, "parse_case_law_content",
-                      lambda *a: [{"title": "이유", "text": parsed, "metadata": {"chapter": "1965. 3. 2.생"}}]), \
+                      lambda *a: parsed if isinstance(parsed, list) else
+                      [{"title": "이유", "text": parsed, "metadata": {"chapter": "1965. 3. 2.생"}}]), \
          patch.object(scraper, "TITLE_SELECTOR", "h2"), \
          patch.object(scraper, "subtitle_text", lambda soup: subtitle), \
          patch.object(scraper.screened_out, "manual_verdict", lambda doc_id: None):
@@ -402,6 +403,33 @@ def test_ordinary_case_is_not_masked_or_hidden(db):
     assert "1965" in db["case"].docs[0]["content"] and "public_hidden" not in db["case"].docs[0]["metadata"]
 
 
+def test_moleg_save_marks_every_chunk_in_one_write(db):
+    """저장 뒤 따로 표시하지 않는다: 저장 직후 모든 조각에 숨김·출처가 이미 있다."""
+    chunks = [{"title": t, "text": "짧다", "metadata": {}} for t in ("주문", "이유")]
+    scrape_case({"url": SEQ_URL, "data_provider": moleg.PROVIDER, "source_tag": moleg.ACQUISITION_SOURCE}, chunks)
+    assert len(db["case"].docs) == 2
+    assert all(d["metadata"]["public_hidden"] and d["metadata"]["acquisition_source"] == moleg.ACQUISITION_SOURCE
+               for d in db["case"].docs)
+
+
+def test_recollecting_shorter_hides_old_chunks_even_if_save_fails(db):
+    scrape_case({"url": SEQ_URL, "data_provider": moleg.PROVIDER}, SECRET + "판단한다 " * 300)
+    assert all(d["metadata"]["public_hidden"] is False for d in db["case"].docs)
+    db["case"].docs.append({"doc_id": "7", "doc_type": "옛조각", "chunk_seq": 1, "metadata": {"is_active": True}})
+    db["case"].fail_update = lambda update, filter_: "$setOnInsert" in update or "content" in update.get("$set", {})
+    scrape_case(SEQ_URL, "짧다")
+    assert all(d["metadata"]["public_hidden"] is True for d in db["case"].docs)
+
+
+def test_data_go_kr_shorter_ruling_hides_old_chunks_even_if_save_fails(db, config):
+    rulings(db, config, ruling(), apply=True)
+    db["case"].docs.append({"doc_id": db["case"].docs[0]["doc_id"], "doc_type": "옛조각", "chunk_seq": 1,
+                            "metadata": {"is_active": True, "public_hidden": False}})
+    db["case"].fail_update = lambda update, filter_: "$setOnInsert" in update
+    rulings(db, config, ruling(body="이유\n" + "짧다 " * 100), apply=True)
+    assert all(d["metadata"]["public_hidden"] is True for d in db["case"].docs)
+
+
 def test_list_items_carry_comwel_provider():
     from scripts.case.logic.list_scraper import _item
     assert _item({"판례일련번호": "1", "데이터출처명": moleg.PROVIDER})["data_provider"] == moleg.PROVIDER
@@ -410,7 +438,7 @@ def test_list_items_carry_comwel_provider():
 
 def test_moleg_stores_short_and_counts_it(db, config):
     rows = [{"판례일련번호": "7", "데이터출처명": moleg.PROVIDER}]
-    scrape = lambda url: scrape_case({"url": url, "data_provider": moleg.PROVIDER}, "짧다")
+    scrape = lambda url: scrape_case({"url": url, "data_provider": moleg.PROVIDER, "source_tag": moleg.ACQUISITION_SOURCE}, "짧다")
     result = moleg.sync_moleg(db, config, apply=True, searcher=lambda *a, **k: iter(rows), scrape=scrape)
     assert (result["saved"], result["short"]) == (1, 1) and not db["case_screened_out"].docs
     assert db["case"].docs[0]["metadata"]["acquisition_source"] == moleg.ACQUISITION_SOURCE

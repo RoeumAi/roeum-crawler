@@ -175,9 +175,10 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
     requests로 판례 페이지를 가져와 청크로 분리 후 MongoDB에 저장합니다.
     law.go.kr 판례는 JS 렌더링 불필요 — requests + BeautifulSoup으로 처리합니다.
     """
-    keyword_hit, data_provider = None, None
+    keyword_hit, data_provider, source_tag = None, None, None
     if isinstance(url, dict):
         data_provider = url.get("data_provider")
+        source_tag = url.get("source_tag")    # 산재판례를 저장과 한 번에 표시할 출처(법제처 수동 경로)
         keyword_hit = url if url.get("acquisition_query") else None
         url = url.get("url", "")
     try:
@@ -268,7 +269,8 @@ async def scrape_and_save(url: str, output_dir: str, output_name: str, process_c
                 url=url,
                 chunks=chunks,
                 keyword_hit=keyword_hit,
-                data_provider=data_provider
+                data_provider=data_provider,
+                source_tag=source_tag
             )
             if success:
                 logger.info(f"✅ {doc_id}: MongoDB 저장 성공")
@@ -325,7 +327,8 @@ def save_case_chunks_to_mongodb(
     url: str,
     chunks: list,
     keyword_hit: dict | None = None,
-    data_provider: str | None = None
+    data_provider: str | None = None,
+    source_tag: str | None = None
 ) -> bool:
     """판례 청크를 공용 섹션 저장으로 저장한다(동기 함수).
 
@@ -351,6 +354,12 @@ def save_case_chunks_to_mongodb(
             load_datagokr_config().short_chars)
         meta = {"data_provider": records.COMWEL_PROVIDER, "public_hidden": hidden,
                 **prov.search_exclusion_meta(hidden)}
+        if source_tag:
+            meta["acquisition_source"] = source_tag
+        if hidden:
+            # 이미 저장된 옛 조각이 새 조각이 쓰이기 전·일부 실패 때 공개로 남지 않게, 저장에 앞서 먼저 숨긴다.
+            from scripts.core.database.mongo_client import get_mongo_db
+            get_mongo_db()["case"].update_many({"doc_id": base_doc_id}, {"$set": {"metadata.public_hidden": True}})
         extra_meta.update(meta)
         options["refresh_meta"] = {**options.get("refresh_meta", {}), **meta}
         options["clear_search_exclusion"] = not (hidden or too_short)
@@ -432,7 +441,8 @@ async def save_case_chunks_to_mongodb_async(
     chunks: list,
     executor=None,
     keyword_hit: dict | None = None,
-    data_provider: str | None = None
+    data_provider: str | None = None,
+    source_tag: str | None = None
 ) -> bool:
     """MongoDB 청크 저장을 async로 처리"""
     loop = asyncio.get_running_loop()
@@ -447,7 +457,8 @@ async def save_case_chunks_to_mongodb_async(
             url,
             chunks,
             keyword_hit,
-            data_provider
+            data_provider,
+            source_tag
         )
     except Exception as e:
         logger.error(f"MongoDB 비동기 청크 저장 실패: {e}")

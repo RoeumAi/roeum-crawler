@@ -241,6 +241,22 @@ python3 manual.py fix:annex-reextract --apply --backup annex-reextract-backup.js
 
 ECS 일회성 실행(`aws ecs run-task` 명령 덮어쓰기)은 끝나면 파일이 사라지고 크롤러 태스크에 태스크 역할(S3 권한)이 없으므로 `--backup -` 를 쓴다. 저장 전 행이 로그 그룹 `/ecs/roeum-crawler` 크롤러 스트림에 `BACKUP_JSONL <json>` 줄로 남는다(행마다 한 줄, 벡터 포함, 로그 보존 30일 — 적용 뒤 바로 내려받아 보관). 복원용 파일: `grep -h BACKUP_JSONL <내려받은 로그> | sed 's/^.*BACKUP_JSONL //' > backup.jsonl`.
 
+#### 산재 3종 초기 적재 (`datagokr:sync`, roeum-work#82)
+
+기본은 미리 보기(DB 읽기만)이고 `--yes` 를 줘야 쓴다. 저장은 `--dataset` 하나씩 한다. 환경 변수: `MONGODB_URI`, `DATA_GO_KR_SERVICE_KEY`.
+
+```bash
+python3 manual.py datagokr:sync                                            # 4단계 미리 보기
+python3 manual.py datagokr:sync --dataset review --yes                     # 1) 심사결정서
+python3 manual.py datagokr:sync --dataset moleg --limit 1500 --yes         # 2) 법제처 산재판례(남은 것이 0 이 될 때까지 반복)
+python3 manual.py datagokr:sync --dataset rulings --yes                    # 3) data.go.kr 보충(2 가 끝나야 저장)
+python3 manual.py datagokr:sync --dataset disease --limit 5000 --yes       # 4) 질병판정서(나눠서 반복)
+```
+
+- 2)·3)은 서버가 `metadata.public_hidden` 을 거르는 수정이 운영에 반영된 뒤에만 `--yes` 로 실행한다(짧은 판결이 숨김 표시로 저장된다).
+- `--limit` 으로 나누면 마지막 실행(남김 0, 실패 0)에서만 `metadata.source_total` 이 남고, 그때부터 일일 증분이 돈다.
+- 되돌리기(운영 DB 삭제라 미리 건수 확인 후): 새 컬렉션 2개는 컬렉션 삭제. `case` 는 `metadata.acquisition_source` 가 `data_go_kr_comwel`(보충분) 또는 `moleg_comwel`(법제처분)인 행 삭제, `metadata.superseded_by` 로 끈 행은 `is_active` 를 되살린다. `case_screened_out.case_keys` 는 남겨도 된다.
+
 ### 데이터 정비 (문단·텍스트 정리)
 | 작업 | 등급 | 하는 일 |
 |---|---|---|

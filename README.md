@@ -70,6 +70,24 @@ run_daily.sh (일일 실행, ECS 진입점 docker/entrypoint.sh 가 호출)
 - 운영 실행 위치: ECS Fargate ARM64 예약 실행 `roeum-crawler-daily`(매일 00:00 KST, `Dockerfile`, `ecs/task-definition.json`, `.github/workflows/crawler-image.yml`). 맥미니 launchd 는 꺼 두었다(`run_daily.sh` 의 맥미니 분기는 로컬 실행용으로만 남아 있다). 시작·종료는 `ops/batch_report.py`(원본: roeum-manage-server `tools/batch-report/`)가 배치 관리 시스템에 보고한다. 보고가 끊기면 그 자리에서 5·15·45초 간격으로 다시 보내고(컨테이너는 끝나면 사라져 스풀이 남지 않는다), 시작 보고를 끝내 못 하면 종료 때 원래 시작 시각으로 함께 보낸다. 설계: 상위 작업 공간 `docs/crawler-ecs-migration-design-20261025.md`.
 - **법령 관계 정보**(`scripts/core/relations/`, 설정 `config.RELATION_SYNC`, 켜짐·핵심 18건): 법령 위임(3단 비교)·체계도 관계를 새 컬렉션 `original_db.law_relation`에 키만 저장한다(주인 법령 하나당 문서 하나, 원문 미저장). 법제처 `lsDelegated`(주)·`thdCmp knd=2`(법률 주인에만 보조)·`lsStmd`·`eflaw nw=1`을 부르고, 일일 단계(범위는 핵심 18건만 된다)는 판본이 그대로여도 매번 다시 계산해 추가·보충은 바로 `replace_one` 하고, **빠진 간선의 3회차 보류는 일일 단계만** 한다: 저장된 간선은 판본이 바뀌었어도 **그 법을 실제로 검사한 회차**에 3번 이어 빠질 때만 뺀다(간선마다 센다. 같은 날 재실행은 1번, 검사하지 못한 날은 아무것도 바꾸지 않고, 간선이 다시 보이면 기록을 지운다. 그동안 간선을 남기고 문서에 `held`, 결과의 `changed_same_version`·`pending_targets`·`removed_targets`). 수동 `relation:sync` 는 빠진 간선을 바로 반영한다(50% 미만 급감은 어느 쪽이든 저장하지 않고, `--force` 로만 저장). 수동 `relation:sync` 는 판본이 바뀐 것만 계산한다(`--recheck` 면 같은 판본도). 일일 단계에서는 개정으로 없어진 연결도 최대 3회 검사 동안 남는다. 일일 단계는 시간 상한에 걸리면 다음 날 이어서 계산한다(마지막으로 마친 법령을 `original_db.law_relation_state` 에 남긴다). 실패는 그 법령만 건너뛰고 옛 문서를 유지하며 수집 실패로 세지 않는다(일일 요약 `🔗` 줄이 WARN). `run_daily.sh`가 재계산 뒤 `scripts.core.relations.daily`를 부른다(실패해도 종료코드 불변). 컬렉션·색인 생성과 첫 채우기는 수동(`manual.py relation:*`, 운영 DB 변경은 승인 뒤). 설명: `docs/manual-tasks.md`.
 
+## 산재 자료(data.go.kr, roeum-work#82)
+
+근로복지공단 공공데이터 3종(`scripts/datagokr/`). 스크래퍼 14개와 별도 단계이며, 실패해도 다른 수집과 종료코드에 영향이 없다(BATCH_RESULT 의 `datagokr:<자료>` 실패, 일일 요약 `🏥` 줄).
+
+| 자료 | 저장 컬렉션 | 일일 증분 |
+|---|---|---|
+| 산재 판결문 15041878 | `case`(`doc_id=comwel-…`) | 매일 전체를 받아 (법원, 사건번호)·해시 비교 |
+| 업무상질병 판정서 15110836 | `comwel_disease_verdict` | totalCount 가 바뀔 때만 |
+| 산재 심사결정서 15110818 | `comwel_review_decision` | totalCount 가 바뀔 때만 |
+
+- 일일 증분은 **수동 초기 적재가 끝까지 성공한 자료만** 돈다(`metadata.source_total` 이 있을 때). 자료당 하루 500건까지, 실행 상한까지 남은 시간이 5분 미만이면 건너뛴다. 키(`DATA_GO_KR_SERVICE_KEY`)가 없으면 건너뛴다.
+- 판결문은 법제처 산재판례(`manual.py datagokr:sync --dataset moleg`)가 먼저다. 이미 `case`(꺼진 행 포함)나 '넣지 않음' 기록에 있는 (법원, 번호)는 건너뛰고 기존 문서를 덮어쓰지 않는다. 판례 수집기가 같은 사건을 저장하면 보충 문서를 끈다(`metadata.superseded_by`, 삭제 안 함). 끄기에 실패했으면 다음 판결문 증분이 겹친 문서를 끈다.
+- '넣지 않음' 판례의 (법원, 번호)는 처음 한 번 법제처 부제를 읽어 `case_screened_out.case_keys` 에 남기고 그 뒤로는 저장된 값만 쓴다. 읽지 못한 건은 그 건만 비교에서 빠지고 다음 실행에서 다시 읽는다.
+- 본문 100자 미만(취하)은 받지 않는다. 심리불속행 정형문·900자 미만 판결은 저장하되 `metadata.public_hidden=true` 와 검색 제외 표시를 남긴다(법제처 산재판례도 같은 기준, 본문이 길어지면 풀린다). **서버가 `case` 의 `metadata.public_hidden` 을 거르는 수정이 운영에 반영된 뒤에만 초기 적재를 한다.**
+- 생년월일·생년·주민등록번호·전화번호 표기는 가리고 저장한다(`records.mask_personal`). data.go.kr 3종과, `case` 중 데이터출처명이 `근로복지공단산재판례` 인 판결(일일 판례 수집·법제처 경로)에 적용한다. 다른 판례는 바꾸지 않는다. 질병판정서는 `metadata.public_hidden=true`(기본).
+- 전체 totalCount 가 0 이거나 1% 넘게 줄면 아무것도 바꾸지 않고 실패한다. 저쪽에서 사라진 판결문은 지우지 않고 `metadata.missing_since` 만 남긴다.
+- AI 검색·임베딩 포함 여부는 이 저장소 밖(AI 영역)이다.
+
 ## 수동 실행 도구
 
 일일 실행 밖에서 따로 돌리는 작업(지정 문서 재수집, PDF 넣기·다시 파싱, 문단·텍스트 정비)은 `python3 manual.py`로 목록을 보고 실행한다. 운영 DB에 쓰는 작업은 미리 보기 후 `--yes`가 필요하다. 설명: `docs/manual-tasks.md`.

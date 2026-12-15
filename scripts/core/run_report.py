@@ -26,11 +26,11 @@ _current: contextvars.ContextVar[Optional["RunReport"]] = contextvars.ContextVar
 )
 
 
-_OC_PARAM = re.compile(r"(?<=[?&])OC=[^&\s'\")]*&?", re.IGNORECASE)
+_OC_PARAM = re.compile(r"(?<=[?&])(?:OC|serviceKey)=[^&\s'\")]*&?", re.IGNORECASE)
 
 
 def strip_oc(text) -> str:
-    """오류 문구처럼 주소가 섞인 글에서 OC 파라미터를 뺀다."""
+    """오류 문구처럼 주소가 섞인 글에서 OC·serviceKey 파라미터를 뺀다."""
     return _OC_PARAM.sub("", str(text))
 
 

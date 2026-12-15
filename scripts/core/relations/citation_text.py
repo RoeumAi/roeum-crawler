@@ -9,7 +9,7 @@ from scripts.case.logic.scraper import extract_judgment_date
 from scripts.core.relations import keys
 
 # 읽는 규칙이 바뀌면 올린다(저장된 판례 인용 문서를 다시 계산한다).
-CITATION_PARSER_VERSION = 7
+CITATION_PARSER_VERSION = 8
 
 _ARTICLE = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?")
 # 조 번호 뒤의 항·호. "제1항 제4호", "제1호"
@@ -201,6 +201,18 @@ def _expand(low: str, high: str) -> Optional[List[str]]:
     return None
 
 
+def _split_issues(source: str) -> Tuple[str, List[int]]:
+    """쟁점 표시(`나.`, `[2]`, `/`)를 쉼표로 바꾸고, 바꾼 글에서 새 쟁점이 시작하는 자리를 함께 돌려준다."""
+    parts, starts, end, length = [], [], 0, 0
+    for match in _MARKER.finditer(source):
+        before = source[end:match.start()]
+        parts += [before, " , "]
+        starts.append(length + len(before))
+        length += len(before) + 3
+        end = match.end()
+    return "".join(parts) + source[end:], starts
+
+
 def parse_statute_refs(text: str) -> List[dict]:
     """참조조문 글 → [{name, article, paragraph, item, old_law, current_text, text}] 와 {"unparsed": 글}."""
     original = " ".join(str(text or "").split())
@@ -228,7 +240,7 @@ def parse_statute_refs(text: str) -> List[dict]:
         dropped.append(match.group(0))
         return " "
     source = _ANNEX.sub(annex, source)
-    source = _MARKER.sub(" , ", source)
+    source, issue_starts = _split_issues(source)
 
     found: List[dict] = []
     last_name: Optional[str] = None
@@ -294,6 +306,10 @@ def parse_statute_refs(text: str) -> List[dict]:
                 last_name = name
         else:
             name = last_name
+            # 앞 쟁점이 하위 법령(시행령·시행규칙)으로 끝났으면 새 쟁점의 이름 없는 조가 어느 법인지 확정하지 않는다.
+            # 모법으로도 읽지 않는다: "근로기준법 …, 산업안전보건법 …, 같은법시행규칙 … 나. 제71조"의 제71조는 근로기준법이다.
+            if name and _DERIVED.search(name) and any(position <= start < match.start() for start in issue_starts):
+                name = last_name = None
             if name is None:
                 found.append({"unparsed": match.group(0)})
         end = match.end()

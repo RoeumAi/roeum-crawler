@@ -138,7 +138,9 @@ class SectionScraperCharacterizationTest(unittest.TestCase):
                 self.assertEqual(meta["source_url"], url_of(name))
                 self.assertEqual((meta["source_type"], meta["is_active"], meta["chapter"]), ("web", True, "제목 입니다"))
                 self.assertEqual((meta["total_chunks"], meta["total_sub_chunks"]), (4, 1))
-                self.assertNotIn("effective", meta)
+                # 부제에서 읽은 사건번호·날짜(번호만·0패딩 ISO). 본문·해시 칸은 위에서 그대로 확인한다.
+                self.assertEqual((meta["case_number"], meta["effective"]), ("2019헌바454", "2022-10-27"))
+                self.assertNotIn("result", meta)
                 self.assertNotIn("save_incomplete", meta)
                 self.assertTrue(meta["created_at"] and meta["updated_at"])
             # 다른 컬렉션 이름으로는 아무것도 쓰지 않는다

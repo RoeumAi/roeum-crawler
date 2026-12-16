@@ -244,6 +244,8 @@ def _match(filter_, doc):
                     return False
                 if op == "$gt" and not (value is not None and value > arg):
                     return False
+                if op == "$in" and value not in arg:
+                    return False
         elif value != cond:
             return False
     return True
@@ -255,6 +257,8 @@ class FakeLaw:
         self.inserted = 0
 
     def find(self, filter_, projection=None):
+        if "metadata.previous_version_id" in filter_:   # 색인 없는 칸 조회 횟수(_id 조회는 세지 않음)
+            self.find_calls = getattr(self, "find_calls", 0) + 1
         return [d for d in self.docs if _match(filter_, d)]
 
     def find_one(self, filter_, projection=None, sort=None):
@@ -568,6 +572,16 @@ class RunTest(unittest.TestCase):
             ids = {d["_id"] for d in law.docs}
         self.assertEqual((done["skipped"], done["deleted"], done["kept"]), (1, 0, 1), lines)
         self.assertIn(stored["metadata"]["previous_version_id"], ids)
+
+    def test_undo_finds_referrers_in_batches_not_per_inserted_row(self):
+        """넣은 행마다 색인 없는 조회를 하지 않는다 — 가리키는 행은 묶음($in)으로 한 번에 읽는다(리뷰 2차)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            backup = Path(tmp) / "b2.jsonl"
+            self.run_it(law, api, apply=True, backup=str(backup))
+            law.find_calls = 0
+            backfill.run_undo(Namespace(undo=str(backup), apply=True), law, out=lambda line: None)
+        self.assertLessEqual(law.find_calls, 1)
 
     def test_undo_exit_code_is_nonzero_when_anything_is_left_undone(self):
         from unittest.mock import patch

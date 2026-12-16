@@ -416,19 +416,7 @@ def run_undo(args, collection, out=print) -> dict:
             relink_failed += 1
             out(f"  ⚠ {doc.get('doc_id')} 사슬 되돌리기: 그사이 값이 바뀌어 고치지 않음(경합)")
     # 아직 지우지 않을 행이 가리키는 넣은 행은 지우면 previous_version_id 가 끊기므로 남긴다(남은 행이 늘면 그 행이 가리키는 행도 남긴다)
-    keep: set = set()
-    while True:
-        grown = False
-        for _id in inserted:
-            if str(_id) in keep:
-                continue
-            referrers = [r for r in collection.find({"metadata.previous_version_id": _oid(_id)}, {"_id": 1})]
-            if any(str(r["_id"]) not in {str(i) for i in inserted} - keep for r in referrers):
-                keep.add(str(_id))
-                grown = True
-                out(f"  ⚠ 넣은 행 {_id} 는 아직 다른 행이 previous_version_id 로 가리켜 지우지 않음")
-        if not grown:
-            break
+    keep = _ids_to_keep(collection, inserted, out)
     for _id in inserted:
         if str(_id) in keep:
             continue
@@ -436,6 +424,34 @@ def run_undo(args, collection, out=print) -> dict:
     out(f"되돌림: 사슬 {relinked}행, 넣은 행 삭제 {deleted}행")
     result.update(relinked=relinked, deleted=deleted, kept=len(keep), relink_failed=relink_failed)
     return result
+
+
+REFERRER_BATCH = 1000
+
+
+def _ids_to_keep(collection, inserted, out) -> set:
+    """넣은 행 중 아직 지우지 않을 행이 가리키는 것(= 지우면 previous_version_id 가 끊기는 것)을 고른다.
+
+    가리키는 행은 `$in` 묶음으로 한 번에 읽고(넣은 행마다 색인 없는 조회를 하지 않는다 — 리뷰 2차), 남길 행 집합은 메모리에서
+    더 늘지 않을 때까지 넓힌다(남긴 행이 가리키는 넣은 행도 남긴다)."""
+    ids = {str(i) for i in inserted}
+    pointed_by: dict = {}   # 넣은 행 _id → 그 행을 가리키는 행 _id 들
+    keys = [_oid(i) for i in inserted]
+    for start in range(0, len(keys), REFERRER_BATCH):
+        query = {"metadata.previous_version_id": {"$in": keys[start:start + REFERRER_BATCH]}}
+        for row in collection.find(query, {"_id": 1, "metadata.previous_version_id": 1}):
+            target = str((row.get("metadata") or {}).get("previous_version_id"))
+            pointed_by.setdefault(target, set()).add(str(row["_id"]))
+    keep: set = set()
+    grown = True
+    while grown:
+        grown = False
+        for _id in ids - keep:
+            if any(r not in ids or r in keep for r in pointed_by.get(_id, ())):
+                keep.add(_id)
+                grown = True
+                out(f"  ⚠ 넣은 행 {_id} 는 아직 다른 행이 previous_version_id 로 가리켜 지우지 않음")
+    return keep
 
 
 def undo_failed(result: dict) -> bool:

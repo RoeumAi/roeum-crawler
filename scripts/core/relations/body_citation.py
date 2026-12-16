@@ -36,9 +36,9 @@ _MASS_DELETE = 10
 _WORD = r"[가-힣A-Za-z0-9ㆍ·]"
 # 법 이름: 「…」 / (앞 낱말들 + 법·법률 낱말 [+ 시행령·시행규칙]) / 같은 영·동 영 / 시행령·시행규칙.
 # 앞 낱말들(`pre`)은 띄어쓰기 있는 이름("근로자퇴직급여 보장법")을 위해 넓게 잡고, 어디까지가 이름인지는 `_name_words` 가 정한다.
-_NAME = (r"(?<![가-힣A-Za-z0-9])(?:(?:구\s+)?「[^」\n]{2,40}」"
+_NAME = (r"(?<![가-힣A-Za-z0-9])(?:(?:구\s+)?「[^」\n]{2,40}」(?:\s*(?:시행령|시행규칙))?"
          rf"|(?P<pre>(?:(?!제\s*\d){_WORD}+[ \t]+){{0,10}})(?P<core>{_WORD}*(?:법률|법)(?:\s*시행령|\s*시행규칙)?)"
-         r"|(?:같은|동)\s*영|시행령|시행규칙)")
+         r"|(?:구\s+)?(?:같은|동)\s*영|시행령|시행규칙|영)")
 _NOTES = r"(?:\s*\([^()]*(?:\([^()]*\))?[^()]*\))*"
 _ARTS = r"(?:\s*(?:[,ㆍ·]|및|또는|내지|부터)?\s*제\s*\d+\s*[조항호](?:\s*의\s*\d+)?)+"
 _REF = re.compile(rf"(?P<name>{_NAME})(?P<notes>{_NOTES})\s*(?=제\s*\d+\s*조)(?P<arts>{_ARTS})")
@@ -92,6 +92,8 @@ _STOP_WORDS = {"이", "그", "위", "해당", "관련", "당시", "현행", "신
 _PARTICLE_END = re.compile(r"(?:은|는|이|가|을|를|의|와|과|도|만|고|며|인|한|면|서|하여|되어|니|다|로|으로|에서|에)$")
 _LAW_END = re.compile(r"(?:법|법률|령|규칙)$")
 _TAILS = ("시행령", "시행규칙")
+_TAIL_ALIASES = {"시행령": "시행령", "시행규칙": "시행규칙", "영": "시행령"}  # 약칭 → 시행령/시행규칙
+_BRACKET = re.compile(r"^(구\s+)?「([^」]*)」\s*(시행령|시행규칙)?$")
 _CORE_PARTS = re.compile(r"^(.*?)(?:\s*(시행령|시행규칙))?$")
 _SAME_HEAD = re.compile(r"^(같은|동)\s*(법률|법)$")
 
@@ -103,6 +105,14 @@ def _acceptable(word: str, right: Optional[str]) -> bool:
     if word.endswith("에") and right in ("관한", "대한", "위한"):
         return True  # "…등에 관한 법률"
     return not _PARTICLE_END.search(word)
+
+def _keys(old: bool, bases: Iterable[str], tail: str = "") -> Tuple[str, ...]:
+    """약칭 조회 열쇠(공백 뺀 글). 꼬리까지 붙인 것이 먼저, 구 표시 붙인 것이 그 변형보다 먼저."""
+    found: List[str] = []
+    for part in ([_squeeze(tail), ""] if tail else [""]):
+        for base in bases:
+            found += (["구" + base + part] if old else []) + [base + part]
+    return tuple(dict.fromkeys(found))
 
 def _plain(prefix: Optional[str]) -> Optional[str]:
     return re.sub(r"^구\s+", "", prefix.partition("(")[0]).strip() if prefix else None
@@ -125,10 +135,15 @@ def classify(match, known: Optional[set]) -> _Name:
     if not match.group("core"):
         whole = " ".join(match.group("name").split())
         if "「" in whole:
-            return _Name("bracket", whole, text=re.sub(r"^구\s+", "", whole).strip("「」 "), old=bool(re.match(r"구\s+", whole)))
-        if whole in _TAILS:
-            return _Name("same", whole, tail=whole, alias_keys=(whole,), same=whole)
-        return _Name("same", whole, tail="시행령", same=re.sub(r"^(같은|동)\s*영$", r"\1 령", whole))
+            old_mark, inner, tail = _BRACKET.match(whole).groups()
+            return _Name("bracket", whole, text=" ".join(filter(None, [inner.strip(), tail])), old=bool(old_mark))
+        old = bool(re.match(r"구\s+", whole))
+        whole = re.sub(r"^구\s+", "", whole)
+        if whole in _TAIL_ALIASES:
+            return _Name("same", ("구 " if old else "") + whole, old=old, tail=_TAIL_ALIASES[whole], alias_keys=(whole,),
+                         same=_TAIL_ALIASES[whole])
+        return _Name("same", ("구 " if old else "") + whole, old=old, tail="시행령",
+                     same=re.sub(r"^(같은|동)\s*영$", r"\1 령", whole))
     core = " ".join(match.group("core").split())
     pre = match.group("pre").split()
     head, tail = _CORE_PARTS.match(core).groups()
@@ -139,15 +154,19 @@ def classify(match, known: Optional[set]) -> _Name:
     if not same and head in ("법", "법률") and last_pre in ("같은", "동"):
         same = re.match(r"(같은|동)\s*(법률|법)$", f"{last_pre} {head}")
     if same:
-        return _Name("same", " ".join(filter(None, [last_pre if last_pre in ("같은", "동") and not _SAME_HEAD.match(head) else "", core])),
-                     tail=tail, same=" ".join(filter(None, [same.group(1), same.group(2), tail])))
+        pre_same = last_pre in ("같은", "동") and not _SAME_HEAD.match(head)
+        old = (len(pre) >= 2 and pre[-2] == "구") if pre_same else (last_pre == "구")
+        return _Name("same", ("구 " if old else "") + " ".join(filter(None, [last_pre if pre_same else "", core])),
+                     old=old, tail=tail, same=" ".join(filter(None, [same.group(1), same.group(2), tail])))
     for index in range(len(pre) + 1):   # ② 정식 법령명 목록의 가장 긴 일치
         words = pre[index:]
         if known and "구" not in words and keys.normalize_name("".join(words) + core) in known:
-            return _Name("known", core, text=" ".join([*words, core]), old=bool(index and pre[index - 1] == "구"))
+            old = bool(index and pre[index - 1] == "구")
+            return _Name("known", core, text=" ".join([*words, core]), old=old, tail=tail,
+                         alias_keys=_keys(old, [_squeeze("".join(words) + head)], tail))
     if head in ("법", "법률") and last_pre not in _KEEP_WORDS:  # "…에 관한 법률"은 이름의 일부(other)
         old = last_pre == "구"
-        return _Name("bare", ("구 " if old else "") + core, old=old, tail=tail, alias_keys=(("구" + head_key,) if old else ()) + (head_key,))
+        return _Name("bare", ("구 " if old else "") + core, old=old, tail=tail, alias_keys=_keys(old, [head_key], tail))
     taken: List[str] = []
     right: Optional[str] = head
     for word in reversed(pre):
@@ -162,7 +181,7 @@ def classify(match, known: Optional[set]) -> _Name:
         taken.pop(0)
     old = bool(taken and taken[0] == "구")
     words = taken[1:] if old else taken
-    keys_ = tuple(dict.fromkeys([_squeeze("".join(words) + head), head_key]))
+    keys_ = _keys(old, [_squeeze("".join(words) + head), head_key], tail)
     return _Name("other", ("구 " if old else "") + " ".join([*words, core]), text=" ".join([*words, core]), old=old,
                  tail=tail, alias_keys=keys_)
 
@@ -189,14 +208,15 @@ class _Context:
     def register_alias(self, alias: str) -> None:
         """'이하 "X"': X가 시행령/시행규칙이면 앞 법의 그 이름, 아니면 앞 법."""
         key = _squeeze(alias)
-        self.aliases[key] = self.derive(self.last, key) if key in _TAILS else self.last
+        self.aliases[key] = self.derive(self.last, _TAIL_ALIASES[key]) if key in _TAIL_ALIASES else self.last
 
     def resolve(self, name: _Name) -> Tuple[Optional[str], Optional[str]]:
         """이름 조각 → (법령 앞머리, 못 읽은 이유). 앞머리는 `parse_statute_refs` 가 읽을 수 있는 글."""
-        if name.kind not in ("bracket", "known"):
-            for key in name.alias_keys:  # ③ 약칭이 먼저(구법 같은 약칭은 '구'를 떼기 전 낱말로)
+        if name.kind != "bracket":
+            for key in name.alias_keys:  # ③ 약칭이 먼저(정식명 목록보다도 먼저. 「」만 제외)
                 if key in self.aliases:
-                    base = self.derive(self.aliases[key], name.tail if key not in _TAILS else "")
+                    whole = key in _TAIL_ALIASES or (name.tail and key.endswith(_squeeze(name.tail)))  # 꼬리까지 약칭
+                    base = self.derive(self.aliases[key], "" if whole else name.tail)
                     return self._mark(base, name.old and not key.startswith("구")), None
         return getattr(self, f"_{name.kind}")(name)
 
@@ -214,8 +234,8 @@ class _Context:
         if resolved is None:
             return None, _UNKNOWN_ALIAS_REASONS[1]
         if resolved == _plain(self.last):
-            return self.last, None
-        return ("구 " if self.last.startswith("구 ") else "") + resolved, None
+            return self._mark(self.last, name.old), None
+        return ("구 " if name.old or self.last.startswith("구 ") else "") + resolved, None
 
     def _bare(self, name: _Name):
         return None, _UNKNOWN_ALIAS_REASONS[0]  # 약칭이 없으면 앞 낱말도 붙이지 않고 못 읽은 조각

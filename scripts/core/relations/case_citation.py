@@ -85,8 +85,14 @@ def history_digest(law_ids: Iterable[str], history: Callable[[str], LawHistory])
 
 def statute_edges(text: str, resolve: Callable[[str], Optional[str]], decided_at: Optional[str],
                   history: Callable[[str], LawHistory], is_official: Callable[[str, str], bool]) -> List[dict]:
+    return refs_to_edges(citation_text.parse_statute_refs(text), resolve, decided_at, history, is_official)
+
+
+def refs_to_edges(refs: List[dict], resolve: Callable[[str], Optional[str]], decided_at: Optional[str],
+                  history: Callable[[str], LawHistory], is_official: Callable[[str, str], bool]) -> List[dict]:
+    """`parse_statute_refs` 결과 → 간선. 참조조문 칸과 본문 인용(body_citation)이 같은 규칙을 쓴다."""
     edges = []
-    for ref in citation_text.parse_statute_refs(text):
+    for ref in refs:
         if "unparsed" in ref:
             edges.append({"type": "unparsed", "text": ref["unparsed"][:200]})
             continue

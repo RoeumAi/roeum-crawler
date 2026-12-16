@@ -177,9 +177,11 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
             plan["failed"].append(f"{version.doc_id}: {type(exc).__name__}: {exc}")
             out(f"  ⚠ {law['name']} {version.doc_id} 실패: {type(exc).__name__}: {exc}")
         plan["versions"].append(item)
-    # 저장된 시행본이 본체 없이 왔어도, 그 뒤 시행본에 새로 넣을 행이 있으면 새 행의 previous_version_id 가 그 시행본을 건너뛴다 — 그때만 실패.
+    # 저장된 시행본이 본체 없이 왔어도 사슬이 끊기는 것은 **바로 다음으로 만든 시행본**에 새 행이 있을 때뿐이다(그 새 행의
+    # previous_version_id 가 이 시행본을 건너뛴다). 그 사이에 정상으로 만든 시행본이 있으면 사슬은 그쪽에 이어진다.
     for index, detail in stored_no_body:
-        if any(later["new_rows"] for later in plan["versions"][index + 1:]) and outcome("history_version_no_body") == "fail":
+        following = next((later for later in plan["versions"][index + 1:] if later["rows"]), None)
+        if following and following["new_rows"] and outcome("history_version_no_body") == "fail":
             plan["failed"].append(detail)
     return plan
 

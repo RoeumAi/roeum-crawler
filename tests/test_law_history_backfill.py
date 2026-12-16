@@ -452,6 +452,30 @@ class RunTest(unittest.TestCase):
         self.assertEqual((result["total"]["failed"], result["total"]["no_body"]), (0, 1), lines)
         self.assertNotIn("aborted", result)
 
+    def test_stored_no_body_version_with_built_version_between_does_not_block(self):
+        """V2(저장됨, 본체 없음)·V3(저장됨, 정상)·V4(새 행): V4 는 V3 에 이어지므로 사슬이 끊기지 않아 막지 않는다."""
+        class Api(FakeApi):
+            def __init__(self, with_v4):
+                super().__init__()
+                self.history = [row("101", "20160101", promulgated="20151201", number="1"),
+                                row("102", "20180320", promulgated="20180320", number="2"),
+                                row("104", "20190101", promulgated="20181201", number="3")]
+                if with_v4:
+                    self.history.append(row("105", "20200101", promulgated="20191201", number="4"))
+                self.history.append(row("103", "20210101", status="현행"))
+                self.no_body = with_v4
+
+            def __call__(self, url, params=None, timeout=None):
+                response = super().__call__(url, params, timeout)
+                if self.no_body and params["target"] == "eflaw" and params.get("MST") == "102":
+                    response.payload = {"Law": {"x": 1}}
+                return response
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            result, lines = self.run_it(law, Api(True), backup=None)
+        self.assertEqual((result["total"]["failed"], result["total"]["no_body"]), (0, 1), lines)
+
     def test_broken_nested_node_in_fully_stored_version_is_only_a_warning(self):
         """이미 다 저장된 시행본에서 항 하나가 비객체여도 행을 만들 원소가 아니므로 --apply 를 막지 않는다."""
         article = {"조문번호": "1", "조문여부": "조문", "조문제목": "목적", "조문내용": "제1조(목적) 이 영은 목적을 정한다.", "항": ["깨짐"]}

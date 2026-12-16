@@ -111,7 +111,7 @@ def _build_tree(content: str) -> Tuple[_Node, str, int]:
     rank = {"head": 0, "para": 1, "item": 2, "mok": 3, "sub": 4}
     first = True
     for line in lines:
-        if re.match(r"^\[(?:시행일|종전)", line) and line.endswith("]"):   # 줄 머리 주석 줄은 앞 글에 붙이지 않고 버린다
+        if re.match(r"^\[\s*(?:시행일|종전)", line):   # 주석 줄(`[시행일 : …] 제2조제1호` 꼴 뒤 조문 표시 포함)은 앞 글에 붙이지 않고 버린다
             continue
         kind, label, text = None, "", line
         if (m := _PARA_RE.match(line)):

@@ -247,3 +247,11 @@ def test_amendment_note_lines_are_dropped():
     result = extract_definitions(text)
     assert result.definitions[0].definition == "가를 말한다."
     assert result.definitions[1].definition == "나를 말한다."
+
+
+def test_effective_date_note_line_with_trailing_article_is_dropped():
+    from scripts.core.law_terms import extract_definitions
+    content = "제2조(정의) 이 법에서 사용하는 용어의 뜻은 다음과 같다.\n1. \"근로자\"란 「근로기준법」 제2조제1항제1호에 따른 근로자를 말한다.\n[시행일 : 2027. 1. 1.] 제2조제1호\n2. \"사용자\"란 「근로기준법」 제2조제1항제2호에 따른 사용자를 말한다."
+    defs = {d.term: d for d in extract_definitions(content, law_name="시험법").definitions}
+    assert defs["근로자"].definition.endswith("말한다.")
+    assert defs["근로자"].delegates_to is not None

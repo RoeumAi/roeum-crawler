@@ -19,16 +19,17 @@ from scripts.core.identifiers import article_chunk_id
 from scripts.core.law_former_titles import (
     FETCH_FAILED, META_KEY as FORMER_TITLES, NO_LAW_ID, fetch_former_titles, stored_former_titles,
 )
-from scripts.core.law_meta import law_document_meta, unreadable_form_parts
+from scripts.core.failure_class import details, outcome
+from scripts.core.law_meta import read_document_meta
 from scripts.core.law_subtitle import parse_subtitle_meta, strip_subtitle_noise
 from scripts.law.logic.version_doc_id import resolve_version_doc_id
 from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_articles_by_number 는 기존 import 경로 유지
     run_in_executor_with_context, save_articles, save_to_file as save_json_lines, split_articles_by_number,
 )
 from scripts.core.lawgokr_page import dump_error_artifacts, load_rendered_page
-from scripts.core.lawgokr_annex import annex_metadata, collect_annex_articles, stored_unrestored_annexes
+from scripts.core.lawgokr_annex import annex_metadata, collect_annex_articles, stored_total_articles, stored_unrestored_annexes
 from scripts.core.lawgokr_stable_id import fetch_record, stable_law_id as read_stable_law_id
-from scripts.core.run_report import LAWGOKR_API_ERROR, note_failed_document, note_former_unknown, note_reason
+from scripts.core.run_report import LAWGOKR_API_ERROR, note_annex, note_failed_document, note_former_unknown, note_reason
 
 logger = get_logger(__name__, scraper_type='law')
 
@@ -311,11 +312,14 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             logger.warning(f"법령ID API 조회 실패, title 기반 law_id로 대체: doc_id={base_doc_id}")
 
         # 1. 조별로 분리
-        try:
-            document_meta = law_document_meta(record)  # 이미 받은 응답을 쓴다(추가 호출 없음). 못 읽어도 저장은 계속한다.
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"문서 단위 정보 파싱 실패(건너뜀): doc_id={base_doc_id}: {e}")
-            document_meta = {}
+        # 이미 받은 응답을 쓴다(추가 호출 없음). 메타 칸을 못 읽는 것은 다시 받아도 같은 원자료 모양·해석 예외(C)라 문서를 실패로
+        # 두지 않고(날마다 재수집·PDF 재추출·PARTIAL 고착) 경고와 건수만 남긴다. 서식 목록의 단위·링크(A)만 실패로 남긴다.
+        document_meta, meta_found = read_document_meta(record)
+        for finding in meta_found:
+            if outcome(finding.reason) == "warn":
+                note_annex(finding.reason)
+                logger.warning(f"문서 단위 정보 경고({finding.reason}): {finding.detail} (doc_id={base_doc_id})")
+        meta_problems = details(meta_found)
 
         articles = split_articles_by_number(unified_doc["content"])
 
@@ -333,9 +337,8 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             "law", record, logger, doc_id=base_doc_id, title=unified_doc.get("title", ""),
             keep_pdf_tables=stored_unrestored_annexes(repo.collection, base_doc_id))
         articles = articles + annex_rows
-        form_problems = unreadable_form_parts(record)
-        if form_problems:  # 읽은 서식은 저장하되, 문서는 실패로 남겨 다음 실행이 다시 받는다
-            detail = f"서식 목록 읽기 실패: {'; '.join(form_problems)}"
+        if meta_problems:
+            detail = f"문서 단위 정보 읽기 실패: {'; '.join(meta_problems)}"
             logger.error(f"{detail} (doc_id={base_doc_id})")
             if not annex_failed:  # 별표 실패가 있으면 그쪽 원인을 남긴 채 둔다
                 note_reason(LAWGOKR_API_ERROR)
@@ -366,6 +369,7 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             source_url=unified_doc.get("metadata", {}).get("source_url"),
             annex_failed=annex_failed,
             logger=logger,
+            min_total=stored_total_articles(repo.collection, base_doc_id) if annex_failed else 0,
         )
         if action and former_titles == []:  # 옛 이름이 없다고 확인되면 같은 법령·같은 제목 행의 남은 값을 지운다(저장이 끝난 경우만)
             try:

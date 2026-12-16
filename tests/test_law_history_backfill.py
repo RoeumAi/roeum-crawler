@@ -1,5 +1,6 @@
 """법령 과거 시행본 → law 옛 판본 행(crawler#69): 계획 규칙·행 모양·사슬·미리 보기/저장(가짜 DB, 가짜 Open API)."""
 import json
+import copy
 import tempfile
 import unittest
 from argparse import Namespace
@@ -143,15 +144,14 @@ class BuildRowsTest(unittest.TestCase):
         rows, _ = lh.build_rows(record([]), self.version, now=NOW)
         self.assertEqual(rows, [])
 
-    def test_forms_on_first_row_and_unreadable_form_fails_the_version(self):
-        form = {"별표번호": "0001", "별표구분": "서식", "별표제목": "신청서"}
-        rows, _ = lh.build_rows(record(annexes=[form]), self.version, now=NOW)
-        self.assertEqual(rows[0]["metadata"]["forms"], [{"number": "1", "title": "신청서"}])
-        broken = record(annexes=[{**form, "별표서식PDF파일링크": 5}])
-        with self.assertRaisesRegex(ValueError, "서식 목록 읽기 실패"):
-            lh.build_rows(broken, self.version, now=NOW)
-        rows, _ = lh.build_rows(broken, self.version, now=NOW, doc_meta=False)
-        self.assertNotIn("forms", rows[0]["metadata"])
+    def test_broken_document_meta_keeps_rows(self):
+        from unittest.mock import patch
+        expected, _ = lh.build_rows(record(), self.version, now=NOW, doc_meta=False)
+        with patch("scripts.core.law_meta.law_document_meta", side_effect=ValueError("boom")), \
+             self.assertLogs(lh.logger, "WARNING"):
+            rows, stats = lh.build_rows(record(), self.version, now=NOW)
+        self.assertEqual(rows, expected)
+        self.assertEqual(stats["doc_meta_warned"], 1)
 
 
 class LinkChainTest(unittest.TestCase):
@@ -329,6 +329,259 @@ class RunTest(unittest.TestCase):
             calls = api.detail_calls
             self.run_it(FakeLaw(), api, cache_dir=tmp)
         self.assertEqual(api.detail_calls, calls)
+
+    def test_doc_meta_exception_is_a_counted_warning_not_a_failure(self):
+        """메타 해석 예외는 다시 받아도 같다(C): 경고·건수만 남기고 시행본을 넣는다."""
+        from unittest.mock import patch
+        lines = []
+        with patch("scripts.core.law_meta.law_document_meta", side_effect=ValueError("boom")), \
+             self.assertLogs(lh.logger, "WARNING"):
+            result = backfill.run(args(), FakeLaw(), out=lines.append, get=FakeApi())
+        total = result["total"]
+        self.assertGreater(total["doc_meta_warned"], 0)
+        self.assertEqual(total["failed"], 0)
+        self.assertTrue(any(f"문서 단위 칸 모양·해석 경고 {total['doc_meta_warned']}" in line for line in lines))
+
+    def test_doc_meta_exception_does_not_block_apply(self):
+        from unittest.mock import patch
+        law = FakeLaw()
+        before = len(law.docs)
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("scripts.core.law_meta.law_document_meta", side_effect=ValueError("boom")), \
+             self.assertLogs(lh.logger, "WARNING"):
+            backup = Path(tmp) / "backup.jsonl"
+            result = backfill.run(args(apply=True, backup=str(backup)), law, out=lambda line: None, get=FakeApi())
+        self.assertNotIn("aborted", result)
+        self.assertGreater(len(law.docs), before)
+
+    def test_law_without_history_rows_is_counted_not_failed(self):
+        """개정 이력이 없는 법령(목록에 이 법령 행은 있으나 넣을 연혁 시행본 0)은 B: 건수만 세고 --apply 를 막지 않는다."""
+        lines = []
+        api = FakeApi()
+        api.history = [row("103", "20200101", status="현행")]
+        result = backfill.run(args(), FakeLaw(), out=lines.append, get=api)
+        self.assertEqual((result["total"]["failed"], result["total"]["no_history"]), (0, 1))
+
+    def test_preview_exit_code_ignores_meta_warnings(self):
+        from unittest.mock import patch
+        total = {"failed": 0, "doc_meta_warned": 1}
+        with patch.object(backfill, "run", return_value={"total": total}):
+            self.assertEqual(backfill.main(["--no-db"]), 0)
+
+    def test_unreadable_response_parts_block_apply(self):
+        broken = record()
+        broken["법령"]["조문"]["조문단위"].append("깨짐")
+        self.assertEqual(lh.unreadable_version_parts(broken), ["조문·항·호·목 중 읽을 수 없는 원소 1개"])
+        self.assertEqual(lh.unreadable_version_parts(record()), [])
+        nested = {"법령": {"조문": {"조문단위": [{"항": [{"호": ["깨짐", {"목": "깨짐"}]}]}]}}}
+        self.assertEqual(lh.unreadable_version_parts(nested), ["조문·항·호·목 중 읽을 수 없는 원소 2개"])
+        law = FakeLaw()
+        before = len(law.docs)
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(lh, "version_unreadable", return_value=(["별표 칸을 읽을 수 없음"], 1)):
+            result, _ = self.run_it(law, apply=True, backup=str(Path(tmp) / "b.jsonl"))
+        self.assertTrue(result["aborted"])
+        self.assertEqual(len(law.docs), before)
+
+    def _stored_law(self, tmp, extra_rows: int):
+        """한 번 저장한 뒤 시행본마다 chunk_id 가 다른 행을 extra_rows 개씩 더 둔다(못 읽은 원소 쪽 행이 저장된 상황)."""
+        law = FakeLaw()
+        self.run_it(law, apply=True, backup=str(Path(tmp) / "first.jsonl"))
+        for doc_id in sorted({d["doc_id"] for d in law.docs}):
+            for i in range(extra_rows):
+                law.docs.append({"_id": f"extra-{doc_id}-{i}", "doc_id": doc_id, "chunk_id": f"extra:{doc_id}:{i}"})
+        return law
+
+    def test_unreadable_parts_warn_only_when_stored_rows_cover_unreadable_elements(self):
+        """저장 행이 (읽은 행 + 못 읽은 원소 수) 이상일 때만 경고. 읽은 행이 모두 저장돼 있다는 것만으로는 부족하다."""
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            covered = self._stored_law(tmp, extra_rows=1)
+            with patch.object(lh, "version_unreadable", return_value=(["별표 칸을 읽을 수 없음"], 1)):
+                result, lines = self.run_it(covered, apply=True, backup=str(Path(tmp) / "again.jsonl"))
+            self.assertEqual(result["total"]["failed"], 0)
+            self.assertNotIn("aborted", result)
+            self.assertIn("(넣을 행 없음)", "\n".join(lines))
+
+    def test_unreadable_parts_fail_when_the_unread_element_may_be_the_unsaved_row(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            law = self._stored_law(tmp, extra_rows=0)  # 읽은 행은 모두 저장돼 있지만 못 읽은 원소 1개의 행은 모른다
+            with patch.object(lh, "version_unreadable", return_value=(["별표 칸을 읽을 수 없음"], 1)):
+                result, lines = self.run_it(law, apply=True, backup=str(Path(tmp) / "again.jsonl"))
+        self.assertGreater(result["total"]["failed"], 0)
+        self.assertTrue(result["aborted"])
+        self.assertNotIn("(넣을 행 없음)", "\n".join(lines))
+
+    def test_version_without_body_breaks_the_chain_and_blocks_apply(self):
+        """V1·V2(본체 없음)·V3: V2 만 빠지면 사슬이 V1→V3 로 건너 이어져 영구히 틀리므로 미리 보기가 실패로 세고 --apply 는 넣지 않는다."""
+        class Api(FakeApi):
+            def __init__(self):
+                super().__init__()
+                self.history = [row("101", "20160101", promulgated="20151201", number="1"),
+                                row("102", "20180320", promulgated="20180320", number="2"),
+                                row("104", "20190101", promulgated="20181201", number="3"),
+                                row("103", "20200101", status="현행")]
+
+            def __call__(self, url, params=None, timeout=None):
+                response = super().__call__(url, params, timeout)
+                if params["target"] == "eflaw" and params.get("MST") == "102":
+                    response.payload = {"Law": {"x": 1}}
+                return response
+        result, lines = self.run_it(FakeLaw(), Api())
+        self.assertEqual((result["total"]["failed"], result["total"]["no_body"]), (1, 1))
+        law = FakeLaw()
+        before = len(law.docs)
+        with tempfile.TemporaryDirectory() as tmp:
+            result, _ = self.run_it(law, Api(), apply=True, backup=str(Path(tmp) / "b.jsonl"))
+        self.assertTrue(result["aborted"])
+        self.assertEqual((len(law.docs), law.inserted), (before, 0))
+
+    def test_stored_version_without_body_and_nothing_new_after_is_only_a_warning(self):
+        """이미 다 저장된 V2 가 이후 본체 없이 계속 와도 뒤에 넣을 새 행이 없으면 사슬은 그대로라 --apply 를 영구히 막지 않는다."""
+        class Api(FakeApi):
+            def __call__(self, url, params=None, timeout=None):
+                response = super().__call__(url, params, timeout)
+                if params["target"] == "eflaw" and params.get("MST") == "102":
+                    response.payload = {"Law": {"x": 1}}
+                return response
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            result, lines = self.run_it(law, Api(), apply=True, backup=str(Path(tmp) / "again.jsonl"))
+        self.assertEqual((result["total"]["failed"], result["total"]["no_body"]), (0, 1), lines)
+        self.assertNotIn("aborted", result)
+
+    def test_stored_no_body_version_with_built_version_between_does_not_block(self):
+        """V2(저장됨, 본체 없음)·V3(저장됨, 정상)·V4(새 행): V4 는 V3 에 이어지므로 사슬이 끊기지 않아 막지 않는다."""
+        class Api(FakeApi):
+            def __init__(self, with_v4):
+                super().__init__()
+                self.history = [row("101", "20160101", promulgated="20151201", number="1"),
+                                row("102", "20180320", promulgated="20180320", number="2"),
+                                row("104", "20190101", promulgated="20181201", number="3")]
+                if with_v4:
+                    self.history.append(row("105", "20200101", promulgated="20191201", number="4"))
+                self.history.append(row("103", "20210101", status="현행"))
+                self.no_body = with_v4
+
+            def __call__(self, url, params=None, timeout=None):
+                response = super().__call__(url, params, timeout)
+                if self.no_body and params["target"] == "eflaw" and params.get("MST") == "102":
+                    response.payload = {"Law": {"x": 1}}
+                return response
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            result, lines = self.run_it(law, Api(True), backup=None)
+        self.assertEqual((result["total"]["failed"], result["total"]["no_body"]), (0, 1), lines)
+
+    def test_stored_no_body_version_keeps_chain_from_its_stored_rows(self):
+        """V1·V2 저장 뒤 V2 가 본체 없이 오고 V3 가 새로 들어오면, V3 행은 V1 이 아니라 저장된 V2 행에 이어진다(실패 아님)."""
+        class Api(FakeApi):
+            def __init__(self, with_v3):
+                super().__init__()
+                self.history = [row("101", "20160101", promulgated="20151201", number="1"),
+                                row("102", "20180320", promulgated="20180320", number="2")]
+                if with_v3:
+                    self.history.append(row("104", "20190101", promulgated="20181201", number="3"))
+                self.history.append(row("103", "20210101", status="현행"))
+                self.no_body = with_v3
+
+            def __call__(self, url, params=None, timeout=None):
+                response = super().__call__(url, params, timeout)
+                if self.no_body and params["target"] == "eflaw" and params.get("MST") == "102":
+                    response.payload = {"Law": {"x": 1}}
+                return response
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            v2 = {d["article_number"]: d for d in law.docs if "102" in str(d["doc_id"])}
+            result, lines = self.run_it(law, Api(True), apply=True, backup=str(Path(tmp) / "again.jsonl"))
+        self.assertEqual(result["total"]["failed"], 0, lines)
+        v3 = [d for d in law.docs if "104" in str(d["doc_id"])]
+        self.assertTrue(v3)
+        self._v2_api = Api
+        for d in v3:
+            self.assertEqual(d["metadata"]["previous_version_id"], v2[d["article_number"]]["_id"])
+            self.assertEqual(d["metadata"]["version"], v2[d["article_number"]]["metadata"]["version"] + 1)
+
+    def test_stored_no_body_version_without_recoverable_chain_fails(self):
+        """저장된 V2 행에 정수 version 이 없으면 사슬 자리를 되살릴 수 없으므로 저장 안 된 시행본처럼 실패로 센다."""
+        self.test_stored_no_body_version_keeps_chain_from_its_stored_rows()
+        Api = self._v2_api
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+        for d in law.docs:
+            if "102" in str(d["doc_id"]):
+                d["metadata"]["version"] = None
+        result, lines = self.run_it(law, Api(True))
+        self.assertEqual(result["total"]["failed"], 1, lines)
+
+    def test_stored_no_body_chain_ignores_search_only_child_rows(self):
+        """저장된 V2 에 검색 전용 조각 행(version 없음)이 섞여 있어도 대표 행으로 사슬을 잇고 실패하지 않는다."""
+        self.test_stored_no_body_version_keeps_chain_from_its_stored_rows()
+        Api = self._v2_api
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+        parent = next(d for d in law.docs if "102" in str(d["doc_id"]))
+        child = copy.deepcopy(parent)
+        child["_id"] = "child-1"
+        child["chunk_id"] = f"{parent['chunk_id']}:part:0001"
+        child["metadata"]["search_only"] = True
+        child["metadata"].pop("version", None)
+        law.docs.append(child)
+        with tempfile.TemporaryDirectory() as tmp:
+            result, lines = self.run_it(law, Api(True), apply=True, backup=str(Path(tmp) / "again.jsonl"))
+        self.assertEqual(result["total"]["failed"], 0, lines)
+        v3 = next(d for d in law.docs if "104" in str(d["doc_id"]) and d["article_number"] == parent["article_number"])
+        self.assertEqual(v3["metadata"]["previous_version_id"], parent["_id"])
+
+    def test_unrecoverable_stored_no_body_with_nothing_new_after_is_only_a_warning(self):
+        """사슬 자리를 되살리지 못한 저장된 V2 라도 뒤에 넣을 새 행이 없으면 끊길 것이 없어 막지 않는다."""
+        self.test_stored_no_body_version_keeps_chain_from_its_stored_rows()
+        Api = self._v2_api
+
+        class NoNew(Api):
+            def __init__(self):
+                super().__init__(True)
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, NoNew(), backup=None)  # 미리 보기만: V2 본체 없음이라 첫 실행은 아무것도 안 넣음
+            self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            fuller = Api(True)
+            fuller.no_body = False
+            self.run_it(law, fuller, apply=True, backup=str(Path(tmp) / "second.jsonl"))
+        for d in law.docs:
+            if "102" in str(d["doc_id"]):
+                d["metadata"]["version"] = None
+        result, lines = self.run_it(law, NoNew())
+        self.assertEqual(result["total"]["failed"], 0, lines)
+
+    def test_broken_nested_node_in_fully_stored_version_is_only_a_warning(self):
+        """이미 다 저장된 시행본에서 항 하나가 비객체여도 행을 만들 원소가 아니므로 --apply 를 막지 않는다."""
+        article = {"조문번호": "1", "조문여부": "조문", "조문제목": "목적", "조문내용": "제1조(목적) 이 영은 목적을 정한다.", "항": ["깨짐"]}
+
+        class Api(FakeApi):
+            def __call__(self, url, params=None, timeout=None):
+                response = super().__call__(url, params, timeout)
+                if params["target"] == "eflaw" and "MST" in params:
+                    response.payload = record(articles=[article])
+                return response
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            result, lines = self.run_it(law, Api(), apply=True, backup=str(Path(tmp) / "again.jsonl"))
+        self.assertEqual(result["total"]["failed"], 0, lines)
+        self.assertNotIn("aborted", result)
+        self.assertIn("(넣을 행 없음)", "\n".join(lines))
+
+    def test_unresolved_name_is_a_failure(self):
+        result, _ = self.run_it(FakeLaw(), law=["최저임금법 시행령", "없는 법"])
+        self.assertEqual(result["total"]["failed"], 1)
 
     def test_failed_version_blocks_apply(self):
         class BrokenApi(FakeApi):

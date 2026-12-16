@@ -20,6 +20,7 @@ from typing import Dict, List, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.core import law_history as lh  # noqa: E402
+from scripts.core.failure_class import outcome  # noqa: E402
 from scripts.core.lawgokr_openapi import SERVICE_URL, OpenApiError, request_json, search  # noqa: E402
 from scripts.core.run_report import call_with_retry  # noqa: E402
 
@@ -35,7 +36,7 @@ EMBED_FIELDS_BYTES = 250   # embedding_hash·embed_recipe·embedding_updated_at�
 def resolve_laws(names: List[str], get=None, out=print) -> List[dict]:
     """이름 → 법령ID. 이름이 정확히 같은 현행 법령 하나만 인정한다."""
     laws = []
-    for name in names:
+    for name in names:  # 못 정한 이름은 run 이 실패로 센다
         rows = list(search("eflaw", {"query": name, "nw": "3", "org": lh.DEPT_CODE}, row_keys=("law",), get=get))
         law_id = lh.pick_law_id(rows, name)
         if not law_id:
@@ -57,9 +58,7 @@ def fetch_record(version: lh.Version, cache_dir: Optional[Path] = None, pause: f
     params = {"target": "eflaw", "MST": version.mst, "efYd": version.ef_ymd}
     record = call_with_retry(lambda: request_json(SERVICE_URL, params, get=get),
                              retry_if=lambda exc: not isinstance(exc, OpenApiError))
-    if not isinstance(record.get("법령"), dict):
-        raise OpenApiError(f"상세에 법령이 없음: MST={version.mst} efYd={version.ef_ymd}")
-    if path:
+    if path and isinstance(record.get("법령"), dict):  # 본체가 없는 응답(no_body, C)은 build_rows 가 건수로 센다. 캐시하지 않는다
         cache_dir.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
     if pause:
@@ -74,6 +73,23 @@ def fetch_record(version: lh.Version, cache_dir: Optional[Path] = None, pause: f
 def existing_rows(collection, version: lh.Version) -> Dict[str, object]:
     """이 시행본(doc_id)의 저장된 행 chunk_id → _id."""
     return {r["chunk_id"]: r["_id"] for r in collection.find({"doc_id": version.doc_id}, {"chunk_id": 1})}
+
+
+def stored_chain(collection, version: lh.Version) -> Optional[Dict[str, dict]]:
+    """이 시행본(doc_id)의 저장된 대표 행 조번호 → {_id, version} — 본체 없이 온 저장된 시행본의 사슬 자리를 저장 행에서 되살린다.
+
+    검색 전용 조각 행(`search_only`, 별표 `:part:` 등)은 사슬에 들지 않으므로 뺀다. 남은 행 중 조번호·정수 version 이 없거나 한 조번호에
+    대표 행이 둘 이상이면 어느 행에 이을지 정할 수 없으므로 None(호출처가 판단한다).
+    """
+    rows = list(collection.find({"doc_id": version.doc_id, "metadata.search_only": {"$ne": True}},
+                                {"article_number": 1, "metadata.version": 1}))
+    chain: Dict[str, dict] = {}
+    for r in rows:
+        key, number = r.get("article_number"), (r.get("metadata") or {}).get("version")
+        if not key or not isinstance(number, int) or key in chain:
+            return None
+        chain[key] = {"_id": r["_id"], "version": number}
+    return chain or None
 
 
 def overlap(collection, version: lh.Version) -> Optional[str]:
@@ -116,6 +132,13 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
     run_id = args.run_id
     previous: Dict[str, dict] = {}
     plan = {"law": law, "list_stats": list_stats, "versions": [], "failed": []}
+    if not list_stats["listed"]:  # 법령ID를 정했는데 연혁 목록이 0건: 응답 이상(history_list_empty, A)
+        if outcome("history_list_empty") == "fail":
+            plan["failed"].append("연혁 목록에 이 법령 행이 0건(응답 이상)")
+    elif not versions and not list_stats["unreadable_rows"]:  # 개정 이력이 없는 법령(no_history, B): 건수만 세고 --apply 를 막지 않는다
+        plan["no_history"] = True
+    if list_stats["unreadable_rows"] and outcome("history_row_unreadable") == "fail":
+        plan["failed"].append(f"연혁 목록에서 시행일·일련번호를 읽지 못한 행 {list_stats['unreadable_rows']}개")
     # 겹침을 먼저 모두 확인한다. 뒤 시행본이 다른 doc_id 로 이미 있으면 앞 시행본의 superseded_by 는 그 실제 doc_id 를 가리켜야 한다.
     overlaps: Dict[str, Optional[str]] = {}
     for version in versions:
@@ -125,6 +148,7 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
             overlaps[version.doc_id] = None
             plan["failed"].append(f"{version.doc_id}: {type(exc).__name__}: {exc}")
             out(f"  ⚠ {law['name']} {version.doc_id} 겹침 확인 실패: {type(exc).__name__}: {exc}")
+    unlinked: List[tuple] = []  # (순번, 설명) — 저장됐으나 본체 없이 와 사슬 자리를 되살리지 못한 시행본
     for i, version in enumerate(versions):
         item = {"version": version, "rows": [], "new_rows": [], "overlap": overlaps.get(version.doc_id), "stats": {}}
         nxt = versions[i + 1] if i + 1 < len(versions) else None
@@ -142,18 +166,51 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
             lh.link_chain(built, previous, have)
             item.update(rows=built, stats=stats, new_rows=[r for r in built if r["chunk_id"] not in have],
                         existing_rows=len(built) - len([r for r in built if r["chunk_id"] not in have]))
-            if not built:
+            if stats.get("unreadable"):
+                detail = f"{version.doc_id}: {'; '.join(stats['unreadable'])}"
+                # 못 읽은 원소도 저장돼 있을 수 있다. 저장 행이 (읽은 행 + 못 읽은 원소 수) 이상일 때만 이번 저장이 바꿀 것이
+                # 없다고 보고 경고로 둔다(읽은 행이 모두 저장돼 있어도 못 읽은 원소 쪽 행이 저장 안 된 것일 수 있다)
+                if item["new_rows"] or len(have) < len(built) + stats.get("unreadable_count", 0):
+                    plan["failed"].append(detail)
+                else:
+                    out(f"  ⚠ {law['name']} {detail} (넣을 행 없음)")
+            if stats.get("meta_unreadable") and (item["new_rows"] or len(have) < len(built)):
+                plan["failed"].append(f"{version.doc_id}: {'; '.join(stats['meta_unreadable'])}")
+            if stats.get("doc_meta_warned") and item["new_rows"]:
+                out(f"  ⚠ {law['name']} {version.doc_id} 문서 단위 칸 모양·해석 경고(C) — 읽은 칸만 넣는다(--skip-doc-meta 로 칸 없이도 가능)")
+            if stats.get("no_body"):
+                # 같은 응답 모양(no_body)이지만 연혁에서는 이 시행본만 빠지면 앞 판본의 superseded_by·effective_to 와 다음 판본의
+                # previous_version_id 가 빠진 판본을 건너 이어져 재실행해도 고쳐지지 않는다. 그래서 호출처 동작으로 계획 실패(A)로 센다.
+                # 단 이미 저장된 시행본이면 그 저장 행에서 조번호별 사슬 자리(_id·version)를 되살려 뒤 시행본이 그 행에 이어지게 한다 —
+                # 사슬이 끊기지 않으므로 경고만. 저장 안 된 시행본만 실패다.
+                detail = f"{version.doc_id}: 상세 응답에 법령 본체가 없음(no_body) — 이 시행본이 빠지면 판본 사슬이 끊긴다"
+                chain = stored_chain(collection, version) if have else None
+                if chain is not None:
+                    previous.update(chain)
+                    out(f"  ⚠ {law['name']} {version.doc_id}: 본체 없이 왔으나 저장된 행으로 사슬을 잇는다(no_body)")
+                elif not have:
+                    if outcome("history_version_no_body") == "fail":
+                        plan["failed"].append(detail)
+                    out(f"  ⚠ {law['name']} {detail}")
+                else:
+                    # 저장돼 있으나 사슬 자리를 되살리지 못함: 뒤 시행본에 새로 넣을 행이 있을 때만 그 행이 이 시행본을 건너뛰므로 실패(반복 뒤 판정)
+                    unlinked.append((i, detail))
+                    out(f"  ⚠ {law['name']} {detail} (저장 행으로 사슬 자리를 되살리지 못함)")
+            elif not built:
                 plan["failed"].append(f"{version.doc_id}: 조문 행이 없음")
         except Exception as exc:  # noqa: BLE001 - 한 시행본 실패는 기록하고 나머지를 본다
             plan["failed"].append(f"{version.doc_id}: {type(exc).__name__}: {exc}")
             out(f"  ⚠ {law['name']} {version.doc_id} 실패: {type(exc).__name__}: {exc}")
         plan["versions"].append(item)
+    for index, detail in unlinked:
+        if any(later["new_rows"] for later in plan["versions"][index + 1:]) and outcome("history_version_no_body") == "fail":
+            plan["failed"].append(detail)
     return plan
 
 
 def summarize(plans: List[dict], out=print) -> dict:
     total = {"versions": 0, "overlap": 0, "rows": 0, "new_rows": 0, "existing_rows": 0, "annex_rows": 0, "bytes": 0,
-             "failed": 0, "same_day_superseded": 0}
+             "failed": 0, "same_day_superseded": 0, "doc_meta_warned": 0, "annex_without_text": 0, "no_history": 0, "no_body": 0}
     out(f"{'법령':<32}{'시행본':>6}{'겹침':>5}{'제외':>5}{'행':>7}{'별표':>5}{'크기(MB)':>9}{'벡터 포함(MB)':>14}")
     for plan in plans:
         items = plan["versions"]
@@ -173,13 +230,19 @@ def summarize(plans: List[dict], out=print) -> dict:
         total["new_rows"] += sum(len(i["new_rows"]) for i in built)
         total["existing_rows"] += sum(i.get("existing_rows", 0) for i in built)
         total["annex_rows"] += annex
+        # 넣을 행이 있는 시행본만 센다. 행이 모두 있는 시행본은 이번 저장이 바꿀 것이 없다
+        total["doc_meta_warned"] += sum(i["stats"].get("doc_meta_warned", 0) for i in built if i["new_rows"])
+        total["no_history"] += int(bool(plan.get("no_history")))
+        total["no_body"] += sum(i["stats"].get("no_body", 0) for i in items)
+        total["annex_without_text"] += sum(i["stats"].get("annex_without_text", 0) for i in built)
         total["bytes"] += size
         total["failed"] += len(plan["failed"])
     with_vec = total["bytes"] + total["rows"] * (EMBEDDING_FLOAT_BYTES + EMBED_FIELDS_BYTES)
     out(f"{'합계':<32}{total['versions']:>6}{total['overlap']:>5}{total['same_day_superseded']:>5}{total['rows']:>7}"
         f"{total['annex_rows']:>5}{total['bytes'] / 1e6:>9.1f}{with_vec / 1e6:>14.1f}")
     out(f"새로 넣을 행 {total['new_rows']:,} · 이미 있는 행 {total['existing_rows']:,} · 겹쳐 건너뛸 시행본 {total['overlap']} · "
-        f"같은 시행일 먼저 공포본 제외 {total['same_day_superseded']} · 실패 {total['failed']}")
+        f"같은 시행일 먼저 공포본 제외 {total['same_day_superseded']} · 실패 {total['failed']} · "
+        f"문서 단위 칸 모양·해석 경고 {total['doc_meta_warned']} · 개정 이력 없는 법령 {total['no_history']} · 본체 없는 시행본 {total['no_body']} · 글이 없어 넣지 않는 별표(파일만) {total['annex_without_text']}")
     out(f"벡터 포함 크기: 행마다 임베딩 1024칸({EMBEDDING_FLOAT_BYTES:,}바이트)+부가 칸 {EMBED_FIELDS_BYTES}바이트를 더한 값. "
         "인덱스·Atlas 벡터 검색 인덱스는 제외")
     total["with_vector_bytes"] = with_vec
@@ -240,6 +303,10 @@ def run(args, collection, out=print, get=None) -> dict:
     out(f"대상 법령 {len(laws)}/{len(names)}건, {args.since_year}년 이후 시행본(연혁)")
     plans = [plan_law(law, args, collection, get=get, out=out) for law in laws]
     total = summarize(plans, out)
+    unresolved = len(names) - len(laws)
+    if unresolved and outcome("law_id_unresolved") == "fail":
+        total["failed"] += unresolved
+        out(f"  실패 법령ID를 정하지 못한 이름 {unresolved}개")
     print_chain_samples(plans, args.samples, out)
     for plan in plans:
         for message in plan["failed"]:
@@ -290,7 +357,8 @@ def main(argv=None) -> int:
         from scripts.core.database.mongo_client import get_mongo_db
         collection = get_mongo_db()["law"]
     result = run(args, collection)
-    failed = result["total"]["failed"] or result.get("done", {}).get("failed_versions")
+    failed = (result["total"]["failed"] or result.get("aborted")
+              or result.get("done", {}).get("failed_versions"))
     return 1 if failed else 0
 
 

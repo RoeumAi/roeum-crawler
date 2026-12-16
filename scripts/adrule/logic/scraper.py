@@ -21,7 +21,8 @@ from scripts.core.identifiers import article_chunk_id, normalize_article_number
 from scripts.adrule.logic.attachment_body import POINTER, attachment_need, notice_files, stated_period
 from scripts.core.annex_units import is_unlisted_annex_number, stored_body
 from scripts.core.lawgokr_annex import (
-    adrule_annexes, annex_metadata, collect_annex_articles, download_and_extract, stored_unrestored_annexes,
+    adrule_annexes, annex_metadata, attachment_field_unreadable, collect_annex_articles, download_and_extract, stored_total_articles,
+    stored_unrestored_annexes,
 )
 from scripts.core.run_report import note_annex
 from scripts.core.lawgokr_document_saver import (  # noqa: F401 - split_articles_by_number 는 기존 import 경로 유지
@@ -228,6 +229,9 @@ async def parse_law_html(page: 'Page', doc_id: str, doc_title: str, url: str, ou
             # 시행일이 같아 다시 읽지 않으므로 실패로 돌려 다음 실행에서 다시 시도한다.
             raise ValueError("상세 API 조회 실패 — 본문이 첨부에 있는지 확인하지 못함")
         need = attachment_need(lawgokr_record)
+        if need and attachment_field_unreadable(lawgokr_record):
+            # 첨부 목록을 못 읽어 원문을 고를 수 없다. 화면 글(표가 빠진 글)을 성공으로 저장하지 않고 문서 실패로 남긴다
+            raise ValueError("본문이 첨부에 있는데 첨부파일 칸을 읽을 수 없음(attachment_body_missing)")
         if need == POINTER or (need and notice_files(lawgokr_record)):
             logger.info("유형 4: 화면 본문이 표 그림·첨부 안내뿐 — 첨부 원문 파싱")
             return await _parse_attachment_body(lawgokr_record, doc_id, url, doc_title, output_name, debug)
@@ -403,7 +407,8 @@ def save_to_mongodb(chunks: list, doc_title: str, doc_id: str, url: str, dept_co
 
         # 변경 감지 포함 upsert (law.py와 동일한 버전관리 경로)
         action = save_articles(repo, articles, build_doc=build_doc, log_action=log_action,
-                               source_url=url, annex_failed=annex_failed, logger=logger)
+                               source_url=url, annex_failed=annex_failed, logger=logger,
+                               min_total=stored_total_articles(repo.collection, doc_id) if annex_failed else 0)
         if action and target.replace_rows:
             written_chunk_ids += _skipped_form_rows(repo, doc_id, adrule_annexes(lawgokr_record, body), annex_rows)
             retired = repo.retire_rows_outside(doc_id, written_chunk_ids)

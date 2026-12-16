@@ -42,9 +42,9 @@ from urllib.parse import parse_qs, urlparse
 
 from scripts.core.annex_search_chunks import search_documents
 from scripts.core.identifiers import article_chunk_id
-from scripts.core.annex_units import annex_number, is_unlisted_annex_number, stored_body
+from scripts.core.annex_units import annex_number, is_annex_kind, is_unlisted_annex_number, stored_body
 from scripts.core.lawgokr_annex import (
-    adrule_annexes, annex_articles, annex_metadata, law_annexes, record_reference_text,
+    adrule_annexes, annex_articles, annex_metadata, law_annexes, record_reference_text, assess_record, note_warnings,
 )
 from scripts.core.lawgokr_openapi import ORG_CODES, PAGE_SIZE, search
 from scripts.core.lawgokr_stable_id import fetch_record
@@ -109,13 +109,20 @@ LIST_SEQ_FIELDS = ("관련법령일련번호", "관련행정규칙일련번호")
 def listed_annexes(rows) -> dict[str, Counter]:
     """별표 목록 API 행 → {문서 번호: 번호별 개수}. 서식·별지는 빼고, 번호는 저장 행과 같은 모양으로 바꾼다."""
     result: dict[str, Counter] = {}
+    bare = 0
     for row in rows:
-        if (row.get("별표종류") or "별표") != "별표":
+        if not is_annex_kind(row.get("별표종류")):
             continue
-        for seq_field in LIST_SEQ_FIELDS:
-            seq = str(row.get(seq_field) or "")
-            if seq:
-                result.setdefault(seq, Counter())[f"별표{list_row_number(row)}"] += 1
+        seqs = [seq for seq_field in LIST_SEQ_FIELDS if (seq := str(row.get(seq_field) or ""))]
+        if not seqs:  # 어느 문서인지 알 수 없어 다시 시도할 대상이 없다. 세고 진행한다
+            bare += 1
+            logger.warning(f"별표 목록 행에 문서 번호가 없음: {row.get('별표명') or ''}")
+        for seq in seqs:
+            result.setdefault(seq, Counter())[f"별표{list_row_number(row)}"] += 1
+    if bare and not result:  # 모든 행이 그러면 응답 모양이 바뀐 것이다. 목록 실패로 올린다
+        raise RuntimeError(f"별표 목록 {bare}행 모두 문서 번호가 없음")  # 목록 실패 하나로 남기므로 행 건수는 세지 않는다
+    for _ in range(bare):
+        note_annex("list_row_unreadable")
     return result
 
 
@@ -286,6 +293,8 @@ class RepairResult:
     filled: list = field(default_factory=list)     # 채운 별표 번호
     failures: list = field(default_factory=list)   # (원인, 상세)
     unmatched: bool = False                        # 상세 응답에는 빠진 별표가 없다(경고, 실패 아님)
+    idle: bool = False                             # 채울 별표가 없었다(번호 불일치인지는 unmatched 가 가른다)
+    warned: list = field(default_factory=list)     # 응답 모양 경고(C)의 사유 코드(번호 불일치와 다르다: 건수는 사유 코드 이름)
     deferred: list = field(default_factory=list)   # 시간이 없어 시작하지 않은 별표 번호
     rejected: list = field(default_factory=list)   # 파일 글로 보니 자료가 아니라 넣지 않은 별지 번호
     sync_error: str = ""                           # 넣은 뒤 total_articles 맞추기 실패(넣은 별표는 남는다)
@@ -311,9 +320,17 @@ def repair_document(repo, kind: Kind, document: StoredDocument, record: Optional
     if record is None:
         result.failures.append((LAWGOKR_API_ERROR, "별표 목록 조회 실패(상세 API)"))
         return result
+    assessment = assess_record(kind.collection, record, body=body, attachments=attachments)
+    if assessment.failures:  # 단위가 하나라도 빠지면 같은 번호의 순번(-2, -3)이 밀려 다른 별표를 넣을 수 있다
+        result.failures.extend((LAWGOKR_API_ERROR, detail) for detail in assessment.failures)
+        return result
+    note_warnings(assessment, logger, document.doc_id)
+    result.warned = [finding.reason for finding in assessment.warnings]
     absent = absent_annexes(kind.annexes(record, body, attachments=attachments), document.annex_numbers)
     if not absent:
-        result.unmatched = True
+        # 본체가 없는 응답처럼 읽을 별표가 없는 것은 번호가 어긋난 것이 아니다(경고로 이미 셌다)
+        result.idle = True
+        result.unmatched = "no_body" not in result.warned
         return result
     reference = record_reference_text(record)
     last_index = last_article_index(document.rows)
@@ -450,9 +467,13 @@ def find_gaps(kind: Kind, documents: list, upcoming_ids: set, listed: Optional[d
                 note_annex("unlisted")
                 continue
         checked += 1
-        if count:
+        # 이미 받은 상세에 읽지 못한 부분이 있으면 빠진 것이 안 보여도 채우기 단계로 넘겨 실패로 남긴다
+        assessment = assess_record(kind.collection, record, body="", attachments=False) if record is not None else None
+        if count or (assessment and assessment.failures):
             numbering_only = record is None and sum(not is_unlisted_annex_number(n) for n in document.annex_numbers) >= sum(listed[seq].values())
             gaps.append(Gap(document, count, record, numbering_only))
+        elif assessment:
+            note_warnings(assessment, logger, document.doc_id)  # 채우기 단계가 없는 문서의 경고(C)는 여기서 센다
     return gaps, checked, unreadable
 
 
@@ -586,6 +607,8 @@ def fill_phase(repo, kind: Kind, gaps: list, titles: dict, fetch: Callable, extr
             out.unmatched += 1
             note_annex("unmatched")
             logger.warning(f"별표 번호 불일치: {document.doc_id} — 목록에는 있으나 상세 응답에는 빠진 별표가 없음")
+            continue
+        if result.idle:  # 읽을 별표가 없는 응답(경고로 셌다): 채우기를 시도한 문서도 번호 불일치도 아니다
             continue
         out.attempted += 1
         out.missing_documents += 1

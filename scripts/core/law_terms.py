@@ -38,7 +38,9 @@ _LAW_REF_RE = re.compile(r"「([^」]+)」\s*((?:제\s*\d+\s*조(?:의\s*\d+)?(?
                          r"(?:\s*[가-하]\s*목)?)?)")
 _DELEGATE_RE = re.compile(
     r"^「(?P<law>[^」]+)」\s*(?P<art>제\s*\d+\s*조(?:의\s*\d+)?(?:\s*제\s*\d+\s*항)?(?:\s*제\s*\d+\s*호(?:의\s*\d+)?)?(?:\s*[가-하]\s*목)?)?"
-    r"\s*(?:에\s*따른|에서\s*정의한|에서\s*정하는|에서\s*말하는)\s*.+?(?:을|를)\s*(?:말한다|뜻한다)\.?$", re.S)
+    r"\s*(?:에\s*따른|에서\s*정의한|에서\s*정하는|에서\s*말하는)\s*(?P<what>.+?)(?:을|를)\s*(?:말한다|뜻한다)\.?$", re.S)
+# 인용 용어 하나(명사구)가 아니라 범위를 좁히는 절이 붙은 꼴(`… 근로자 중 55세 이상인 사람`)은 위임이 아니다
+_NOT_PLAIN_TERM_RE = re.compile(r"[,，、]|(?:^|\s)중(?:\s|$)|가운데|(?:으)?로서")
 _PARA_LIST_HEAD_RE = re.compile(r"용어|뜻은|정의는")
 
 
@@ -146,9 +148,14 @@ def _references(text: str) -> Tuple[Reference, ...]:
     return tuple(refs)
 
 
-def _delegate(body: str) -> Optional[Reference]:
+def _delegate(body: str, terms: Tuple[str, ...] = ()) -> Optional[Reference]:
     m = _DELEGATE_RE.match(body.strip())
     if not m:
+        return None
+    what = m.group("what").strip()
+    # 같이 정의한 용어를 그대로 나열한 꼴(`"근로자", "사용자" 및 "임금"란 …에 따른 근로자, 사용자 및 임금`)은 범위를 좁히지 않는다
+    listed = [x.strip() for x in re.split(r"\s*(?:,|및|또는)\s*", what) if x.strip()]
+    if not (len(terms) > 1 and set(listed) == set(terms)) and _NOT_PLAIN_TERM_RE.search(what):
         return None
     return Reference(m.group("law").strip(), re.sub(r"\s+", "", m.group("art") or ""))
 
@@ -186,7 +193,7 @@ def _definition_from(node: _Node, *, article_no: int, para, item, mok, law_name:
     if not body:
         return []
     children = tuple(_flatten(node))
-    delegates = _delegate(body) if not children else None
+    delegates = _delegate(body, terms) if not children else None
     refs = _references(" ".join([body, *children]))
     para_number = _label_number(para.label) if para is not None else None
     location = _location(article_no, para, item, mok)

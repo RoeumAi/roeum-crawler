@@ -23,6 +23,9 @@ if project_root not in sys.path:
 
 from scripts.core.law_history import CORE_LAW_NAMES, parse_articles  # noqa: E402
 from scripts.core.law_terms import Result, extract_definitions  # noqa: E402
+from scripts.core.relations.keys import normalize_name  # noqa: E402
+from scripts.core.relations.name_resolver import strip_abbreviation  # noqa: E402
+from scripts.core.relations.sync import CURRENT_FILTER  # noqa: E402
 
 CSV_COLUMNS = ["law_name", "law_id", "term", "location", "group_terms", "delegates_to", "references", "definition"]
 
@@ -32,18 +35,20 @@ def _ref_text(ref) -> str:
 
 
 def rows_from_db(db, names: Iterable[str]) -> Dict[str, dict]:
-    """법령 이름 → {law_id, content, article_title}. 현행(켜짐·옛 판본 아님) 제2조 행 중 시행일이 가장 늦은 것."""
+    """법령 이름 → {law_id, content, article_title}. 현행(`CURRENT_FILTER` 한 출처: 켜짐·시행 예정 아님·검색 전용 아님,
+    옛 판본 아님) 제2조 행 중 시행일이 가장 늦은 것. 저장 제목의 `( 약칭: … )` 꼬리와 띄어쓰기·가운뎃점 차이는 이름 비교 함수로 맞춘다."""
+    wanted = {normalize_name(n): n for n in names}
     out: Dict[str, dict] = {}
-    for row in db["law"].find({"title": {"$in": list(names)}, "article_number": "2",
-                               "metadata.is_active": True, "metadata.history": {"$ne": True}},
-                              {"title": 1, "content": 1, "article_title": 1, "metadata.law_id": 1, "metadata.effective": 1}):
+    query = {**CURRENT_FILTER, "metadata.history": {"$ne": True}, "article_number": "2"}
+    for row in db["law"].find(query, {"title": 1, "content": 1, "article_title": 1, "metadata.law_id": 1, "metadata.effective": 1}):
         meta = row.get("metadata") or {}
-        title = row["title"]
+        title = wanted.get(normalize_name(strip_abbreviation(row.get("title") or "")))
+        if title is None:
+            continue
         if title not in out or str(meta.get("effective") or "") > out[title]["effective"]:
             out[title] = {"law_id": str(meta.get("law_id") or ""), "content": row.get("content") or "",
                           "article_title": row.get("article_title") or "", "effective": str(meta.get("effective") or "")}
     return out
-
 
 def rows_from_api(names: Iterable[str], sleep: Callable = time.sleep) -> Dict[str, dict]:
     from scripts.core.lawgokr_openapi import SEARCH_URL, SERVICE_URL, request_json
@@ -128,7 +133,9 @@ def main(argv=None) -> int:
     stat["csv_rows"] = write_csv(args.csv, summary)
     print("\n" + json.dumps(stat, ensure_ascii=False, indent=1))
     print(f"용어 목록: {args.csv} (쓰기 없음 — 저장은 2단계)")
-    return 1 if stat["unread"] else 0
+    if stat["laws_missing"]:
+        print(f"현행 제2조 행을 못 찾은 법령 {stat['laws_missing']}건 — 종료 코드 1")
+    return 1 if stat["unread"] or stat["laws_missing"] else 0
 
 
 if __name__ == "__main__":

@@ -124,19 +124,74 @@ def test_tool_summary_and_csv(tmp_path):
     assert path.read_text(encoding="utf-8-sig").splitlines()[0].startswith("law_name,law_id,term")
 
 
+def _matches(row, query):
+    """시험용 최소 질의 판정: 점 경로 값 비교, `{"$ne": x}`, 그 외는 같음."""
+    for key, want in query.items():
+        value = row
+        for part in key.split("."):
+            value = value.get(part) if isinstance(value, dict) else None
+        if isinstance(want, dict) and "$ne" in want:
+            if value == want["$ne"]:
+                return False
+        elif value != want:
+            return False
+    return True
+
+
 class _Collection:
     def __init__(self, rows):
         self.rows, self.query = rows, None
 
     def find(self, query, projection=None):
         self.query = query
-        return iter(self.rows)
+        return iter([r for r in self.rows if _matches(r, query)])
+
+
+def _row(title, content, effective, **meta):
+    base = {"is_active": True, "law_id": "001872", "effective": effective}
+    return {"title": title, "content": content, "article_title": "제2조(정의)", "article_number": "2", "metadata": {**base, **meta}}
 
 
 def test_rows_from_db_reads_only_and_takes_latest_effective():
-    rows = [{"title": "근로기준법", "content": "old", "article_title": "제2조(정의)", "metadata": {"law_id": "001872", "effective": "2025-01-01"}},
-            {"title": "근로기준법", "content": "new", "article_title": "제2조(정의)", "metadata": {"law_id": "001872", "effective": "2026-01-01"}}]
-    collection = _Collection(rows)
+    collection = _Collection([_row("근로기준법", "old", "2025-01-01"), _row("근로기준법", "new", "2026-01-01")])
     out = tool.rows_from_db({"law": collection}, ["근로기준법"])
     assert out["근로기준법"]["content"] == "new"
     assert collection.query["metadata.is_active"] is True and collection.query["metadata.history"] == {"$ne": True}
+
+
+def test_rows_from_db_skips_upcoming_search_only_and_history_rows():
+    collection = _Collection([
+        _row("근로기준법", "current", "2025-01-01"),
+        _row("근로기준법", "upcoming", "2027-01-01", is_upcoming=True),
+        _row("근로기준법", "search", "2028-01-01", search_only=True),
+        _row("근로기준법", "past", "2029-01-01", history=True),
+    ])
+    assert tool.rows_from_db({"law": collection}, ["근로기준법"])["근로기준법"]["content"] == "current"
+    assert collection.query["metadata.is_upcoming"] == {"$ne": True} and collection.query["metadata.search_only"] == {"$ne": True}
+
+
+def test_rows_from_db_matches_title_with_abbreviation_suffix():
+    collection = _Collection([_row("남녀고용평등과 일·가정 양립 지원에 관한 법률 ( 약칭: 남녀고용평등법 )", "x", "2026-01-01")])
+    out = tool.rows_from_db({"law": collection}, ["남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률"])
+    assert out["남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률"]["content"] == "x"
+
+
+def test_main_exits_nonzero_when_a_law_is_missing(tmp_path, monkeypatch):
+    rows = {"근로기준법": {"law_id": "1", "content": FIXTURE["근로기준법"]["content"], "article_title": "제2조(정의)", "effective": ""}}
+    monkeypatch.setattr(tool, "rows_from_db", lambda db, names: rows)
+    import scripts.core.database.mongo_client as mc
+    monkeypatch.setattr(mc, "get_mongo_db", lambda: object())
+    csv_path = str(tmp_path / "t.csv")
+    assert tool.main(["--law", "근로기준법", "--law", "없는 법", "--csv", csv_path]) == 1
+    assert tool.main(["--law", "근로기준법", "--csv", csv_path]) == 0
+
+
+def test_delegation_only_for_a_single_quoted_term():
+    plain = extract_definitions("제2조(정의)\n① 이 법에서 사용하는 용어의 뜻은 다음과 같다.\n1. \"근로자\"란 「근로기준법」 제2조제1항제1호에 따른 근로자를 말한다.")
+    assert plain.definitions[0].delegates_to == Reference("근로기준법", "제2조제1항제1호")
+    narrowed = extract_definitions("제2조(정의)\n① 이 법에서 사용하는 용어의 뜻은 다음과 같다.\n1. \"고령자\"란 「근로기준법」 제2조제1항제1호에 따른 근로자 중 55세 이상인 사람을 말한다.")
+    d = narrowed.definitions[0]
+    assert d.delegates_to is None and d.references == (Reference("근로기준법", "제2조제1항제1호"),)
+    for body in ("에 따른 근로자로서 55세 이상인 사람", "에 따른 갑, 을", "에 따른 근로자 가운데 일부"):
+        r = extract_definitions(f"제2조(정의)\n① 이 법에서 사용하는 용어의 뜻은 다음과 같다.\n1. \"갑\"이란 「근로기준법」 제2조{body}을 말한다.")
+        assert r.definitions[0].delegates_to is None

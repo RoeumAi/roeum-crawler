@@ -50,6 +50,13 @@ def rows_from_db(db, names: Iterable[str]) -> Dict[str, dict]:
                           "article_title": row.get("article_title") or "", "effective": str(meta.get("effective") or "")}
     return out
 
+def present_laws(db, names: Iterable[str]) -> set:
+    """현행 조문 행이 하나라도 있는 법령 이름 — 제2조만 없는 법령(삭제 등)과 법령 자체가 없는 경우를 가른다."""
+    wanted = {normalize_name(n): n for n in names}
+    titles = db["law"].distinct("title", {**CURRENT_FILTER, "metadata.history": {"$ne": True}})
+    return {wanted[k] for k in (normalize_name(strip_abbreviation(t or "")) for t in titles) if k in wanted}
+
+
 def rows_from_api(names: Iterable[str], sleep: Callable = time.sleep) -> Dict[str, dict]:
     from scripts.core.lawgokr_openapi import SEARCH_URL, SERVICE_URL, request_json
     out: Dict[str, dict] = {}
@@ -93,13 +100,18 @@ def write_csv(path: str, summary: List[tuple]) -> int:
     return count
 
 
-def report(summary: List[tuple], out=print) -> dict:
-    stat = {"laws": len(summary), "laws_missing": 0, "laws_without_definition_article": 0, "definitions": 0,
-            "delegating": 0, "unread": 0, "deleted_items": 0}
+def report(summary: List[tuple], out=print, present: Optional[set] = None) -> dict:
+    """`present`(현행 행이 있는 법령)가 주어지면 제2조만 없는 법령은 실패가 아니라 경고로 센다(최저임금법 시행령처럼 제2조 삭제)."""
+    stat = {"laws": len(summary), "laws_missing": 0, "laws_without_article_2": 0, "laws_without_definition_article": 0,
+            "definitions": 0, "delegating": 0, "unread": 0, "deleted_items": 0}
     for name, row, result in summary:
         if result is None:
-            stat["laws_missing"] += 1
-            out(f"  {name}: 현행 제2조 행 없음(제2조가 없거나 삭제)")
+            if present is not None and name in present:
+                stat["laws_without_article_2"] += 1
+                out(f"  {name}: 현행 행은 있으나 제2조 없음(삭제 등) — 건너뜀")
+            else:
+                stat["laws_missing"] += 1
+                out(f"  {name}: 현행 행 없음(법령을 못 찾음)")
             continue
         n = len(result.definitions)
         stat["definitions"] += n
@@ -123,18 +135,21 @@ def main(argv=None) -> int:
     parser.add_argument("--csv", default="law-term-definitions.csv", help="용어 목록 CSV 경로")
     args = parser.parse_args(argv)
     names = tuple(args.law) or CORE_LAW_NAMES
+    present = None
     if args.source == "api":
         rows = rows_from_api(names)
     else:
         from scripts.core.database.mongo_client import get_mongo_db
-        rows = rows_from_db(get_mongo_db(), names)
+        db = get_mongo_db()
+        rows = rows_from_db(db, names)
+        present = present_laws(db, names)
     summary = summarize(rows, names)
-    stat = report(summary)
+    stat = report(summary, present=present)
     stat["csv_rows"] = write_csv(args.csv, summary)
     print("\n" + json.dumps(stat, ensure_ascii=False, indent=1))
     print(f"용어 목록: {args.csv} (쓰기 없음 — 저장은 2단계)")
     if stat["laws_missing"]:
-        print(f"현행 제2조 행을 못 찾은 법령 {stat['laws_missing']}건 — 종료 코드 1")
+        print(f"현행 행을 못 찾은 법령 {stat['laws_missing']}건 — 종료 코드 1")
     return 1 if stat["unread"] or stat["laws_missing"] else 0
 
 

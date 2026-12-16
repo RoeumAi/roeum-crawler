@@ -180,11 +180,13 @@ def test_rows_from_db_matches_title_with_abbreviation_suffix():
 def test_main_exits_nonzero_when_a_law_is_missing(tmp_path, monkeypatch):
     rows = {"근로기준법": {"law_id": "1", "content": FIXTURE["근로기준법"]["content"], "article_title": "제2조(정의)", "effective": ""}}
     monkeypatch.setattr(tool, "rows_from_db", lambda db, names: rows)
+    monkeypatch.setattr(tool, "present_laws", lambda db, names: {"근로기준법", "제2조 삭제법"})
     import scripts.core.database.mongo_client as mc
     monkeypatch.setattr(mc, "get_mongo_db", lambda: object())
     csv_path = str(tmp_path / "t.csv")
     assert tool.main(["--law", "근로기준법", "--law", "없는 법", "--csv", csv_path]) == 1
     assert tool.main(["--law", "근로기준법", "--csv", csv_path]) == 0
+    assert tool.main(["--law", "근로기준법", "--law", "제2조 삭제법", "--csv", csv_path]) == 0  # 현행 행은 있고 제2조만 없음
 
 
 def test_delegation_only_for_a_single_quoted_term():
@@ -255,3 +257,10 @@ def test_effective_date_note_line_with_trailing_article_is_dropped():
     defs = {d.term: d for d in extract_definitions(content, law_name="시험법").definitions}
     assert defs["근로자"].definition.endswith("말한다.")
     assert defs["근로자"].delegates_to is not None
+
+
+def test_law_present_without_article_2_is_a_warning_not_failure():
+    from scripts.migrations import law_term_definitions as tool
+    stat = tool.report([("최저임금법 시행령", None, None), ("없는법", None, None)], out=lambda *_: None,
+                       present={"최저임금법 시행령"})
+    assert (stat["laws_without_article_2"], stat["laws_missing"]) == (1, 1)

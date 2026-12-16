@@ -13,12 +13,13 @@ from scripts.core.relations import citation_text as ct
 from scripts.core.relations import decision_citation as dc
 
 # 변경 선언 문장의 끝. "제1심판결을 …변경하기로 하여"(하급심 주문)·"…방식으로 변경하기로 결의"는 "한다" 로 끝나지 않아 걸러진다.
-_DECLARE = re.compile(r"변경하기로\s*한다|변경한다|변경함이?\s*(?:상당|타당)하다")
+_DECLARE = re.compile(r"(?:변경|폐기)하기로\s*한다|변경한다|폐기한다|변경함이?\s*(?:상당|타당)하다")
 _SENTENCE_START = re.compile(r"(?<=[가-힣]다)\.\s+|(?<=\))\.\s+")  # '…판결 참조). ' 도 문장 끝
 # '변경한다' 만으로는 주문·하급심의 "…부분을 다음과 같이 변경한다"와 구별되지 않아, 앞에 대법원 판결 언급이 있는 문장만 선언으로 본다.
-_PLAIN_CHANGE = re.compile(r"변경한다")
+_PLAIN_CHANGE = re.compile(r"변경한다|폐기한다")
 _PRECEDENT_MENTION = re.compile(r"당원|대법원|\d{2,4}\s*[가-힣]{1,3}\s*\d{1,7}\s*(?:전원합의체\s*)?판결")
-_ORDER_FORM = re.compile(r"다음과\s*같이|제1심|원심|원고|피고|항소|상고")
+# 파기자판 주문 꼴("원심판결 중 … 부분을 다음과 같이 변경한다")만 제외. 사건번호+판결이 든 문장은 당사자 단어가 있어도 둔다.
+_ORDER_FORM = re.compile(r"(?:원심|제1심)\s*판결\s*중.*부분을\s*다음과\s*같이\s*변경한다")
 _PARTIAL = re.compile(r"\s중\s|부분")
 _CSV_COLUMNS = ["decider_key", "decider_doc_id", "decider_decided_at", "target_key", "scope", "status", "reviewer",
                 "reviewed_at", "note", "sentence"]
@@ -88,7 +89,7 @@ def confirmed_targets(csv_text: str) -> Dict[str, List[str]]:
 def collect(database, limit: Optional[int] = None) -> List[dict]:
     """`case` 의 대법원 전원합의체 판결에서 후보를 모은다(읽기만)."""
     collection = database["case"]
-    flt = {"content": {"$regex": "변경하기로|변경한다"}, "sub_title": {"$regex": "전원합의체"},
+    flt = {"content": {"$regex": "변경하기로|변경한다|폐기하기로|폐기한다"}, "sub_title": {"$regex": "전원합의체"},
            "metadata.is_active": {"$ne": False}}
     grouped: Dict[object, dict] = {}
     for row in collection.find(flt, {"doc_id": 1, "doc_type": 1, "content": 1, "sub_title": 1}):

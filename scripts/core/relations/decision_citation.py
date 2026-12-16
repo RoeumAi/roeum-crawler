@@ -42,6 +42,7 @@ _CASE_CODES = frozenset(_BASE + _COMPOUND + ["재" + c for c in _BASE + _COMPOUN
 # 법원 이름 끝과 사건번호 사이에 올 수 있는 글(선고일·"선고"·판결 종류·앞서 적힌 같은 목록의 번호).
 _GAP = re.compile(r"^[\s\d.,ㆍ·\-~()（）\[\]년월일선고자판결결정전원합의체및또는각]*$")
 _MAX_GAP = 60
+_SUPREME_ABBR = re.compile(r"(?<![가-힣])대[판결](?![가-힣])")
 
 
 def strict_case_refs(text: str) -> List[dict]:
@@ -54,6 +55,8 @@ def scan_case_refs(text: str):
     """(확실한 인용 목록, 버린 후보 수)."""
     plain = " ".join(str(text or "").split())
     courts = [(m.start(), m.end(), ct.canonical_court(m.group(0))) for m in ct._COURT.finditer(plain)]
+    courts += [(m.start(), m.end(), "대법원") for m in _SUPREME_ABBR.finditer(plain)]  # 대판(대법원 판결)·대결(대법원 결정)
+    courts.sort()
     found: Dict[str, dict] = {}
     skipped = 0
     for match in ct._DOCKET.finditer(plain):

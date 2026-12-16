@@ -130,3 +130,25 @@ def test_cited_precedent_before_paren_period_is_not_a_target():
 def test_decided_at_of_uses_effective_or_none():
     assert dc.decided_at_of([{"metadata": {}}, {"metadata": {"effective": "2020-01-02"}}]) == "2020-01-02"
     assert dc.decided_at_of([{"metadata": {}}, {}]) is None
+
+
+def test_daepan_and_daegyeol_abbreviations_are_courts():
+    assert keys("대판 2001.10.23, 2001다25184") == ["casenum:대법원|2001다25184"]
+    assert keys("대결 2010.1.1, 2009마12") == ["casenum:대법원|2009마12"]
+    assert keys("원대판 2001.10.23, 2001다25184") == []
+
+
+def test_discard_declaration_is_a_change_declaration():
+    assert len(cc.declaration_sentences("대법원 2007. 6. 15. 선고 2006다13070 판결은 폐기한다.")) == 1
+    assert len(cc.declaration_sentences("대법원 2007. 6. 15. 선고 2006다13070 판결은 이를 폐기하기로 한다.")) == 1
+    assert cc.declaration_sentences("이 사건 서류를 폐기한다.") == []
+    rows = cc.candidates(1, DECIDER, [{"doc_type": "이유", "content": "대법원 2007. 6. 15. 선고 2006다13070 판결은 폐기한다."}])
+    assert [r["target_key"] for r in rows] == ["casenum:대법원|2006다13070"]
+
+
+def test_change_sentence_with_party_words_but_case_number_stays_candidate():
+    body = "피고의 주장에 부합하는 대법원 2006. 1. 1. 선고 2005다1 판결은 이 판결과 배치되는 범위에서 변경한다."
+    rows = cc.candidates(1, DECIDER, [{"doc_type": "이유", "content": body}])
+    assert [r["target_key"] for r in rows] == ["casenum:대법원|2005다1"]
+    order = "대법원 2006. 1. 1. 선고 2005다1 판결에 따라 원심판결 중 피고 패소 부분을 다음과 같이 변경한다."
+    assert cc.declaration_sentences(order) == []

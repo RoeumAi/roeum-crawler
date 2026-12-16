@@ -12,8 +12,13 @@ from typing import Dict, Iterable, List, Optional
 from scripts.core.relations import citation_text as ct
 from scripts.core.relations import decision_citation as dc
 
-# 변경 선언 문장의 끝. "제1심판결을 …변경하기로 하여"(하급심 주문)·"…방식으로 변경하기로 결의"는 "한다" 로 끝나지 않아 걸러진다.
-_DECLARE = re.compile(r"(?:변경|폐기)하기로\s*한다|변경한다|폐기한다|변경함이?\s*(?:상당|타당)하다")
+# 변경 선언 꼴의 **단 하나의 출처**. 문장 판정(`_DECLARE`)과 `collect()` 의 Mongo 앞단 정규식(`MONGO_PATTERN`)이 이 목록에서 같이 만들어져 어긋날 수 없다.
+# 선언은 문장 끝(`다` 뒤 `.`·닫는 괄호·글 끝)이어야 한다: "변경한다고 하더라도"·"폐기한다면" 은 선언이 아니다.
+# "제1심판결을 …변경하기로 하여"(하급심 주문)·"…방식으로 변경하기로 결의"도 "한다" 로 끝나지 않아 걸러진다.
+DECLARATION_FORMS = (r"(?:변경|폐기)하기로\s*한다", r"(?:변경|폐기)한다", r"변경함이?\s*(?:상당|타당)하다")
+_SENTENCE_END = r"(?=\s*(?:[.)\]”’\"']|$))"
+MONGO_PATTERN = "(?:" + "|".join(DECLARATION_FORMS) + ")" + _SENTENCE_END
+_DECLARE = re.compile(MONGO_PATTERN)
 _SENTENCE_START = re.compile(r"(?<=[가-힣]다)\.\s+|(?<=\))\.\s+")  # '…판결 참조). ' 도 문장 끝
 # '변경한다' 만으로는 주문·하급심의 "…부분을 다음과 같이 변경한다"와 구별되지 않아, 앞에 대법원 판결 언급이 있는 문장만 선언으로 본다.
 _PLAIN_CHANGE = re.compile(r"변경한다|폐기한다")
@@ -34,7 +39,8 @@ def declaration_sentences(text: str) -> List[str]:
         head = plain[:match.start()]
         starts = list(_SENTENCE_START.finditer(head))
         begin = starts[-1].end() if starts else 0
-        sentence = plain[begin:match.end()]
+        tail = _SENTENCE_START.search(plain, match.end())
+        sentence = plain[begin:tail.start() if tail else len(plain)].rstrip()
         if _PLAIN_CHANGE.fullmatch(match.group(0)) and (
                 not _PRECEDENT_MENTION.search(sentence) or _ORDER_FORM.search(sentence)):
             continue
@@ -89,7 +95,7 @@ def confirmed_targets(csv_text: str) -> Dict[str, List[str]]:
 def collect(database, limit: Optional[int] = None) -> List[dict]:
     """`case` 의 대법원 전원합의체 판결에서 후보를 모은다(읽기만)."""
     collection = database["case"]
-    flt = {"content": {"$regex": "변경하기로|변경한다|폐기하기로|폐기한다"}, "sub_title": {"$regex": "전원합의체"},
+    flt = {"content": {"$regex": MONGO_PATTERN}, "sub_title": {"$regex": "전원합의체"},
            "metadata.is_active": {"$ne": False}}
     grouped: Dict[object, dict] = {}
     for row in collection.find(flt, {"doc_id": 1, "doc_type": 1, "content": 1, "sub_title": 1}):

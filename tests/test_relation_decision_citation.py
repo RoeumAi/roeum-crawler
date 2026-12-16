@@ -152,3 +152,55 @@ def test_change_sentence_with_party_words_but_case_number_stays_candidate():
     assert [r["target_key"] for r in rows] == ["casenum:대법원|2005다1"]
     order = "대법원 2006. 1. 1. 선고 2005다1 판결에 따라 원심판결 중 피고 패소 부분을 다음과 같이 변경한다."
     assert cc.declaration_sentences(order) == []
+
+
+# --- 3차 리뷰: 선언 꼴 한 출처·판례 나열 이어받기 ---
+class _FakeCursor(list):
+    pass
+
+
+class _FakeCollection:
+    def __init__(self, rows):
+        self.rows, self.flt = rows, None
+
+    def find(self, flt, projection=None):
+        import re
+        self.flt = flt
+        pattern = flt["content"]["$regex"]
+        return [r for r in self.rows if re.search(pattern, r["content"])]
+
+
+def _case_row(content):
+    return {"doc_id": 1, "doc_type": "이유", "sub_title": "대법원 2020. 1. 1. 선고 2018다1 전원합의체 판결", "content": content}
+
+
+def test_declaration_not_at_sentence_end_is_not_candidate():
+    text = "대법원 1990. 1. 1. 선고 90다1 판결을 변경한다고 하더라도 결론은 같다. 폐기한다면 곤란하다."
+    assert cc.declaration_sentences(text) == []
+
+
+def test_declaration_sentence_is_whole_sentence():
+    text = "앞 문장이다. 대법원 1990. 1. 1. 선고 90다1 판결은 이 판결의 견해와 배치되는 범위 내에서 변경하기로 한다. 뒤 문장이다."
+    assert cc.declaration_sentences(text) == [
+        "대법원 1990. 1. 1. 선고 90다1 판결은 이 판결의 견해와 배치되는 범위 내에서 변경하기로 한다"]
+
+
+def test_collect_prefilter_finds_sangdang_form():
+    row = _case_row("대법원 1990. 1. 1. 선고 90다1 판결을 변경함이 상당하다.")
+    collection = _FakeCollection([row])
+    rows = cc.collect({"case": collection})
+    assert [r["target_key"] for r in rows] == ["casenum:대법원|90다1"]
+
+
+def test_prefilter_and_sentence_regex_share_one_list():
+    import re
+    for form in ("변경하기로 한다", "변경한다", "폐기하기로 한다", "폐기한다", "변경함이 상당하다", "변경함이 타당하다", "변경함이 상당하다"):
+        text = f"대법원 1990. 1. 1. 선고 90다1 판결을 {form}."
+        assert cc._DECLARE.search(text) and re.search(cc.MONGO_PATTERN, text), form
+    assert cc._DECLARE.pattern == cc.MONGO_PATTERN
+
+
+def test_four_case_list_all_linked():
+    text = ("대법원 1990. 1. 1. 선고 90다1 판결, 대법원 1991. 2. 2. 선고 91다2 판결, 1992. 3. 3. 선고 92다3 판결, "
+            "같은 날 선고 92다4 판결 등")
+    assert keys(text) == ["casenum:대법원|90다1", "casenum:대법원|91다2", "casenum:대법원|92다3", "casenum:대법원|92다4"]

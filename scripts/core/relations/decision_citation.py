@@ -40,7 +40,7 @@ _COMPOUND = "가합 가단 가소 나합 고합 고단 고정 고약 고약전 �
 _CASE_CODES = frozenset(_BASE + _COMPOUND + ["재" + c for c in _BASE + _COMPOUND] +
                         ["헌가", "헌나", "헌다", "헌라", "헌마", "헌바", "헌사", "헌아", "헌자", "헌타"])
 # 법원 이름 끝과 사건번호 사이에 올 수 있는 글(선고일·"선고"·판결 종류·앞서 적힌 같은 목록의 번호).
-_GAP = re.compile(r"^[\s\d.,ㆍ·\-~()（）\[\]년월일선고자판결결정전원합의체및또는각]*$")
+_GAP = re.compile(r"^[\s\d.,ㆍ·\-~()（）\[\]년월일선고자판결결정전원합의체및또는각같은날]*$")
 _MAX_GAP = 60
 _SUPREME_ABBR = re.compile(r"(?<![가-힣])대[판결](?![가-힣])")
 
@@ -59,6 +59,7 @@ def scan_case_refs(text: str):
     courts.sort()
     found: Dict[str, dict] = {}
     skipped = 0
+    prev_end, prev_court = -1, ""  # 직전에 받아들인 사건번호의 끝과 그 법원: 나열에서는 여기서부터 간격을 잰다
     for match in ct._DOCKET.finditer(plain):
         year, code, serial = match.groups()
         if code not in _CASE_CODES:
@@ -69,7 +70,12 @@ def scan_case_refs(text: str):
         else:
             before = [c for c in courts if c[1] <= match.start()]
             court = ""
-            if before:
+            named_since = before and before[-1][1] > prev_end  # 직전 번호 뒤에 새 법원이 적혔나
+            if prev_court and prev_court != "헌법재판소" and not named_since:
+                gap = ct._DOCKET.sub(" ", plain[prev_end:match.start()])
+                if len(gap) <= _MAX_GAP and _GAP.match(gap):
+                    court = prev_court
+            if not court and before:
                 start, end, name = before[-1]
                 gap = ct._DOCKET.sub(" ", plain[end:match.start()])
                 if name == "헌법재판소":
@@ -83,6 +89,7 @@ def scan_case_refs(text: str):
         while more := ct._MORE_SERIAL.match(plain, position):
             serials.append(more.group(1))
             position = more.end()
+        prev_end, prev_court = position, court
         for one in serials:
             number = ct.docket(year, code, one)
             key = ct.case_key(court, number)

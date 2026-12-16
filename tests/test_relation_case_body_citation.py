@@ -249,3 +249,11 @@ def test_old_law_note_follows_alias():
     text = ("구 근로자퇴직급여 보장법(2011. 7. 25. 법률 제10967호로 전부 개정되기 전의 것, 이하 '퇴직급여법'이라 한다) 제8조. 퇴직급여법 제9조")
     first, second = body_citation.extract_refs(text, "이유", KNOWN)
     assert first["old_law"] == second["old_law"] and first["old_law"] != "구"
+
+
+def test_bare_young_without_alias_is_unparsed():
+    from scripts.core.relations.body_citation import extract_refs
+    refs = extract_refs("근로기준법(이하 '법') 제1조. 최저임금법 제2조. 영 제3조.")
+    assert not any(r.get("article") == "3" for r in refs), refs
+    refs = extract_refs("근로기준법 제2조. 영 제3조.")
+    assert any(r.get("unparsed") == "영 제3조" for r in refs), refs

@@ -139,6 +139,8 @@ def classify(match, known: Optional[set]) -> _Name:
             return _Name("bracket", whole, text=" ".join(filter(None, [inner.strip(), tail])), old=bool(old_mark))
         old = bool(re.match(r"구\s+", whole))
         whole = re.sub(r"^구\s+", "", whole)
+        if whole == "영":  # 맨 '영'은 약칭으로 정했을 때만 읽는다(맨 '법'과 같이, 없으면 못 읽은 조각)
+            return _Name("bare", ("구 " if old else "") + whole, old=old, alias_keys=(whole,))
         if whole in _TAIL_ALIASES:
             return _Name("same", ("구 " if old else "") + whole, old=old, tail=_TAIL_ALIASES[whole], alias_keys=(whole,),
                          same=_TAIL_ALIASES[whole])

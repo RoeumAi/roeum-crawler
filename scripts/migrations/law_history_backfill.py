@@ -75,11 +75,16 @@ def existing_rows(collection, version: lh.Version) -> Dict[str, object]:
     return {r["chunk_id"]: r["_id"] for r in collection.find({"doc_id": version.doc_id}, {"chunk_id": 1})}
 
 
-def stored_chain(collection, version: lh.Version) -> Dict[str, dict]:
-    """이 시행본(doc_id)의 저장된 행 조번호 → {_id, version} — 본체 없이 온 저장된 시행본의 사슬 자리를 저장 행에서 되살린다."""
-    return {r["article_number"]: {"_id": r["_id"], "version": (r.get("metadata") or {}).get("version")}
-            for r in collection.find({"doc_id": version.doc_id}, {"article_number": 1, "metadata.version": 1})
-            if r.get("article_number") and isinstance((r.get("metadata") or {}).get("version"), int)}
+def stored_chain(collection, version: lh.Version) -> Optional[Dict[str, dict]]:
+    """이 시행본(doc_id)의 저장된 행 조번호 → {_id, version} — 본체 없이 온 저장된 시행본의 사슬 자리를 저장 행에서 되살린다.
+
+    저장 행 중 하나라도 조번호·정수 version 이 없으면 사슬 자리를 다 되살릴 수 없으므로 None(호출처는 저장 안 된 시행본처럼 실패로 센다).
+    """
+    rows = list(collection.find({"doc_id": version.doc_id}, {"article_number": 1, "metadata.version": 1}))
+    chain = {r.get("article_number"): {"_id": r["_id"], "version": (r.get("metadata") or {}).get("version")} for r in rows}
+    if not rows or any(not key or not isinstance(entry["version"], int) for key, entry in chain.items()):
+        return None
+    return chain
 
 
 def overlap(collection, version: lh.Version) -> Optional[str]:
@@ -173,8 +178,9 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
                 # 단 이미 저장된 시행본이면 그 저장 행에서 조번호별 사슬 자리(_id·version)를 되살려 뒤 시행본이 그 행에 이어지게 한다 —
                 # 사슬이 끊기지 않으므로 경고만. 저장 안 된 시행본만 실패다.
                 detail = f"{version.doc_id}: 상세 응답에 법령 본체가 없음(no_body) — 이 시행본이 빠지면 판본 사슬이 끊긴다"
-                if have:
-                    previous.update(stored_chain(collection, version))
+                chain = stored_chain(collection, version) if have else None
+                if chain is not None:
+                    previous.update(chain)
                     out(f"  ⚠ {law['name']} {version.doc_id}: 본체 없이 왔으나 저장된 행으로 사슬을 잇는다(no_body)")
                 else:
                     if outcome("history_version_no_body") == "fail":

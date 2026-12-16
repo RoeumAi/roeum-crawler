@@ -501,9 +501,23 @@ class RunTest(unittest.TestCase):
         self.assertEqual(result["total"]["failed"], 0, lines)
         v3 = [d for d in law.docs if "104" in str(d["doc_id"])]
         self.assertTrue(v3)
+        self._v2_api = Api
         for d in v3:
             self.assertEqual(d["metadata"]["previous_version_id"], v2[d["article_number"]]["_id"])
             self.assertEqual(d["metadata"]["version"], v2[d["article_number"]]["metadata"]["version"] + 1)
+
+    def test_stored_no_body_version_without_recoverable_chain_fails(self):
+        """저장된 V2 행에 정수 version 이 없으면 사슬 자리를 되살릴 수 없으므로 저장 안 된 시행본처럼 실패로 센다."""
+        self.test_stored_no_body_version_keeps_chain_from_its_stored_rows()
+        Api = self._v2_api
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+        for d in law.docs:
+            if "102" in str(d["doc_id"]):
+                d["metadata"]["version"] = None
+        result, lines = self.run_it(law, Api(True))
+        self.assertEqual(result["total"]["failed"], 1, lines)
 
     def test_broken_nested_node_in_fully_stored_version_is_only_a_warning(self):
         """이미 다 저장된 시행본에서 항 하나가 비객체여도 행을 만들 원소가 아니므로 --apply 를 막지 않는다."""

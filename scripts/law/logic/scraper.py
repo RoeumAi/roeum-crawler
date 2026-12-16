@@ -19,7 +19,7 @@ from scripts.core.identifiers import article_chunk_id
 from scripts.core.law_former_titles import (
     FETCH_FAILED, META_KEY as FORMER_TITLES, NO_LAW_ID, fetch_former_titles, stored_former_titles,
 )
-from scripts.core.law_meta import law_document_meta, unreadable_form_parts
+from scripts.core.law_meta import law_document_meta, unreadable_meta_parts
 from scripts.core.law_subtitle import parse_subtitle_meta, strip_subtitle_noise
 from scripts.law.logic.version_doc_id import resolve_version_doc_id
 from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_articles_by_number 는 기존 import 경로 유지
@@ -311,10 +311,12 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             logger.warning(f"법령ID API 조회 실패, title 기반 law_id로 대체: doc_id={base_doc_id}")
 
         # 1. 조별로 분리
+        # 이미 받은 응답을 쓴다(추가 호출 없음). 못 읽은 부분이 있어도 저장은 계속하되, 문서는 실패로 남겨 다음 실행이 다시 받는다.
         try:
-            document_meta = law_document_meta(record)  # 이미 받은 응답을 쓴다(추가 호출 없음). 못 읽어도 저장은 계속한다.
+            meta_problems = unreadable_meta_parts(record)
+            document_meta = law_document_meta(record)
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"문서 단위 정보 파싱 실패(건너뜀): doc_id={base_doc_id}: {e}")
+            meta_problems = [f"{type(e).__name__}: {e}"]
             document_meta = {}
 
         articles = split_articles_by_number(unified_doc["content"])
@@ -333,9 +335,8 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             "law", record, logger, doc_id=base_doc_id, title=unified_doc.get("title", ""),
             keep_pdf_tables=stored_unrestored_annexes(repo.collection, base_doc_id))
         articles = articles + annex_rows
-        form_problems = unreadable_form_parts(record)
-        if form_problems:  # 읽은 서식은 저장하되, 문서는 실패로 남겨 다음 실행이 다시 받는다
-            detail = f"서식 목록 읽기 실패: {'; '.join(form_problems)}"
+        if meta_problems:
+            detail = f"문서 단위 정보 읽기 실패: {'; '.join(meta_problems)}"
             logger.error(f"{detail} (doc_id={base_doc_id})")
             if not annex_failed:  # 별표 실패가 있으면 그쪽 원인을 남긴 채 둔다
                 note_reason(LAWGOKR_API_ERROR)

@@ -22,9 +22,9 @@ import requests
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
 from scripts.core.annex_wrapped_cells import rejoin
 from scripts.core.annex_units import (
-    DOWNLOAD_BASE, FORM_ANNEX_PREFIX, annex_number, attachment_kind, has_fill_in, is_annex_unit, is_blank_form,
-    has_text_beyond_title, is_attachment_annex_number, is_data_form_unit,    is_deleted_title, is_form_annex_number,
-    is_unlisted_annex_number, table_has_values,
+    FORM_ANNEX_PREFIX, LINK_KEYS, annex_number, attachment_kind, deleted_annex_slots, dict_units, file_url, has_fill_in,
+    has_text_beyond_title, is_annex_unit, is_attachment_annex_number, is_blank_form, is_data_form_unit, is_deleted_title,
+    is_form_annex_number, is_unlisted_annex_number, no_source_annexes, raw_units, table_has_values, unreadable_annex_parts,
 )
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
@@ -67,7 +67,7 @@ def annexes_from_units(units, body: str = "", attachments: bool = False) -> list
     """body(행정규칙의 저장 본문)가 "별지와 같다"로 넘긴 자료 별지도 별표처럼 넣는다. 번호는 별지 번호를 살려
     "별표-별지N"(번호 없으면 "별표-별지")이다. attachments(행정규칙)면 `붙임`·`별첨` 단위도 "별표-붙임N"·"별표-별첨N"
     으로 넣는다."""
-    units = _as_list(units)
+    units = dict_units(units)  # 객체가 아닌 원소는 unreadable_annexes 가 세어 부르는 쪽이 실패로 남긴다
     forms = sum(str(u.get("별표구분") or "").strip() == "별지" and not is_deleted_title(u.get("별표제목"))
                 for u in units if isinstance(u, dict))
     # (단위, 제목 머리말, 저장 번호 머리). 그 밖의 서식은 빈 양식이라 넣지 않는다
@@ -81,7 +81,7 @@ def annexes_from_units(units, body: str = "", attachments: bool = False) -> list
         number = annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", ""))
         heading = f"[{label} {number}]".replace(f"[{label} ]", f"[{label}]")
         title = (unit.get("별표제목") or "").strip()
-        pdf, hwp = unit.get("별표서식PDF파일링크"), unit.get("별표서식파일링크")
+        pdf, hwp = (file_url(unit.get(key)) for key in LINK_KEYS)
         link = pdf or hwp or ""
         layout = _flatten(unit.get("별표내용"))
         text = layout if not link else ""
@@ -90,7 +90,7 @@ def annexes_from_units(units, body: str = "", attachments: bool = False) -> list
         annexes.append(Annex(
             article_number=f"{prefix}{number}",
             title=f"{heading} {title}".strip(),
-            url=(DOWNLOAD_BASE + link if link.startswith("/") else link),
+            url=link,
             file_name=(unit.get("별표PDF파일명") if pdf else unit.get("별표HWP파일명")) or f"{label}{number}.{'pdf' if pdf else 'hwp'}",
             text=text,
             layout=layout,
@@ -111,9 +111,55 @@ def unique_numbers(annexes: list[Annex]) -> list[Annex]:
     return result
 
 
+BODY_KEYS = {"law": "법령", "adrule": "AdmRulService"}
+
+
+def _attachment_names(body: dict) -> tuple[list, list]:
+    files = body.get("첨부파일")
+    files = files if isinstance(files, dict) else {}
+    return _as_list(files.get("첨부파일링크")), _as_list(files.get("첨부파일명"))
+
+
+def unreadable_annexes(kind: str, record: Optional[dict], *, links: bool = True) -> list[str]:
+    """상세 응답에서 읽지 못해 별표가 빠질 수 있는 것의 설명(분류표 A: 다시 받으면 고쳐질 수 있다). 조회 실패(None)는
+    부르는 쪽이 따로 다룬다. 빈 응답({})은 Open API 호출(request_json)이 이미 오류로 올려 여기 오지 않는다.
+    links=False 는 파일을 받지 않는 쪽(연혁)이 파일 링크 값 검사를 빼는 것이다."""
+    if not record:
+        return []
+    body = record.get(BODY_KEYS[kind])
+    if not isinstance(body, dict):
+        return [f"상세 응답에 {BODY_KEYS[kind]} 본체가 없음"]
+    problems = unreadable_annex_parts(body, links=links)
+    if kind == "adrule" and not dict_units(raw_units(body)):  # 첨부 파일로 대신하는 문서
+        if body.get("첨부파일") not in (None, "", {}) and not isinstance(body.get("첨부파일"), dict):
+            problems.append("첨부파일 칸을 읽을 수 없음")
+    return problems
+
+
+def skipped_annexes(kind: str, record: Optional[dict]) -> dict[str, int]:
+    """저장에서 빠지지만 다시 받아도 달라지지 않는 별표 건수(실패가 아니다).
+
+    정상 생략(B): deleted_slot=파일·본문 없는 삭제 자리, unsupported_format=추출하지 않는 형식의 첨부.
+    경고(C): no_source=삭제도 아닌데 파일·본문이 없는 별표, attachment_mismatch=첨부 링크 수와 이름 수가 다른 문서(1).
+    둘 다 법제처에 그렇게 올라간 자료라 실패로 두면 날마다 다시 받는다."""
+    body = (record or {}).get(BODY_KEYS[kind])
+    if not isinstance(body, dict):
+        return {}
+    counts = {"deleted_slot": deleted_annex_slots(body), "no_source": no_source_annexes(body), "unsupported_format": 0,
+              "attachment_mismatch": 0}
+    if kind == "adrule" and not dict_units(raw_units(body)):
+        links, names = _attachment_names(body)
+        if len(links) != len(names):
+            counts["attachment_mismatch"] = 1
+        readable = adrule_attachment_files(record, lambda stem: "별표" in stem)
+        stems = {str(PurePosixPath(str(name)).with_suffix("")) for name in names if "별표" in str(name)}
+        counts["unsupported_format"] = len(stems - set(readable))
+    return {key: count for key, count in counts.items() if count}
+
+
 def law_annexes(record: dict, body: str = "", attachments: bool = True) -> list[Annex]:
     """body·attachments 는 행정규칙 쪽과 호출 모양을 맞추기 위한 것이다(법령 서식·붙임은 넣지 않는다)."""
-    return annexes_from_units((((record or {}).get("법령") or {}).get("별표") or {}).get("별표단위"))
+    return annexes_from_units(raw_units((record or {}).get("법령")))
 
 
 ANNEX_NAME = re.compile(r"\[?\s*별표\s*(\d+)?(?:\s*의\s*(\d+))?\s*\]?")
@@ -125,7 +171,8 @@ def adrule_attachment_files(record: Optional[dict], keep: Callable[[str], bool],
     keep(이름) 이 참인 것만, 첨부 순서대로 담는다. 같은 이름을 PDF·HWP 로 같이 올린 경우 PDF 하나만 남긴다.
     drop_link(주소) 가 참인 파일이 하나라도 있는 이름은 PDF·HWP 를 합치기 전에 판단해 통째로 뺀다.
     별표 수집(adrule_annexes)과 본문 원문 고르기(scripts/adrule/logic/attachment_body.notice_files)가 함께 쓴다."""
-    files = ((record or {}).get("AdmRulService") or {}).get("첨부파일") or {}
+    files = ((record or {}).get("AdmRulService") or {}).get("첨부파일")
+    files = files if isinstance(files, dict) else {}  # 객체가 아닌 칸은 unreadable_annexes 가 실패로 남긴다
     links, names = _as_list(files.get("첨부파일링크")), _as_list(files.get("첨부파일명"))
     by_stem: dict[str, tuple[str, str]] = {}
     dropped: set[str] = set()
@@ -148,8 +195,8 @@ def adrule_annexes(record: dict, body: str, attachments: bool = True) -> list[An
     """body 는 이 문서의 저장 본문(`annex_units.stored_body`) — 첨부 원문이 본문인 고시는 상세 응답 조문과 다르다.
     attachments=False 는 본문 없는 일일 별표 대조용이다(붙임·별첨은 저장 경로와 fix:annex 만 넣는다)."""
     service = (record or {}).get("AdmRulService") or {}
-    units = (service.get("별표") or {}).get("별표단위") if isinstance(service.get("별표"), dict) else None
-    if units:
+    units = raw_units(service)
+    if dict_units(units):  # 읽을 수 있는 단위가 하나도 없으면 첨부 파일로 대신한다
         return annexes_from_units(units, body, attachments=attachments)
     by_stem = adrule_attachment_files(record, lambda stem: "별표" in stem)
     annexes = []
@@ -337,8 +384,16 @@ def collect_annex_articles(kind: str, record: Optional[dict], logger,
         logger.error("별표 목록 조회 실패(Open API) — 다음 실행에서 다시 시도")
         failed(LAWGOKR_API_ERROR, "별표 목록 조회 실패")
         return [], 1
+    unreadable = unreadable_annexes(kind, record)
+    for detail in unreadable:
+        logger.error(f"별표 응답 읽기 실패: {detail}")
+    for key, count in skipped_annexes(kind, record).items():
+        note_annex(key, count)
+        # 삭제 자리·추출 안 하는 형식은 정상 생략(B), 원문이 비었거나 첨부 짝이 안 맞는 것은 경고(C)다
+        (logger.warning if key in ("no_source", "attachment_mismatch") else logger.info)(
+            f"별표 건너뜀({key}) {count}건 doc_id={doc_id}")
     annexes = (law_annexes if kind == "law" else adrule_annexes)(record, body)
-    if not annexes:
+    if not annexes and not unreadable:
         return [], 0
     articles, failures = [], []
     reference = record_reference_text(record)
@@ -358,6 +413,7 @@ def collect_annex_articles(kind: str, record: Optional[dict], logger,
         logger.warning(f"별표 fallback 저장 {len(partial)}건: {detail} — 사용 가능한 본문 저장, 품질 경고 별도 기록")
     note_annex("partial", len(partial))
     note_annex("extract_failed", len(failures))
+    failures = [(LAWGOKR_API_ERROR, detail) for detail in unreadable] + failures
     if failures:
         # One upper document failure, while every successful annex is retained.
         failed(failures[0][0], '; '.join(detail for _, detail in failures))

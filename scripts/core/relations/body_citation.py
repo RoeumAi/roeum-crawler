@@ -8,6 +8,7 @@
 """
 import re
 import time
+from dataclasses import dataclass
 import logging
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -21,7 +22,7 @@ from scripts.core.relations.sync_plan import HOLD_RATIO
 logger = logging.getLogger(__name__)
 
 KIND = "case_body_citation"
-BODY_PARSER_VERSION = 2  # 본문 조각을 찾는 규칙이 바뀌면 올린다
+BODY_PARSER_VERSION = 3  # 본문 조각을 찾는 규칙이 바뀌면 올린다
 # 인용 칸·당사자·주문은 본문 인용이 아니다. 나머지 섹션(판시사항·판결요지·이유·전문·상고이유 …)을 읽는다.
 EXCLUDED_SECTIONS = ("참조조문", "참조판례", "연관판결", "인정근거", "주문", "원고", "피고")
 ROW_FILTER = {"doc_type": {"$nin": list(EXCLUDED_SECTIONS)}, "metadata.is_active": {"$ne": False},
@@ -90,7 +91,9 @@ _STOP_WORDS = {"이", "그", "위", "해당", "관련", "당시", "현행", "신
                "또한", "다만", "같은", "동", "원심", "판결", "법원", "원고", "피고", "피고인", "상고인", "적용", "구체적"}
 _PARTICLE_END = re.compile(r"(?:은|는|이|가|을|를|의|와|과|도|만|고|며|인|한|면|서|하여|되어|니|다|로|으로|에서|에)$")
 _LAW_END = re.compile(r"(?:법|법률|령|규칙)$")
-
+_TAILS = ("시행령", "시행규칙")
+_CORE_PARTS = re.compile(r"^(.*?)(?:\s*(시행령|시행규칙))?$")
+_SAME_HEAD = re.compile(r"^(같은|동)\s*(법률|법)$")
 
 def _acceptable(word: str, right: Optional[str]) -> bool:
     if word in _KEEP_WORDS:
@@ -101,28 +104,52 @@ def _acceptable(word: str, right: Optional[str]) -> bool:
         return True  # "…등에 관한 법률"
     return not _PARTICLE_END.search(word)
 
+def _plain(prefix: Optional[str]) -> Optional[str]:
+    return re.sub(r"^구\s+", "", prefix.partition("(")[0]).strip() if prefix else None
 
-def _name_words(match, known: Optional[set]) -> str:
-    """찾은 조각 → 법령 이름(앞에 '구 ' 붙을 수 있음). 정식 이름 목록에 가장 긴 일치가 있으면 그것, 없으면 조사·문장 경계에서 멈춘다."""
-    core = " ".join(match.group("core").split()) if match.group("core") else ""
-    if not core:
-        return " ".join(match.group("name").split())
+# ---- 이름 해석 표: 이름 조각을 종류로 나누고(classify), 종류마다 해석 함수 하나(_Context._KINDS)가 맡는다 ----
+#  bracket 「」 정식명 / known 정식 법령명 목록 가장 긴 일치 / (약칭: 아래 alias_keys 로 종류와 무관하게 먼저 조회)
+#  same 같은 법·동법·같은 영·맨 시행령(+시행령/시행규칙) / bare 맨 법·법률(+시행령/시행규칙) / other 그 밖 여러 낱말 이름
+@dataclass
+class _Name:
+    kind: str
+    shown: str                      # unparsed 로 남길 때 쓰는 글
+    text: str = ""                  # bracket·known·other 의 이름
+    old: bool = False               # 앞에 공백 둔 '구'
+    tail: str = ""                  # 시행령/시행규칙 꼬리
+    alias_keys: Tuple[str, ...] = ()  # 약칭 조회 열쇠(공백 뺀 글, 앞이 우선)
+    same: str = ""                  # same 종류가 `_resolve_same` 에 넘길 글
+
+def classify(match, known: Optional[set]) -> _Name:
+    """찾은 조각 → 이름 종류. 앞 문맥(약칭·같은 법)은 보지 않는다."""
+    if not match.group("core"):
+        whole = " ".join(match.group("name").split())
+        if "「" in whole:
+            return _Name("bracket", whole, text=re.sub(r"^구\s+", "", whole).strip("「」 "), old=bool(re.match(r"구\s+", whole)))
+        if whole in _TAILS:
+            return _Name("same", whole, tail=whole, alias_keys=(whole,), same=whole)
+        return _Name("same", whole, tail="시행령", same=re.sub(r"^(같은|동)\s*영$", r"\1 령", whole))
+    core = " ".join(match.group("core").split())
     pre = match.group("pre").split()
-    if re.match(r"^(?:법률|법|령)(?:\s|$)", core) and pre and pre[-1] in ("같은", "동"):
-        return f"{pre[-1]} {core}"
-    bare = bool(re.match(r"^(?:법률|법|령)$", core)) and not (pre and pre[-1] in _KEEP_WORDS)  # "…에 관한 법률"은 이름의 일부
-    if known:
-        for index in range(len(pre) + 1):
-            words = pre[index:]
-            if "구" in words:
-                continue
-            if keys.normalize_name("".join(words) + core) in known:
-                old = "구 " if index and pre[index - 1] == "구" else ""
-                return old + " ".join([*words, core])
-    if bare:  # 맨 '법'은 앞 낱말을 붙이지 않는다(정식 이름 목록에 있을 때만 위에서 예외)
-        return f"구 {core}" if pre and pre[-1] == "구" else core
+    head, tail = _CORE_PARTS.match(core).groups()
+    tail = tail or ""
+    head_key = _squeeze(head)
+    last_pre = pre[-1] if pre else ""
+    same = _SAME_HEAD.match(head)
+    if not same and head in ("법", "법률") and last_pre in ("같은", "동"):
+        same = re.match(r"(같은|동)\s*(법률|법)$", f"{last_pre} {head}")
+    if same:
+        return _Name("same", " ".join(filter(None, [last_pre if last_pre in ("같은", "동") and not _SAME_HEAD.match(head) else "", core])),
+                     tail=tail, same=" ".join(filter(None, [same.group(1), same.group(2), tail])))
+    for index in range(len(pre) + 1):   # ② 정식 법령명 목록의 가장 긴 일치
+        words = pre[index:]
+        if known and "구" not in words and keys.normalize_name("".join(words) + core) in known:
+            return _Name("known", core, text=" ".join([*words, core]), old=bool(index and pre[index - 1] == "구"))
+    if head in ("법", "법률") and last_pre not in _KEEP_WORDS:  # "…에 관한 법률"은 이름의 일부(other)
+        old = last_pre == "구"
+        return _Name("bare", ("구 " if old else "") + core, old=old, tail=tail, alias_keys=(("구" + head_key,) if old else ()) + (head_key,))
     taken: List[str] = []
-    right: Optional[str] = core.split()[0] if core else None
+    right: Optional[str] = head
     for word in reversed(pre):
         if word == "구":
             taken.insert(0, word)
@@ -133,11 +160,14 @@ def _name_words(match, known: Optional[set]) -> str:
         right = word
     while taken and taken[0] in _KEEP_WORDS:
         taken.pop(0)
-    return " ".join([*taken, core])
-
+    old = bool(taken and taken[0] == "구")
+    words = taken[1:] if old else taken
+    keys_ = tuple(dict.fromkeys([_squeeze("".join(words) + head), head_key]))
+    return _Name("other", ("구 " if old else "") + " ".join([*words, core]), text=" ".join([*words, core]), old=old,
+                 tail=tail, alias_keys=keys_)
 
 class _Context:
-    """한 섹션 안에서 앞에 나온 법령(같은 법)과 약칭."""
+    """한 섹션 안에서 앞에 나온 법령(같은 법)과 약칭. 이름 종류별 해석은 `_KINDS` 표 한 곳."""
 
     def __init__(self):
         self.last: Optional[str] = None      # "구 근로기준법(…전의 것)" 꼴: 다시 적으면 같은 법으로 읽히는 앞머리
@@ -147,51 +177,53 @@ class _Context:
         old = ref["old_law"]
         return ("구 " if old else "") + ref["name"] + (f"({old})" if old and old != "구" else "")
 
-    def resolve_token(self, token: str) -> Tuple[Optional[str], Optional[str]]:
-        """이름 조각 → (법령 앞머리, 못 읽은 이유). 앞머리는 `parse_statute_refs` 가 읽을 수 있는 글."""
-        text = " ".join(re.sub(r"[「」]", "", token).split())
-        whole = self.aliases.get(_squeeze(text))  # '구법' 같은 약칭은 '구'를 떼기 전 낱말로 먼저
-        if whole is not None:
-            return whole, None
-        old = bool(re.match(r"구\s+", text))   # '구' 뒤에 공백이 있을 때만 구법 표시("구강보건법"은 그대로)
-        text = re.sub(r"^구\s+", "", text)
-        squeezed = _squeeze(text)
-        derived = ""
-        for tail in ("시행령", "시행규칙"):
-            if squeezed.endswith(tail) and squeezed != tail:
-                squeezed, derived = squeezed[:-len(tail)], f" {tail}"
-        base = self.aliases.get(squeezed)
-        if base is None:
-            same_text = re.sub(r"^(같은|동)\s*영$", r"\1 령", text)
-            if re.match(r"^(?:같은|동)\s*(?:법률|법|령|시행령|시행규칙|규칙)", same_text) or squeezed in ("시행령", "시행규칙"):
-                resolved = citation_text._resolve_same(same_text, _plain(self.last)) if self.last else None
-                if resolved is None:
-                    return None, _UNKNOWN_ALIAS_REASONS[1]
-                # 이름을 더 말하지 않은 '같은 법'은 앞 법령(공포 주석 포함)을 그대로, 시행령·시행규칙은 이름만 새로 짠다.
-                base = self.last if resolved == _plain(self.last) else self._with(resolved)
-                return self._compose(base, "", old), None
-            if squeezed == "법":
-                return None, _UNKNOWN_ALIAS_REASONS[0]
-        if base is not None:
-            return self._compose(base, derived, old), None
-        if squeezed in _NOT_LAW:
-            return None, _NOT_A_LAW
-        return ("구 " if old else "") + text, None
+    @staticmethod
+    def derive(base: str, tail: str) -> str:
+        """앞머리에서 시행령/시행규칙 이름 유도(`_resolve_same` 규칙). 이미 그 꼬리로 끝나면 그대로."""
+        plain = _plain(base)
+        if not tail or plain.endswith(tail):
+            return base
+        resolved = citation_text._resolve_same(f"같은 법 {tail}", plain)
+        return ("구 " if base.startswith("구 ") else "") + resolved
 
-    def _with(self, name: str) -> str:
-        return ("구 " if self.last and self.last.startswith("구 ") else "") + name
+    def register_alias(self, alias: str) -> None:
+        """'이하 "X"': X가 시행령/시행규칙이면 앞 법의 그 이름, 아니면 앞 법."""
+        key = _squeeze(alias)
+        self.aliases[key] = self.derive(self.last, key) if key in _TAILS else self.last
+
+    def resolve(self, name: _Name) -> Tuple[Optional[str], Optional[str]]:
+        """이름 조각 → (법령 앞머리, 못 읽은 이유). 앞머리는 `parse_statute_refs` 가 읽을 수 있는 글."""
+        if name.kind not in ("bracket", "known"):
+            for key in name.alias_keys:  # ③ 약칭이 먼저(구법 같은 약칭은 '구'를 떼기 전 낱말로)
+                if key in self.aliases:
+                    base = self.derive(self.aliases[key], name.tail if key not in _TAILS else "")
+                    return self._mark(base, name.old and not key.startswith("구")), None
+        return getattr(self, f"_{name.kind}")(name)
 
     @staticmethod
-    def _compose(base: str, derived: str, old: bool) -> str:
-        if derived:
-            head, _, note = base.partition("(")
-            base = head.strip() + derived
+    def _mark(base: str, old: bool) -> str:
         return ("구 " if old and not base.startswith("구 ") else "") + base
 
+    def _bracket(self, name: _Name):
+        return self._mark(name.text, name.old), None
 
-def _plain(prefix: Optional[str]) -> Optional[str]:
-    return re.sub(r"^구\s+", "", prefix.partition("(")[0]).strip() if prefix else None
+    _known = _bracket
 
+    def _same(self, name: _Name):
+        resolved = citation_text._resolve_same(name.same, _plain(self.last)) if self.last else None
+        if resolved is None:
+            return None, _UNKNOWN_ALIAS_REASONS[1]
+        if resolved == _plain(self.last):
+            return self.last, None
+        return ("구 " if self.last.startswith("구 ") else "") + resolved, None
+
+    def _bare(self, name: _Name):
+        return None, _UNKNOWN_ALIAS_REASONS[0]  # 약칭이 없으면 앞 낱말도 붙이지 않고 못 읽은 조각
+
+    def _other(self, name: _Name):
+        if _squeeze(name.text) in _NOT_LAW or (name.alias_keys and name.alias_keys[-1] in _NOT_LAW):
+            return None, _NOT_A_LAW
+        return self._mark(name.text, name.old), None
 
 def extract_refs(text: str, section: str = "이유", known: Optional[set] = None) -> List[dict]:
     """섹션 글 → `parse_statute_refs` 모양의 인용(+`speaker`, `section`)과 못 읽은 조각(`unparsed`, `reason`)."""
@@ -219,12 +251,12 @@ def extract_refs(text: str, section: str = "이유", known: Optional[set] = None
             end = late.end()
         position = end
         who = speaker_of(text, bounds, match.start("core") if match.group("core") else match.start(), end, section)
-        name_text = _name_words(match, known)
-        prefix, reason = context.resolve_token(name_text)
+        name = classify(match, known)
+        prefix, reason = context.resolve(name)
         if prefix is None and reason == _NOT_A_LAW:
             continue  # 법 이름이 아닌 낱말은 인용이 아니라 건너뛴다(unparsed 로도 남기지 않는다)
         if prefix is None:
-            found.append({"unparsed": " ".join(f"{name_text}{match.group('notes')} {match.group('arts')}".split())[:200], "reason": reason,
+            found.append({"unparsed": " ".join(f"{name.shown}{match.group('notes')} {match.group('arts')}".split())[:200], "reason": reason,
                           "speaker": who, "section": section})
             continue
         # 앞머리에 이미 공포 주석이 있으면 이 자리의 괄호는 다시 붙이지 않는다.
@@ -235,11 +267,7 @@ def extract_refs(text: str, section: str = "이유", known: Optional[set] = None
         if named:
             context.last = context.prefix_of(named)
             for alias in aliases:
-                tail = _squeeze(alias)
-                if tail in ("시행령", "시행규칙"):  # '그 시행령은 "시행령"' — 앞 법의 시행령/시행규칙(_resolve_same 규칙)
-                    context.aliases[tail] = context._compose(context.last, f" {tail}", False)
-                else:
-                    context.aliases[tail] = context.last
+                context.register_alias(alias)
         for ref in refs:
             found.append({**ref, "speaker": who, "section": section,
                           **({"reason": "읽지 못한 조각"} if "unparsed" in ref else {})})

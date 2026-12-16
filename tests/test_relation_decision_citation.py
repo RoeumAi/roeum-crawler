@@ -204,3 +204,16 @@ def test_four_case_list_all_linked():
     text = ("대법원 1990. 1. 1. 선고 90다1 판결, 대법원 1991. 2. 2. 선고 91다2 판결, 1992. 3. 3. 선고 92다3 판결, "
             "같은 날 선고 92다4 판결 등")
     assert keys(text) == ["casenum:대법원|90다1", "casenum:대법원|91다2", "casenum:대법원|92다3", "casenum:대법원|92다4"]
+
+
+def test_round4_sentence_stops_at_declaration_and_gap_and_nbsp():
+    from scripts.core.relations import change_candidates as cc
+    from scripts.core.relations.decision_citation import scan_case_refs
+    import re as _re
+    text = "대법원 1990. 1. 1. 선고 90다1 판결은 이를 변경하기로 한다”는 취지이고, 이 사건 대법원 2000. 1. 1. 선고 99다5 판결이 그렇다."
+    sentences = cc.declaration_sentences(text)
+    assert sentences and "99다5" not in sentences[0]
+    keys = [r for r in scan_case_refs("대법원 2010. 1. 1. 선고 2010다1 판결은 2011다2 판결과 같은 취지")[0]]
+    assert not any("2011다2" in str(k) for k in keys)
+    assert _re.search(cc.MONGO_PATTERN, "판결은 이를 변경하기로\u00a0한다.")
+    assert _re.search(cc.MONGO_PATTERN, "판결은 이를 변경함이\u3000상당하다.")

@@ -40,7 +40,8 @@ _COMPOUND = "가합 가단 가소 나합 고합 고단 고정 고약 고약전 �
 _CASE_CODES = frozenset(_BASE + _COMPOUND + ["재" + c for c in _BASE + _COMPOUND] +
                         ["헌가", "헌나", "헌다", "헌라", "헌마", "헌바", "헌사", "헌아", "헌자", "헌타"])
 # 법원 이름 끝과 사건번호 사이에 올 수 있는 글(선고일·"선고"·판결 종류·앞서 적힌 같은 목록의 번호).
-_GAP = re.compile(r"^[\s\d.,ㆍ·\-~()（）\[\]년월일선고자판결결정전원합의체및또는각같은날]*$")
+_GAP = re.compile(r"^[\s\d.,ㆍ·\-~()（）\[\]년월일선고자판결결정전원합의체및또는각]*$")
+_SAME_DAY = re.compile(r"같은\s*날")  # '같은 날 선고' 는 낱말로만 간격에 허용(글자 하나씩 받으면 '판결은' 의 '은' 이 통과)
 _MAX_GAP = 60
 _SUPREME_ABBR = re.compile(r"(?<![가-힣])대[판결](?![가-힣])")
 
@@ -73,14 +74,14 @@ def scan_case_refs(text: str):
             named_since = before and before[-1][1] > prev_end  # 직전 번호 뒤에 새 법원이 적혔나
             if prev_court and prev_court != "헌법재판소" and not named_since:
                 gap = ct._DOCKET.sub(" ", plain[prev_end:match.start()])
-                if len(gap) <= _MAX_GAP and _GAP.match(gap):
+                if len(gap) <= _MAX_GAP and _GAP.match(_SAME_DAY.sub("", gap)):
                     court = prev_court
             if not court and before:
                 start, end, name = before[-1]
                 gap = ct._DOCKET.sub(" ", plain[end:match.start()])
                 if name == "헌법재판소":
                     name = ""  # 헌재 사건이 아닌 번호에 헌재를 잇지 않는다(`parse_case_refs` 와 같다)
-                if _VALID_COURT.match(name) and len(gap) <= _MAX_GAP and _GAP.match(gap):
+                if _VALID_COURT.match(name) and len(gap) <= _MAX_GAP and _GAP.match(_SAME_DAY.sub("", gap)):
                     court = name
             if not court:
                 skipped += 1

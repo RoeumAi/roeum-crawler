@@ -15,8 +15,11 @@ from scripts.core.relations import decision_citation as dc
 # 변경 선언 꼴의 **단 하나의 출처**. 문장 판정(`_DECLARE`)과 `collect()` 의 Mongo 앞단 정규식(`MONGO_PATTERN`)이 이 목록에서 같이 만들어져 어긋날 수 없다.
 # 선언은 문장 끝(`다` 뒤 `.`·닫는 괄호·글 끝)이어야 한다: "변경한다고 하더라도"·"폐기한다면" 은 선언이 아니다.
 # "제1심판결을 …변경하기로 하여"(하급심 주문)·"…방식으로 변경하기로 결의"도 "한다" 로 끝나지 않아 걸러진다.
-DECLARATION_FORMS = (r"(?:변경|폐기)하기로\s*한다", r"(?:변경|폐기)한다", r"변경함이?\s*(?:상당|타당)하다")
-_SENTENCE_END = r"(?=\s*(?:[.)\]”’\"']|$))"
+# 공백은 NBSP·전각 공백도 받는다(Mongo PCRE 의 \s 는 이 둘을 받지 않음). \u 이스케이프는 PCRE 가 모르므로 글자를 그대로 넣는다.
+_WS = "[\\s\u00a0\u3000]*"
+DECLARATION_FORMS = ("(?:변경|폐기)하기로" + _WS + "한다", "(?:변경|폐기)한다", "변경함이?" + _WS + "(?:상당|타당)하다")
+_SENTENCE_END = "(?=" + _WS + "(?:[.)\\]”’\"']|$))"
+_CLOSE = re.compile(r"[)\]”’\"']*")  # 끝 마침표는 문장에 넣지 않던 기존 모양 유지
 MONGO_PATTERN = "(?:" + "|".join(DECLARATION_FORMS) + ")" + _SENTENCE_END
 _DECLARE = re.compile(MONGO_PATTERN)
 _SENTENCE_START = re.compile(r"(?<=[가-힣]다)\.\s+|(?<=\))\.\s+")  # '…판결 참조). ' 도 문장 끝
@@ -39,8 +42,9 @@ def declaration_sentences(text: str) -> List[str]:
         head = plain[:match.start()]
         starts = list(_SENTENCE_START.finditer(head))
         begin = starts[-1].end() if starts else 0
-        tail = _SENTENCE_START.search(plain, match.end())
-        sentence = plain[begin:tail.start() if tail else len(plain)].rstrip()
+        # 문장은 선언과 그 바로 뒤 닫는 부호에서 끝낸다 — 뒤 문장의 사건번호·'부분' 이 대상·범위로 섞이지 않게
+        end = _CLOSE.match(plain, match.end()).end()
+        sentence = plain[begin:end].rstrip()
         if _PLAIN_CHANGE.fullmatch(match.group(0)) and (
                 not _PRECEDENT_MENTION.search(sentence) or _ORDER_FORM.search(sentence)):
             continue

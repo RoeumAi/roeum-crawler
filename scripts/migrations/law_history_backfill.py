@@ -131,6 +131,7 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
             overlaps[version.doc_id] = None
             plan["failed"].append(f"{version.doc_id}: {type(exc).__name__}: {exc}")
             out(f"  ⚠ {law['name']} {version.doc_id} 겹침 확인 실패: {type(exc).__name__}: {exc}")
+    stored_no_body: List[tuple] = []  # (순번, 설명) — 저장돼 있으나 이번에 본체 없이 온 시행본
     for i, version in enumerate(versions):
         item = {"version": version, "rows": [], "new_rows": [], "overlap": overlaps.get(version.doc_id), "stats": {}}
         nxt = versions[i + 1] if i + 1 < len(versions) else None
@@ -163,9 +164,12 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
             if stats.get("no_body"):
                 # 같은 응답 모양(no_body)이지만 연혁에서는 이 시행본만 빠지면 앞 판본의 superseded_by·effective_to 와 다음 판본의
                 # previous_version_id 가 빠진 판본을 건너 이어져 재실행해도 고쳐지지 않는다. 그래서 호출처 동작으로 계획 실패(A)로 센다.
+                # 단 이미 저장된 시행본이고 뒤에 새로 넣을 행이 없으면 사슬은 저장된 그대로라 끊기지 않는다 — 경고만(아래 반복 뒤 판정).
                 detail = f"{version.doc_id}: 상세 응답에 법령 본체가 없음(no_body) — 이 시행본이 빠지면 판본 사슬이 끊긴다"
-                if outcome("history_version_no_body") == "fail":
+                if not have and outcome("history_version_no_body") == "fail":
                     plan["failed"].append(detail)
+                elif have:
+                    stored_no_body.append((i, detail))
                 out(f"  ⚠ {law['name']} {detail}")
             elif not built:
                 plan["failed"].append(f"{version.doc_id}: 조문 행이 없음")
@@ -173,6 +177,10 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
             plan["failed"].append(f"{version.doc_id}: {type(exc).__name__}: {exc}")
             out(f"  ⚠ {law['name']} {version.doc_id} 실패: {type(exc).__name__}: {exc}")
         plan["versions"].append(item)
+    # 저장된 시행본이 본체 없이 왔어도, 그 뒤 시행본에 새로 넣을 행이 있으면 새 행의 previous_version_id 가 그 시행본을 건너뛴다 — 그때만 실패.
+    for index, detail in stored_no_body:
+        if any(later["new_rows"] for later in plan["versions"][index + 1:]) and outcome("history_version_no_body") == "fail":
+            plan["failed"].append(detail)
     return plan
 
 

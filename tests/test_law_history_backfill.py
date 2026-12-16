@@ -437,6 +437,21 @@ class RunTest(unittest.TestCase):
         self.assertTrue(result["aborted"])
         self.assertEqual((len(law.docs), law.inserted), (before, 0))
 
+    def test_stored_version_without_body_and_nothing_new_after_is_only_a_warning(self):
+        """이미 다 저장된 V2 가 이후 본체 없이 계속 와도 뒤에 넣을 새 행이 없으면 사슬은 그대로라 --apply 를 영구히 막지 않는다."""
+        class Api(FakeApi):
+            def __call__(self, url, params=None, timeout=None):
+                response = super().__call__(url, params, timeout)
+                if params["target"] == "eflaw" and params.get("MST") == "102":
+                    response.payload = {"Law": {"x": 1}}
+                return response
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            result, lines = self.run_it(law, Api(), apply=True, backup=str(Path(tmp) / "again.jsonl"))
+        self.assertEqual((result["total"]["failed"], result["total"]["no_body"]), (0, 1), lines)
+        self.assertNotIn("aborted", result)
+
     def test_broken_nested_node_in_fully_stored_version_is_only_a_warning(self):
         """이미 다 저장된 시행본에서 항 하나가 비객체여도 행을 만들 원소가 아니므로 --apply 를 막지 않는다."""
         article = {"조문번호": "1", "조문여부": "조문", "조문제목": "목적", "조문내용": "제1조(목적) 이 영은 목적을 정한다.", "항": ["깨짐"]}

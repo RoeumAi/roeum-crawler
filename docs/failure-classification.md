@@ -97,7 +97,7 @@
 | `annex_link_unreadable` | A | 저장 대상 별표의 파일 링크 값이 글자가 아님 |
 | `history_row_unreadable` | A | 연혁 목록 행에서 시행일·일련번호를 못 읽음 |
 | `history_list_empty` | A | 법령ID를 정했는데 연혁 목록에 이 법령 행이 0건(응답 이상) |
-| `history_version_no_body` | A | 연혁 시행본 상세에 본체 키(`법령`)가 없음(그 법령 `--apply` 차단) |
+| `history_version_no_body` | A | 연혁 시행본 상세에 본체 키(`법령`)가 없음(저장 안 된 시행본이거나 뒤 시행본에 새 행이 있으면 실행 전체 `--apply` 차단) |
 | `law_id_unresolved` | A | 이름으로 법령ID를 정하지 못함 |
 | `attachment_body_missing` | A | 본문이 첨부에 있는데 첨부 칸을 못 읽어 본문을 만들 수 없음 |
 | `attachment_annex_unreadable` | A | 별표가 첨부로만 오는 행정규칙(읽을 `별표단위` 없음)의 `첨부파일` 칸이 객체가 아님 |
@@ -133,3 +133,5 @@
 앞 판본의 `superseded_by`·`effective_to` 와 다음 판본의 `previous_version_id` 가 빠진 판본을 건너 이어지고, 이미 저장된 행은 다음 실행에서
 고치지 않아 틀린 사슬이 영구히 남는다. 그래서 분류가 아니라 호출처 동작(사슬이 끊기면 `--apply` 차단)이 다르다. 호출처 표가 분류 단위라
 C 칸에 "연혁만 차단"을 둘 수 없어, 연혁 전용 사유 코드 `history_version_no_body`(A)로 나눠 연혁 A 동작(저장 안 함·`--apply` 차단·`failed`)을 따른다.
+단 그 시행본이 이미 저장돼 있고 뒤 시행본에 새로 넣을 행이 없으면 사슬은 저장된 그대로라 끊기지 않으므로 경고만 낸다(같은 응답이 계속 와도
+모든 법령의 `--apply` 가 영구히 막히지 않게). 계획 실패는 한 법령이라도 있으면 실행 전체를 멈춘다(`run` 의 `aborted`).

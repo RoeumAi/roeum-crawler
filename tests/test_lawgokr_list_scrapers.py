@@ -85,6 +85,20 @@ class LawListTest(Base):
         self.assertTrue(is_extra_law("관공서의공휴일에관한규정"))
         self.assertFalse(is_extra_law("민법 시행령"))
 
+    def test_civic_duty_laws_are_extra_targets_without_decrees(self):
+        # HR 매거진 공민권 칼럼 근거 법령(roeum-manage-server#1368). 시행령 같은 이름은 끌어오지 않는다.
+        from scripts.core.extra_targets import is_extra_law
+        for name in ("공직선거법", "예비군법", "민방위기본법", "민방위 기본법"):
+            self.assertTrue(is_extra_law(name), name)
+        for name in ("공직선거법 시행령", "예비군법 시행령", "민방위기본법 시행령"):
+            self.assertFalse(is_extra_law(name), name)
+
+    def test_branch_article_chunk_id_is_distinct_from_main_article(self):
+        from scripts.core.identifiers import article_chunk_id
+        a, b = article_chunk_id("law", "1", "제6조"), article_chunk_id("law", "1", "제6조의2")
+        self.assertNotEqual(a, b)
+        self.assertTrue(b.startswith("law:1:article:"))
+
     def test_current_extra_targets_match_the_same_under_shared_name_rule(self):
         from scripts.core.extra_targets import EXTRA_ADRULE_NAMES, EXTRA_LAW_NAMES, is_extra_adrule, is_extra_law
         from scripts.core.relations.keys import normalize_name

@@ -153,9 +153,9 @@ class HistoryTest(unittest.TestCase):
         api.history = [row("103", "20200101", status="현행")]
         result = hb.run(args(), FakeLaw(), out=lambda m: None, get=api)
         self.assertEqual((result["total"]["failed"], result["total"]["no_history"]), (0, 1))
-        api.history = [row("101", "20100101")]  # 기준 연도 이전뿐 = 넣을 연혁 시행본 0
+        api.history = [row("101", "20100101")]  # 기준일 이전뿐이어도 기준일에 시행 중이던 판본 하나는 넣는다
         result = hb.run(args(), FakeLaw(), out=lambda m: None, get=api)
-        self.assertEqual((result["total"]["failed"], result["total"]["no_history"]), (0, 1))
+        self.assertEqual((result["total"]["failed"], result["total"]["no_history"]), (0, 0))
         api.history = [row("101", "깨짐")]  # 목록 행을 못 읽음은 이력 없음이 아니다
         result = hb.run(args(), FakeLaw(), out=lambda m: None, get=api)
         self.assertEqual((result["total"]["failed"], result["total"]["no_history"]), (1, 0))

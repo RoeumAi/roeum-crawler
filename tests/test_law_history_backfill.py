@@ -43,6 +43,26 @@ class PlanVersionsTest(unittest.TestCase):
         self.assertEqual(stats["before_since"], 1)
         self.assertEqual(stats["not_history"], 2)
 
+    def test_keeps_latest_version_before_since_date_as_in_force_on_base_day(self):
+        rows = [row("1", "20120701"), row("2", "20140701"), row("3", "20180320")]
+        versions, stats = lh.plan_versions(rows, "005247", 2015)
+        self.assertEqual([(v.mst, v.ef_ymd) for v in versions], [("2", "20140701"), ("3", "20180320")])
+        self.assertEqual(stats["before_since"], 1)
+
+    def test_version_effective_on_base_day_replaces_earlier_one(self):
+        versions, _ = lh.plan_versions([row("1", "20140701"), row("2", "20150101")], "005247", 2015)
+        self.assertEqual([v.mst for v in versions], ["2"])
+
+    def test_no_version_before_base_day(self):
+        versions, stats = lh.plan_versions([row("3", "20180320")], "005247", 2015)
+        self.assertEqual([v.mst for v in versions], ["3"])
+        self.assertEqual(stats["before_since"], 0)
+
+    def test_same_day_before_base_day_uses_latest_promulgation(self):
+        rows = [row("1", "20140701", promulgated="20140101", number="1"), row("2", "20140701", promulgated="20140301", number="2")]
+        versions, _ = lh.plan_versions(rows, "005247", 2015)
+        self.assertEqual([v.mst for v in versions], ["2"])
+
     def test_same_mst_with_several_effective_dates_is_one_version_each(self):
         versions, _ = lh.plan_versions([row("10", "20210101"), row("10", "20220101")], "005247", 2015)
         self.assertEqual([v.doc_id for v in versions], ["10-20210101", "10-20220101"])

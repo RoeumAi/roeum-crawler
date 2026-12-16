@@ -332,7 +332,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog="manual.py import:law-history",
                                      description="법령 과거 시행본을 law 옛 판본 행으로 넣기(기본 미리 보기)")
     parser.add_argument("--law", action="append", help="법령 이름(여러 번 가능, 기본 핵심 18건)")
-    parser.add_argument("--since-year", type=int, default=lh.DEFAULT_SINCE_YEAR, help="이 해 이후 시행본만")
+    parser.add_argument("--since-year", type=int, default=lh.DEFAULT_SINCE_YEAR, help="이 해 1월 1일 이후 시행본만(그날 시행 중이던 판본 하나 포함)")
     parser.add_argument("--limit-versions", type=int, default=0, help="법령마다 가장 오래된 N개 시행본만(시험용)")
     parser.add_argument("--cache-dir", help="상세 응답을 저장·재사용할 폴더(미리 보기와 저장이 같은 응답을 쓰게)")
     parser.add_argument("--pause", type=float, default=1.0, help="상세 호출 사이 쉬는 초")

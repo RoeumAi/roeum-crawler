@@ -1,5 +1,8 @@
 """법령 부제 수집 잡음 제거·공포일/개정 구분 읽기, 운영 1회 정리 도구."""
+import collections
+import os
 import re
+import tempfile
 import types
 import unittest
 
@@ -108,8 +111,15 @@ class FakeCollection:
 
     def _match(self, row, flt):
         for key, cond in flt.items():
+            if key == "$or":
+                if not any(self._match(row, sub) for sub in cond):
+                    return False
+                continue
             value = self._get(row, key)
-            if isinstance(cond, dict) and "$in" in cond:
+            if isinstance(cond, dict) and "$regex" in cond:
+                if not (isinstance(value, str) and re.search(cond["$regex"], value)):
+                    return False
+            elif isinstance(cond, dict) and "$in" in cond:
                 if value not in cond["$in"]:
                     return False
             elif value != cond:
@@ -118,6 +128,13 @@ class FakeCollection:
 
     def find(self, flt, projection=None):
         return [r for r in self.rows if self._match(r, flt)]
+
+    def update_one(self, flt, update):
+        for row in self.rows:
+            if self._match(row, flt):
+                row.update(update["$set"])
+                return types.SimpleNamespace(modified_count=1)
+        return types.SimpleNamespace(modified_count=0)
 
     def update_many(self, flt, update):
         n = 0
@@ -149,13 +166,24 @@ def rows():
     ]
 
 
+def make_db(**colls):
+    return collections.defaultdict(lambda: FakeCollection([]), colls)
+
+
 class MigrationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.count = 0
+
     def args(self, apply=False, report=""):
-        return types.SimpleNamespace(apply=apply, samples=5, report=report)
+        self.count += 1
+        return types.SimpleNamespace(apply=apply, samples=5, report=report,
+                                     backup=os.path.join(self.tmp.name, f"b{self.count}.jsonl") if apply else None)
 
     def test_dry_run_counts_both_sets_and_writes_nothing(self):
         coll = FakeCollection(rows())
-        stat = tool.run(self.args(), {"law": coll}, out=lambda *_: None)
+        stat = tool.run(self.args(), make_db(law=coll), out=lambda *_: None)
         self.assertEqual((stat["a_docs"], stat["a_rows"], stat["a_skipped_empty_rows"]), (1, 2, 1))
         self.assertEqual((stat["b_rows"], stat["b_readable_rows"], stat["b_unreadable_rows"]), (5, 3, 2))
         self.assertEqual(stat["written"], 0)
@@ -164,7 +192,7 @@ class MigrationTest(unittest.TestCase):
 
     def test_apply_fills_blank_fields_then_cleans_and_is_idempotent(self):
         coll = FakeCollection(rows())
-        tool.run(self.args(apply=True), {"law": coll}, out=lambda *_: None)
+        tool.run(self.args(apply=True), make_db(law=coll), out=lambda *_: None)
         self.assertEqual({r["sub_title"] for r in coll.rows[:2]}, {"대통령령 제2호, 2026. 2. 3., 타법개정"})
         self.assertEqual(coll.rows[0]["metadata"]["promulgation_date"], "2026-02-03")
         self.assertEqual(coll.rows[0]["metadata"]["revision_kind"], "타법개정")
@@ -174,14 +202,26 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(coll.rows[4]["metadata"]["promulgation_number"], "5")          # 있는 값은 그대로
         self.assertEqual(coll.rows[5]["metadata"], {})                                   # 못 읽는 부제는 그대로
         self.assertEqual(coll.rows[6]["sub_title"], "현재시행법령확인")                   # 빈 부제가 될 행은 건너뜀
-        again = tool.run(self.args(apply=True), {"law": coll}, out=lambda *_: None)
+        again = tool.run(self.args(apply=True), make_db(law=coll), out=lambda *_: None)
         self.assertEqual(again["written"], 0)
 
     def test_dry_run_count_matches_what_apply_writes(self):
         coll = FakeCollection(rows())
-        preview = tool.run(self.args(), {"law": coll}, out=lambda *_: None)
+        preview = tool.run(self.args(), make_db(law=coll), out=lambda *_: None)
         expected = preview["a_rows"] + sum(preview[f"fill_{k}_rows"] for k in tool.KEYS)
-        self.assertEqual(tool.run(self.args(apply=True), {"law": coll}, out=lambda *_: None)["written"], expected)
+        self.assertEqual(tool.run(self.args(apply=True), make_db(law=coll), out=lambda *_: None)["written"], expected)
+
+    def test_apply_requires_backup(self):
+        args = types.SimpleNamespace(apply=True, samples=5, report="", backup=None)
+        with self.assertRaises(ValueError):
+            tool.run(args, make_db(law=FakeCollection(rows())), out=lambda *_: None)
+
+    def test_backup_keeps_previous_subtitle(self):
+        coll = FakeCollection(rows())
+        args = self.args(apply=True)
+        tool.run(args, make_db(law=coll), out=lambda *_: None)
+        text = open(args.backup, encoding="utf-8").read()
+        self.assertIn("타법개정현재시행법령확인", text)
 
     def test_report_escapes_pipes_and_newlines(self):
         data = rows()
@@ -195,6 +235,41 @@ class MigrationTest(unittest.TestCase):
         self.assertIn("(a)", text)
         self.assertIn("(b)", text)
         self.assertIn("| A법 | 1 |", text)
+
+
+class EntityTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def db(self):
+        return make_db(
+            judgment=FakeCollection([{"_id": 1, "doc_id": "j1", "title": "일&#8231;가정 판정", "sub_title": "중앙 2026부해1", "content": "본문&#8231;"},
+                                     {"_id": 2, "doc_id": "j2", "title": "깨끗한 제목", "sub_title": ""}]),
+            decision=FakeCollection([{"_id": 3, "doc_id": "d1", "title": "A&amp;#8231;B", "sub_title": "", "content": "A&amp;#8231;B"}]),
+            adrule=FakeCollection([{"_id": 4, "doc_id": "a1", "title": "고시&#8231;", "sub_title": ""}]))
+
+    def args(self, apply, name="b.jsonl"):
+        return types.SimpleNamespace(apply=apply, samples=5, report="",
+                                     backup=os.path.join(self.tmp.name, name) if apply else None)
+
+    def test_dry_run_counts_and_writes_nothing(self):
+        db = self.db()
+        stat = tool.run(self.args(False), db, out=lambda *_: None)
+        self.assertEqual((stat["c_rows"], stat["c_count_only_rows"], stat["written"]), (1, 2, 0))
+        self.assertEqual(db["judgment"].rows[0]["title"], "일&#8231;가정 판정")
+
+    def test_apply_decodes_title_only_and_leaves_content_and_count_only_collections(self):
+        db = self.db()
+        args = self.args(True)
+        stat = tool.run(args, db, out=lambda *_: None)
+        row = db["judgment"].rows[0]
+        self.assertEqual((row["title"], row["content"]), ("일\u2027가정 판정", "본문&#8231;"))
+        self.assertEqual(db["decision"].rows[0]["title"], "A&amp;#8231;B")   # 세기만
+        self.assertEqual(db["adrule"].rows[0]["title"], "고시&#8231;")         # 세기만
+        self.assertEqual(stat["written"], 1)
+        self.assertIn("일&#8231;가정 판정", open(args.backup, encoding="utf-8").read())
+        self.assertEqual(tool.run(self.args(True, "again.jsonl"), db, out=lambda *_: None)["written"], 0)  # 멱등
 
 
 if __name__ == "__main__":

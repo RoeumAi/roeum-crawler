@@ -90,7 +90,7 @@ TASKS = [
     Task("fix:law-current-version", "scripts.migrations.law_current_version", "데이터 정비", DRY_RUN_DEFAULT,
          "같은 doc_id 를 쓰는 법령 버전을 나누고 그 때문에 꺼진 현행본을 되살린다"),
     Task("fix:law-subtitle-noise", "scripts.migrations.law_subtitle_noise", "데이터 정비", DRY_RUN_DEFAULT,
-         "법령 부제 끝의 수집 잡음(현재시행법령확인·입법예고안)을 떼고 공포일·개정 구분·공포번호를 채우기(--apply 로 저장)"),
+         "법령 부제 끝의 수집 잡음(현재시행법령확인·입법예고안)을 떼고 공포일·개정 구분·공포번호를 채우고, 제목·부제에 남은 HTML 엔티티(&#8231; 등) 풀기(--apply --backup 으로 저장)"),
     Task("fix:judgment-decision-date", "scripts.migrations.judgment_decision_date", "데이터 정비", DRY_RUN_DEFAULT,
          "주요판정사례 부제에 본문의 판정일을 싣고 놓친 사건번호를 채운다"),
     Task("fix:case-judgment-date", "scripts.migrations.case_judgment_date", "데이터 정비", DRY_RUN_DEFAULT,

@@ -11,6 +11,7 @@ from typing import Callable, Optional
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 
+from scripts.core.entities import decode_entities
 from scripts.core.run_report import call_with_retry, record_failure
 
 LIST_ENDPOINT = "https://nlrc.go.kr/nlrc/mainCase/mainJudgment/list.do"
@@ -51,7 +52,7 @@ def parse_rows(html: str, code: str, detail_base_url: str, name_prefix: str,
         if not jgmt_sn:
             continue
         jgmt_dcsn_se_cd = (row.get("data-jgmt-dcsn-se-cd") or code).strip()
-        title = row.get_text(strip=True)
+        title = decode_entities(row.get_text(strip=True))  # 화면이 &amp;#8231; 로 감싸 내려주면 파서가 한 번 풀어도 &#8231; 가 남는다
         item = {
             "name": re.sub(r'[\\/*?:"<>|]', "", title).strip() if title else f"{name_prefix}_{jgmt_sn}",
             "url": f"{detail_base_url}?jgmtSn={jgmt_sn}&jgmtDcsnSeCd={jgmt_dcsn_se_cd}",

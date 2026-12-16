@@ -68,10 +68,10 @@ def rows_from_api(names: Iterable[str], sleep: Callable = time.sleep, found: Opt
         hit = next((i for i in items if i.get("법령명한글") == name), None)
         if not hit:
             continue
-        if found is not None:
-            found.add(name)
         record = request_json(SERVICE_URL, {"target": "law", "MST": hit["법령일련번호"]})
         articles, _ = parse_articles(record)
+        if found is not None and articles:  # 조문을 실제로 읽은 법령만(읽기 실패는 '법령 없음' 실패로 남긴다)
+            found.add(name)
         second = next((a for a in articles if a["article_number"] == "2"), None)
         if second:
             out[name] = {"law_id": str(hit["법령ID"]), "content": second["content"],

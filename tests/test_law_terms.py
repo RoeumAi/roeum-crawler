@@ -277,3 +277,12 @@ def test_rows_from_api_reports_found_law_without_article_2(monkeypatch):
     found = set()
     assert tool.rows_from_api(["최저임금법 시행령"], sleep=lambda *_: None, found=found) == {}
     assert found == {"최저임금법 시행령"}
+
+
+def test_rows_from_api_unreadable_detail_is_not_found(monkeypatch):
+    import scripts.core.lawgokr_openapi as api
+    monkeypatch.setattr(api, "request_json", lambda url, params: {"LawSearch": {"law": [{"법령명한글": "갑법", "법령일련번호": "1", "법령ID": "9"}]}} if params.get("query") else {})
+    monkeypatch.setattr(tool, "parse_articles", lambda record: ([], None))
+    found = set()
+    tool.rows_from_api(["갑법"], sleep=lambda *_: None, found=found)
+    assert found == set()

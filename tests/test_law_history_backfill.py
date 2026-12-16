@@ -494,6 +494,18 @@ class RunTest(unittest.TestCase):
         self.assertEqual((result["done"]["relinked"], result["done"]["conflicts"]), (0, 1))
         self.assertFalse(getattr(law, "updates", []))
 
+    def test_stored_rows_changed_before_insert_skip_the_whole_law(self):
+        """계획 뒤 넣기 전에 저장 연혁 행이 바뀌었으면 새 행도 넣지 않는다 — 넣고 나서 사슬을 못 고쳐 끊긴 채 남지 않게(리뷰 4차)."""
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            result, _ = self.run_it(law, api)   # 미리 보기 = 계획
+            before_count = len(law.docs)
+            next(d for d in law.docs if d["doc_id"] == "102-20180320")["metadata"]["version"] = 5
+            done = backfill.insert_plan(result["plans"], law, io.StringIO(), out=lambda line: None)
+        self.assertEqual((done["inserted"], len(law.docs)), (0, before_count))
+        self.assertGreater(done["conflicts"], 0)
+
     def test_backup_write_failure_skips_update_of_that_row(self):
         class BadBackup:
             def __init__(self):

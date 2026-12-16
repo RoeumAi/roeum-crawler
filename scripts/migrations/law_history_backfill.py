@@ -330,6 +330,8 @@ def insert_plan(plans: List[dict], collection, backup, out=print) -> dict:
     """계획의 새 행을 시행본 단위로 넣고(넣기 전에 `_id` 를 백업에 남긴다), 법령마다 사슬을 다시 잇는다."""
     done = {"inserted": 0, "failed_versions": [], "relinked": 0, "conflicts": 0, "relink_failed": 0}
     for plan in plans:
+        if plan.get("relink") and stored_changed_since_plan(plan, collection, done, out):
+            continue   # 넣고 나서 사슬을 못 고쳐 끊긴 채 남지 않게, 그 법령은 새 행도 넣지 않는다(리뷰 4차)
         insert_failed = False
         for item in plan["versions"]:
             rows = item["new_rows"]
@@ -352,6 +354,22 @@ def insert_plan(plans: List[dict], collection, backup, out=print) -> dict:
         if plan.get("relink") and not insert_failed:   # 넣기가 끝난 법령만, DB 를 다시 읽어 사슬을 고친다
             relink_law(plan, collection, backup, done, out)
     return done
+
+def stored_changed_since_plan(plan: dict, collection, done: dict, out=print) -> bool:
+    """계획 때 다시 이을 저장 행의 사슬 칸이 지금도 계획의 이전 값과 같은지 본다. 다르거나 읽지 못하면 경합으로 센다."""
+    law = plan["law"]
+    try:
+        now = {str(r["_id"]): chain.chain_of(r) for r in stored_history_rows(collection, law["law_id"])}
+    except Exception as exc:  # noqa: BLE001
+        done["relink_failed"] += 1
+        out(f"  ⚠ {law['name']} 저장 연혁 행 다시 읽기 실패: {type(exc).__name__}: {exc} — 이 법령은 넣지 않는다")
+        return True
+    changed = [row for row, before in plan["relink"] if now.get(str(row["_id"])) != before]
+    if changed:
+        done["conflicts"] += len(changed)
+        out(f"  ⚠ {law['name']}: 계획 뒤 저장 연혁 행 {len(changed)}개가 바뀌어 넣지도 고치지도 않음(경합) — 다시 실행")
+    return bool(changed)
+
 
 def _relink_key(relink) -> set:
     """다시 이을 행 목록을 비교용으로: (_id, 이전 사슬, 새 사슬)."""

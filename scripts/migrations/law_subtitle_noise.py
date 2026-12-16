@@ -7,9 +7,9 @@
 - (a) 부제 끝에 잡음이 붙은 판본(운영 실측 23개): `sub_title` 에서 잡음을 뗀다. 정리하면 빈 문자열이 되는 행은 건너뛰고 따로 센다.
 - (b) 부제가 있는데 `promulgation_date` 가 없거나 null·빈 값인 `law` 행 전부(연혁·판본 가리지 않음): 정리한 부제를
   `<번호>, YYYY. M. D., <구분>` 으로 읽어, 비어 있는 칸(없음·null·빈 값)만 채운다. 못 읽는 부제는 건드리지 않고 센다.
-- (c) 제목·부제에 해제 안 된 HTML 엔티티(`&#8231;` 등)가 남은 행(법령 외 수집 컬렉션 포함, ENTITY_COLLECTIONS): `title`·`sub_title` 만
-  푼다(scripts/core/entities). 심의결정례(`decision`)는 본문이 제목과 같고 행정규칙(`adrule`)은 일부 행의 해시가 제목을 포함하므로
-  미리 보기에서 세기만 하고 쓰지 않는다(일일 수집이 새 버전으로 고친다).
+- (c) 제목·부제에 해제 안 된 HTML 엔티티(`&#8231;` 등)가 남은 행: 수집기가 제목을 푸는 판정·조정(ENTITY_COLLECTIONS)만 `title`·`sub_title` 을
+  푼다(scripts/core/entities). 나머지(ENTITY_COUNT_ONLY)는 미리 보기에서 세기만 한다 — 심의결정례는 일일 수집이 새 버전으로 고치고,
+  행정규칙은 해시에 제목이 들어가며, 그 밖은 수집기가 원문 제목을 다시 보내 고쳐도 되돌아간다.
 - 건드리지 않는 것: 본문·`content_hash`·`source_version_id`·`updated_at`·버전·임베딩 칸.
 - 순서: 칸 채우기를 먼저, `sub_title` 정리를 나중에 한다(중간에 멈춰도 다시 실행하면 이어진다. 칸 채우기는 정리 전 부제로 찾는다).
 - 기본은 미리 보기(읽기만). `--apply --backup <새 파일>` 일 때만 쓴다(쓰기 전 이전 값을 줄마다 JSON 으로 남긴다. 되돌리기: `before` 의 칸을 `_id` 로 `$set`). 미리 보기 건수는 쓰기 조건과 같은 판정으로 센다.
@@ -32,9 +32,13 @@ from scripts.core.law_subtitle import parse_subtitle_meta, strip_subtitle_noise
 
 KEYS = ("promulgation_date", "revision_kind", "promulgation_number")
 # (c) 엔티티 정리 대상. 본문이 제목과 같거나 해시가 제목을 포함하는 컬렉션은 쓰지 않고 센다.
-ENTITY_COLLECTIONS = ("law", "case", "judgment", "mediation_case", "interpretation", "nlrc_decision", "committee_decision",
-                      "nhrck_decision", "ppc_decision", "constitutional_decc", "admin_decc", "legislation_expc")
-ENTITY_COUNT_ONLY = ("decision", "adrule")
+# 쓰는 컬렉션은 일일 수집이 제목을 이미 풀어 저장하는 곳(노동위 목록 `scripts/utils/nlrc_list.py` 를 쓰는 판정·조정)만이다 —
+# 수집기가 원문 제목을 그대로 보내는 컬렉션을 여기서 고치면 다음 수집이 변경으로 보고 새 판을 만들거나 덮어쓴다(리뷰 1차).
+# 법령(`law`)도 세기만 하므로 (a) 부제 잡음 정리와 같은 행을 두 번 쓰지 않는다.
+ENTITY_COLLECTIONS = ("judgment", "mediation_case")
+# 세기만: decision(본문=제목, 일일 수집이 새 판으로 고침)·adrule(해시에 제목)·수집기가 아직 풀지 않는 컬렉션(건수가 있으면 그 수집기부터 고친다)
+ENTITY_COUNT_ONLY = ("decision", "adrule", "law", "case", "interpretation", "nlrc_decision", "committee_decision",
+                     "nhrck_decision", "ppc_decision", "constitutional_decc", "admin_decc", "legislation_expc")
 ENTITY_FILTER = {"$or": [{"title": {"$regex": ENTITY_PATTERN.pattern}}, {"sub_title": {"$regex": ENTITY_PATTERN.pattern}}]}
 ENTITY_PROJECTION = {"_id": 1, "doc_id": 1, "title": 1, "sub_title": 1}
 PROJECTION = {"_id": 0, "doc_id": 1, "title": 1, "sub_title": 1, "metadata.effective": 1,

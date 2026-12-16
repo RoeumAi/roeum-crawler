@@ -353,6 +353,12 @@ def insert_plan(plans: List[dict], collection, backup, out=print) -> dict:
             relink_law(plan, collection, backup, done, out)
     return done
 
+def _relink_key(relink) -> set:
+    """다시 이을 행 목록을 비교용으로: (_id, 이전 사슬, 새 사슬)."""
+    return {json.dumps([str(row["_id"]), chain.dumps_chain(before), chain.dumps_chain(chain.chain_of(row))], sort_keys=True, default=str)
+            for row, before in relink}
+
+
 def relink_law(plan: dict, collection, backup, done: dict, out=print) -> None:
     law = plan["law"]
     try:
@@ -360,6 +366,12 @@ def relink_law(plan: dict, collection, backup, done: dict, out=print) -> None:
     except Exception as exc:  # noqa: BLE001
         done["relink_failed"] += 1
         out(f"  ⚠ {law['name']} 사슬 다시 읽기 실패: {type(exc).__name__}: {exc}")
+        return
+    # 계획(미리 보기·I1~I6 검사) 뒤 그사이 저장 연혁 행이 바뀌었으면 다시 읽은 사슬로 조용히 고치지 않는다 — 검사를 거치지 않은
+    # 사슬이 되므로 그 법령 전체를 경합으로 세고 다시 실행하게 한다(리뷰 3차)
+    if _relink_key(relink) != _relink_key(plan.get("relink") or []):
+        done["conflicts"] += max(len(relink), 1)
+        out(f"  ⚠ {law['name']}: 계획 뒤 저장 연혁 행이 바뀌어 사슬을 고치지 않음(경합) — 다시 실행")
         return
     for row, before in relink:
         meta = row["metadata"]

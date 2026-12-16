@@ -479,6 +479,21 @@ class RunTest(unittest.TestCase):
             result, _ = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
         self.assertEqual((result["done"]["relinked"], result["done"]["conflicts"]), (0, 1))
 
+    def test_stored_rows_changed_between_plan_and_relink_are_conflicts(self):
+        """미리 보기(계획) 뒤 적용 전에 저장 연혁 행이 바뀌면, 다시 읽은 사슬로 조용히 고치지 않고 경합으로 멈춘다(리뷰 3차)."""
+        class Moved(FakeLaw):
+            def insert_many(self, docs, ordered=True):
+                for d in self.docs:
+                    if d["doc_id"] == "102-20180320":
+                        d["metadata"]["version"] = 5   # 계획과 적용 사이에 다른 실행이 바꿈
+                super().insert_many(docs, ordered)
+        with tempfile.TemporaryDirectory() as tmp:
+            base, api = self._front_attach_setup(tmp)
+            law = Moved(base.docs)
+            result, _ = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
+        self.assertEqual((result["done"]["relinked"], result["done"]["conflicts"]), (0, 1))
+        self.assertFalse(getattr(law, "updates", []))
+
     def test_backup_write_failure_skips_update_of_that_row(self):
         class BadBackup:
             def __init__(self):

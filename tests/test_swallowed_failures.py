@@ -20,11 +20,11 @@ def hist_row(ef, mst="1", code="연혁", law_id="L"):
 # 지적 1 — 어차피 빠질 행은 못 읽은 행으로 세지 않는다
 def test_unreadable_history_rows_are_counted_after_history_and_since_year_filters():
     rows = [hist_row("", code="현행"), hist_row("깨짐", code="시행예정"),     # 현행·시행예정(일일 수집 몫)
-            hist_row("2010", mst=""),                                        # 기준 연도 이전(꼬리가 깨져도)
+            hist_row("2010", mst=""),                                        # 기준일 시행본 후보일 수 있는 못 읽는 행(읽을 수 있는 앞선 행이 없다)
             hist_row("20200101", mst="")]                                    # 남은 연혁 행인데 일련번호가 없다
     versions, stats = lh.plan_versions(rows, "L", 2015)
     assert versions == []
-    assert (stats["not_history"], stats["before_since"], stats["unreadable_rows"]) == (2, 1, 1)
+    assert (stats["not_history"], stats["before_since"], stats["unreadable_rows"]) == (2, 0, 2)
 
 
 # 지적 3 — 모양을 보지 않아 칸이 말없이 빠지던 것

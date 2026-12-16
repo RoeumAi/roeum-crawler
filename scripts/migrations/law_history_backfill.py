@@ -205,6 +205,18 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
     for index, detail in unlinked:
         if any(later["new_rows"] for later in plan["versions"][index + 1:]) and outcome("history_version_no_body") == "fail":
             plan["failed"].append(detail)
+    # 새로 넣을 앞 판본이 이미 저장된 뒤 판본보다 앞서면 version 번호가 밀리는데, 저장된 행은 바꾸지 않으므로 v1 이 둘이 되고 사슬이 끊긴다.
+    # 저장 행의 version·previous_version_id·current_version 을 고치는 일은 이 도구가 하지 않는다(기존 행 불변·임베딩 변경 감지). 법령 단위 실패로 멈춘다.
+    built = [item for item in plan["versions"] if item["rows"] or item["overlap"]]
+    for index, item in enumerate(built):
+        if item["overlap"] or item.get("existing_rows") or not item["new_rows"]:
+            continue
+        later = [x for x in built[index + 1:] if not x["overlap"] and x.get("existing_rows")]
+        if later:
+            detail = (f"{item['version'].doc_id}: 이미 저장된 뒤 판본({later[0]['version'].doc_id})보다 앞선 새 판본이라 "
+                      "저장된 행의 version·사슬 칸을 고쳐야 한다(이 도구는 기존 행을 바꾸지 않음) — 사슬이 끊겨 저장하지 않는다")
+            plan["failed"].append(detail)
+            out(f"  ⚠ {law['name']} {detail}")
     return plan
 
 

@@ -63,6 +63,36 @@ class PlanVersionsTest(unittest.TestCase):
         versions, _ = lh.plan_versions(rows, "005247", 2015)
         self.assertEqual([v.mst for v in versions], ["2"])
 
+    def test_current_row_in_force_on_base_day_drops_earlier_history(self):
+        rows = [row("1", "20140701"), row("2", "20100101", status="현행")]
+        versions, stats = lh.plan_versions(rows, "005247", 2015)
+        self.assertEqual(versions, [])
+        self.assertEqual(stats["before_since"], 1)
+        rows = [row("1", "20140701"), row("2", "20150101", status="현행"), row("3", "20180101")]
+        versions, _ = lh.plan_versions(rows, "005247", 2015)
+        self.assertEqual([v.mst for v in versions], ["3"])
+
+    def test_current_row_after_base_day_keeps_in_force_history(self):
+        versions, _ = lh.plan_versions([row("1", "20140701"), row("2", "20200101", status="현행")], "005247", 2015)
+        self.assertEqual([v.mst for v in versions], ["1"])
+
+    def test_unreadable_row_that_could_be_in_force_on_base_day_is_unreadable(self):
+        rows = [row("1", "20120701"), row("2", "20140701"), row("", "20141001")]   # 일련번호 없음, 기준일 직전 해
+        versions, stats = lh.plan_versions(rows, "005247", 2015)
+        self.assertEqual(stats["unreadable_rows"], 1)
+        rows = [row("2", "20140701"), row("3", "2014")]   # 시행일 형식 깨짐
+        self.assertEqual(lh.plan_versions(rows, "005247", 2015)[1]["unreadable_rows"], 1)
+        rows = [row("3", "2014")]   # 읽을 수 있는 기준일 전 행이 없을 때도 후보
+        self.assertEqual(lh.plan_versions(rows, "005247", 2015)[1]["unreadable_rows"], 1)
+
+    def test_unreadable_row_older_than_kept_version_or_covered_is_before_since(self):
+        stats = lh.plan_versions([row("2", "20140701"), row("3", "2010")], "005247", 2015)[1]
+        self.assertEqual(stats["unreadable_rows"], 0)
+        stats = lh.plan_versions([row("2", "20150101"), row("3", "2014")], "005247", 2015)[1]
+        self.assertEqual(stats["unreadable_rows"], 0)
+        stats = lh.plan_versions([row("2", "20100101", status="현행"), row("3", "2014")], "005247", 2015)[1]
+        self.assertEqual(stats["unreadable_rows"], 0)
+
     def test_same_mst_with_several_effective_dates_is_one_version_each(self):
         versions, _ = lh.plan_versions([row("10", "20210101"), row("10", "20220101")], "005247", 2015)
         self.assertEqual([v.doc_id for v in versions], ["10-20210101", "10-20220101"])
@@ -325,6 +355,32 @@ class RunTest(unittest.TestCase):
             self.assertEqual(len(law.docs), 2)
             self.assertEqual({d["chunk_id"]: d["_id"] for d in law.docs if d["chunk_id"] in kept_ids}, kept_ids)
             self.assertEqual(law.docs[-1]["chunk_id"], lost["chunk_id"])
+
+    def test_new_version_before_stored_version_fails_plan_instead_of_duplicating_v1(self):
+        law = FakeLaw()
+        api = FakeApi()
+        later = row("102", "20180320", promulgated="20180320", number="2")
+        api.history = [later]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b.jsonl"))
+            self.assertEqual(law.inserted, 1)
+            api.history = [row("101", "20160101", promulgated="20151201", number="1"), later]   # 앞 판본이 새로 생김
+            result, lines = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
+        self.assertEqual(result["total"]["failed"], 1)
+        self.assertTrue(result.get("aborted"))
+        self.assertEqual(law.inserted, 1)
+        self.assertTrue(any("사슬" in line for line in lines))
+
+    def test_new_versions_after_stored_ones_are_still_added(self):
+        law = FakeLaw()
+        api = FakeApi()
+        api.history = [row("101", "20160101", promulgated="20151201", number="1")]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b.jsonl"))
+            api.history = FakeApi().history[:2]
+            result, _ = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
+        self.assertEqual((result["total"]["failed"], law.inserted), (0, 2))
+        self.assertEqual(law.docs[1]["metadata"]["version"], 2)
 
     def test_overlap_with_other_doc_is_skipped_not_written(self):
         existing = {"doc_id": "102", "chunk_id": "law:102:article:1",

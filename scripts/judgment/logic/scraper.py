@@ -48,7 +48,7 @@ def _parse_detail(html: str) -> dict:
     soup = BeautifulSoup(html, "html.parser")
 
     title_el = soup.select_one(".BD_table th.title")
-    title = clean_text(title_el.get_text(" ", strip=True)) if title_el else ""
+    title = nlrc_detail.clean_title(title_el.get_text(" ", strip=True)) if title_el else ""
 
     data_category = _extract_table_value(soup, "자료구분")
     judgment_points = _extract_table_value(soup, "판정사항")

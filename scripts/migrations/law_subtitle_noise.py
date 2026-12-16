@@ -32,7 +32,7 @@ from scripts.core.law_subtitle import parse_subtitle_meta, strip_subtitle_noise
 
 KEYS = ("promulgation_date", "revision_kind", "promulgation_number")
 # (c) 엔티티 정리 대상. 본문이 제목과 같거나 해시가 제목을 포함하는 컬렉션은 쓰지 않고 센다.
-# 쓰는 컬렉션은 일일 수집이 제목을 이미 풀어 저장하는 곳(노동위 목록 `scripts/utils/nlrc_list.py` 를 쓰는 판정·조정)만이다 —
+# 쓰는 컬렉션은 일일 수집이 제목을 끝까지 풀어 저장하는 곳(판정·조정 — 상세 화면 제목 `nlrc_detail.clean_title`)만이다 —
 # 수집기가 원문 제목을 그대로 보내는 컬렉션을 여기서 고치면 다음 수집이 변경으로 보고 새 판을 만들거나 덮어쓴다(리뷰 1차).
 # 법령(`law`)도 세기만 하므로 (a) 부제 잡음 정리와 같은 행을 두 번 쓰지 않는다.
 ENTITY_COLLECTIONS = ("judgment", "mediation_case")

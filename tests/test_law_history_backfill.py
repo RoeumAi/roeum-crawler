@@ -506,6 +506,21 @@ class RunTest(unittest.TestCase):
         self.assertEqual((done["inserted"], len(law.docs)), (0, before_count))
         self.assertGreater(done["conflicts"], 0)
 
+    def test_stored_row_added_before_insert_skips_the_law(self):
+        """계획 뒤 그 법령에 저장 연혁 행이 새로 생겨도(다시 이을 행 칸은 그대로) 넣지 않는다(리뷰 5차)."""
+        import copy
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            result, _ = self.run_it(law, api)
+            extra = copy.deepcopy(next(d for d in law.docs if d["doc_id"] == "102-20180320"))
+            extra["_id"] = "extra-row"
+            extra["doc_id"] = "103-20170101"
+            law.docs.append(extra)
+            before_count = len(law.docs)
+            done = backfill.insert_plan(result["plans"], law, io.StringIO(), out=lambda line: None)
+        self.assertEqual((done["inserted"], len(law.docs)), (0, before_count))
+
     def test_backup_write_failure_skips_update_of_that_row(self):
         class BadBackup:
             def __init__(self):

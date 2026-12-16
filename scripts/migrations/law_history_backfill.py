@@ -233,6 +233,7 @@ def plan_chain_step(plan: dict, law: dict, collection, out=print) -> None:
         return
     try:
         stored = stored_history_rows(collection, law["law_id"])
+        plan["stored_snapshot"] = stored_snapshot(stored)   # 넣기 직전에 그대로인지 대조한다(stored_changed_since_plan)
         stored_ids = {str(r["_id"]) for r in stored}
         new, relink = chain.plan_chain(stored, candidates)
         new_ids = {r["_id"] for r in new}
@@ -330,7 +331,8 @@ def insert_plan(plans: List[dict], collection, backup, out=print) -> dict:
     """계획의 새 행을 시행본 단위로 넣고(넣기 전에 `_id` 를 백업에 남긴다), 법령마다 사슬을 다시 잇는다."""
     done = {"inserted": 0, "failed_versions": [], "relinked": 0, "conflicts": 0, "relink_failed": 0}
     for plan in plans:
-        if plan.get("relink") and stored_changed_since_plan(plan, collection, done, out):
+        has_rows = any(item["new_rows"] and not item["overlap"] for item in plan["versions"])
+        if (has_rows or plan.get("relink")) and stored_changed_since_plan(plan, collection, done, out):
             continue   # 넣고 나서 사슬을 못 고쳐 끊긴 채 남지 않게, 그 법령은 새 행도 넣지 않는다(리뷰 4차)
         insert_failed = False
         for item in plan["versions"]:
@@ -355,20 +357,29 @@ def insert_plan(plans: List[dict], collection, backup, out=print) -> dict:
             relink_law(plan, collection, backup, done, out)
     return done
 
+def stored_snapshot(rows) -> set:
+    """저장 연혁 행 전체의 (_id, 사슬 칸) — 계획과 적용 사이에 행이 늘거나 줄거나 사슬이 바뀌었는지 한 번에 본다."""
+    return {json.dumps([str(r["_id"]), chain.dumps_chain(chain.chain_of(r))], sort_keys=True, default=str) for r in rows}
+
+
 def stored_changed_since_plan(plan: dict, collection, done: dict, out=print) -> bool:
-    """계획 때 다시 이을 저장 행의 사슬 칸이 지금도 계획의 이전 값과 같은지 본다. 다르거나 읽지 못하면 경합으로 센다."""
+    """계획 때 읽은 그 법령의 저장 연혁 행 전체(행 수·_id·사슬 칸)가 지금도 같은지 본다. 다르거나 읽지 못하면 경합으로 센다.
+
+    다시 이을 행만 보면 그사이 새로 저장된·지워진 연혁 행이나, 계획 때 다시 이을 행이 없던 법령의 변화를 놓친다(리뷰 4·5차)."""
+    if "stored_snapshot" not in plan:
+        return False
     law = plan["law"]
     try:
-        now = {str(r["_id"]): chain.chain_of(r) for r in stored_history_rows(collection, law["law_id"])}
+        now = stored_snapshot(stored_history_rows(collection, law["law_id"]))
     except Exception as exc:  # noqa: BLE001
         done["relink_failed"] += 1
         out(f"  ⚠ {law['name']} 저장 연혁 행 다시 읽기 실패: {type(exc).__name__}: {exc} — 이 법령은 넣지 않는다")
         return True
-    changed = [row for row, before in plan["relink"] if now.get(str(row["_id"])) != before]
-    if changed:
-        done["conflicts"] += len(changed)
-        out(f"  ⚠ {law['name']}: 계획 뒤 저장 연혁 행 {len(changed)}개가 바뀌어 넣지도 고치지도 않음(경합) — 다시 실행")
-    return bool(changed)
+    if now != plan["stored_snapshot"]:
+        done["conflicts"] += max(len(now ^ plan["stored_snapshot"]), 1)
+        out(f"  ⚠ {law['name']}: 계획 뒤 저장 연혁 행이 바뀌어 넣지도 고치지도 않음(경합) — 다시 실행")
+        return True
+    return False
 
 
 def _relink_key(relink) -> set:

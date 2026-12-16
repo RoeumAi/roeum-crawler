@@ -195,3 +195,19 @@ def test_delegation_only_for_a_single_quoted_term():
     for body in ("에 따른 근로자로서 55세 이상인 사람", "에 따른 갑, 을", "에 따른 근로자 가운데 일부"):
         r = extract_definitions(f"제2조(정의)\n① 이 법에서 사용하는 용어의 뜻은 다음과 같다.\n1. \"갑\"이란 「근로기준법」 제2조{body}을 말한다.")
         assert r.definitions[0].delegates_to is None
+
+
+def test_narrowed_or_joined_citations_are_not_delegation():
+    """괄호 제외·관형절·접속·둘째 인용·나열 불일치는 위임이 아니다(references 만)."""
+    from scripts.core.law_terms import _delegate
+    narrowed = [
+        ("「근로기준법」 제2조제1항제1호에 따른 근로자(일용근로자는 제외한다)를 말한다.", ("근로자",)),
+        ("「고용보험법」 제2조에 따른 피보험자인 근로자를 말한다.", ("피보험자",)),
+        ("「산업재해보상보험법」 제3조에 따른 사업을 경영하는 자를 말한다.", ("사업주",)),
+        ("「근로기준법」 제2조제1항제1호에 따른 근로자와 같은 법 제2조에 따른 사용자를 말한다.", ("근로자",)),
+        ("「X법」 제2조에 따른 갑 및 병을 말한다.", ("갑", "을")),
+    ]
+    for body, terms in narrowed:
+        assert _delegate(body, terms) is None, body
+    assert _delegate("「근로기준법」 제2조제1항제1호에 따른 근로자를 말한다.", ("근로자",)) is not None
+    assert _delegate("「X법」 제2조에 따른 갑 및 을을 말한다.", ("갑", "을")) is not None

@@ -39,8 +39,6 @@ _LAW_REF_RE = re.compile(r"「([^」]+)」\s*((?:제\s*\d+\s*조(?:의\s*\d+)?(?
 _DELEGATE_RE = re.compile(
     r"^「(?P<law>[^」]+)」\s*(?P<art>제\s*\d+\s*조(?:의\s*\d+)?(?:\s*제\s*\d+\s*항)?(?:\s*제\s*\d+\s*호(?:의\s*\d+)?)?(?:\s*[가-하]\s*목)?)?"
     r"\s*(?:에\s*따른|에서\s*정의한|에서\s*정하는|에서\s*말하는)\s*(?P<what>.+?)(?:을|를)\s*(?:말한다|뜻한다)\.?$", re.S)
-# 인용 용어 하나(명사구)가 아니라 범위를 좁히는 절이 붙은 꼴(`… 근로자 중 55세 이상인 사람`)은 위임이 아니다
-_NOT_PLAIN_TERM_RE = re.compile(r"[,，、]|(?:^|\s)중(?:\s|$)|가운데|(?:으)?로서")
 _PARA_LIST_HEAD_RE = re.compile(r"용어|뜻은|정의는")
 
 
@@ -152,10 +150,17 @@ def _delegate(body: str, terms: Tuple[str, ...] = ()) -> Optional[Reference]:
     m = _DELEGATE_RE.match(body.strip())
     if not m:
         return None
-    what = m.group("what").strip()
-    # 같이 정의한 용어를 그대로 나열한 꼴(`"근로자", "사용자" 및 "임금"란 …에 따른 근로자, 사용자 및 임금`)은 범위를 좁히지 않는다
-    listed = [x.strip() for x in re.split(r"\s*(?:,|및|또는)\s*", what) if x.strip()]
-    if not (len(terms) > 1 and set(listed) == set(terms)) and _NOT_PLAIN_TERM_RE.search(what):
+    raw = m.group("what").strip()
+    what = re.sub(r"\s+", "", raw)
+    # 허용 목록: 인용한 조문의 용어를 **그대로** 가리킬 때만 위임이다 — 정의하는 용어 하나와 같거나(`"근로자"란 …에 따른 근로자`) 명사 하나이거나,
+    # 같이 정의한 용어들을 그대로 나열한 꼴(`"근로자", "사용자" 및 "임금"란 …에 따른 근로자, 사용자 및 임금`). 괄호 제외·관형절·접속·
+    # 둘째 인용처럼 뜻을 좁히거나 넓히는 꼴은 모두 위임이 아니다(references 만 남는다).
+    normalized = tuple(re.sub(r"\s+", "", x) for x in terms)
+    listed = [x for x in re.split(r",|및|또는", what) if x]
+    # 용어 하나이고 인용한 것이 띄어쓰기·괄호·인용 없는 명사 하나(`"을"이란 「다른법」 제3조에 따른 병`)면 그 법 용어와 같은 뜻이다.
+    single_noun = re.fullmatch(r"[가-힣A-Za-z0-9ㆍ·]+", raw) is not None
+    if not ((len(normalized) == 1 and (what == normalized[0] or single_noun))
+            or (len(normalized) > 1 and sorted(listed) == sorted(normalized))):
         return None
     return Reference(m.group("law").strip(), re.sub(r"\s+", "", m.group("art") or ""))
 

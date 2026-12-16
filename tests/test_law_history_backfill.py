@@ -1,5 +1,6 @@
 """법령 과거 시행본 → law 옛 판본 행(crawler#69): 계획 규칙·행 모양·사슬·미리 보기/저장(가짜 DB, 가짜 Open API)."""
 import json
+import copy
 import tempfile
 import unittest
 from argparse import Namespace
@@ -518,6 +519,47 @@ class RunTest(unittest.TestCase):
                 d["metadata"]["version"] = None
         result, lines = self.run_it(law, Api(True))
         self.assertEqual(result["total"]["failed"], 1, lines)
+
+    def test_stored_no_body_chain_ignores_search_only_child_rows(self):
+        """저장된 V2 에 검색 전용 조각 행(version 없음)이 섞여 있어도 대표 행으로 사슬을 잇고 실패하지 않는다."""
+        self.test_stored_no_body_version_keeps_chain_from_its_stored_rows()
+        Api = self._v2_api
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+        parent = next(d for d in law.docs if "102" in str(d["doc_id"]))
+        child = copy.deepcopy(parent)
+        child["_id"] = "child-1"
+        child["chunk_id"] = f"{parent['chunk_id']}:part:0001"
+        child["metadata"]["search_only"] = True
+        child["metadata"].pop("version", None)
+        law.docs.append(child)
+        with tempfile.TemporaryDirectory() as tmp:
+            result, lines = self.run_it(law, Api(True), apply=True, backup=str(Path(tmp) / "again.jsonl"))
+        self.assertEqual(result["total"]["failed"], 0, lines)
+        v3 = next(d for d in law.docs if "104" in str(d["doc_id"]) and d["article_number"] == parent["article_number"])
+        self.assertEqual(v3["metadata"]["previous_version_id"], parent["_id"])
+
+    def test_unrecoverable_stored_no_body_with_nothing_new_after_is_only_a_warning(self):
+        """사슬 자리를 되살리지 못한 저장된 V2 라도 뒤에 넣을 새 행이 없으면 끊길 것이 없어 막지 않는다."""
+        self.test_stored_no_body_version_keeps_chain_from_its_stored_rows()
+        Api = self._v2_api
+
+        class NoNew(Api):
+            def __init__(self):
+                super().__init__(True)
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, NoNew(), backup=None)  # 미리 보기만: V2 본체 없음이라 첫 실행은 아무것도 안 넣음
+            self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            fuller = Api(True)
+            fuller.no_body = False
+            self.run_it(law, fuller, apply=True, backup=str(Path(tmp) / "second.jsonl"))
+        for d in law.docs:
+            if "102" in str(d["doc_id"]):
+                d["metadata"]["version"] = None
+        result, lines = self.run_it(law, NoNew())
+        self.assertEqual(result["total"]["failed"], 0, lines)
 
     def test_broken_nested_node_in_fully_stored_version_is_only_a_warning(self):
         """이미 다 저장된 시행본에서 항 하나가 비객체여도 행을 만들 원소가 아니므로 --apply 를 막지 않는다."""

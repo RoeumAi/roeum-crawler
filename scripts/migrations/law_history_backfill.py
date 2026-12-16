@@ -76,15 +76,20 @@ def existing_rows(collection, version: lh.Version) -> Dict[str, object]:
 
 
 def stored_chain(collection, version: lh.Version) -> Optional[Dict[str, dict]]:
-    """이 시행본(doc_id)의 저장된 행 조번호 → {_id, version} — 본체 없이 온 저장된 시행본의 사슬 자리를 저장 행에서 되살린다.
+    """이 시행본(doc_id)의 저장된 대표 행 조번호 → {_id, version} — 본체 없이 온 저장된 시행본의 사슬 자리를 저장 행에서 되살린다.
 
-    저장 행 중 하나라도 조번호·정수 version 이 없으면 사슬 자리를 다 되살릴 수 없으므로 None(호출처는 저장 안 된 시행본처럼 실패로 센다).
+    검색 전용 조각 행(`search_only`, 별표 `:part:` 등)은 사슬에 들지 않으므로 뺀다. 남은 행 중 조번호·정수 version 이 없거나 한 조번호에
+    대표 행이 둘 이상이면 어느 행에 이을지 정할 수 없으므로 None(호출처가 판단한다).
     """
-    rows = list(collection.find({"doc_id": version.doc_id}, {"article_number": 1, "metadata.version": 1}))
-    chain = {r.get("article_number"): {"_id": r["_id"], "version": (r.get("metadata") or {}).get("version")} for r in rows}
-    if not rows or any(not key or not isinstance(entry["version"], int) for key, entry in chain.items()):
-        return None
-    return chain
+    rows = list(collection.find({"doc_id": version.doc_id, "metadata.search_only": {"$ne": True}},
+                                {"article_number": 1, "metadata.version": 1}))
+    chain: Dict[str, dict] = {}
+    for r in rows:
+        key, number = r.get("article_number"), (r.get("metadata") or {}).get("version")
+        if not key or not isinstance(number, int) or key in chain:
+            return None
+        chain[key] = {"_id": r["_id"], "version": number}
+    return chain or None
 
 
 def overlap(collection, version: lh.Version) -> Optional[str]:
@@ -143,6 +148,7 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
             overlaps[version.doc_id] = None
             plan["failed"].append(f"{version.doc_id}: {type(exc).__name__}: {exc}")
             out(f"  ⚠ {law['name']} {version.doc_id} 겹침 확인 실패: {type(exc).__name__}: {exc}")
+    unlinked: List[tuple] = []  # (순번, 설명) — 저장됐으나 본체 없이 와 사슬 자리를 되살리지 못한 시행본
     for i, version in enumerate(versions):
         item = {"version": version, "rows": [], "new_rows": [], "overlap": overlaps.get(version.doc_id), "stats": {}}
         nxt = versions[i + 1] if i + 1 < len(versions) else None
@@ -182,16 +188,23 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
                 if chain is not None:
                     previous.update(chain)
                     out(f"  ⚠ {law['name']} {version.doc_id}: 본체 없이 왔으나 저장된 행으로 사슬을 잇는다(no_body)")
-                else:
+                elif not have:
                     if outcome("history_version_no_body") == "fail":
                         plan["failed"].append(detail)
                     out(f"  ⚠ {law['name']} {detail}")
+                else:
+                    # 저장돼 있으나 사슬 자리를 되살리지 못함: 뒤 시행본에 새로 넣을 행이 있을 때만 그 행이 이 시행본을 건너뛰므로 실패(반복 뒤 판정)
+                    unlinked.append((i, detail))
+                    out(f"  ⚠ {law['name']} {detail} (저장 행으로 사슬 자리를 되살리지 못함)")
             elif not built:
                 plan["failed"].append(f"{version.doc_id}: 조문 행이 없음")
         except Exception as exc:  # noqa: BLE001 - 한 시행본 실패는 기록하고 나머지를 본다
             plan["failed"].append(f"{version.doc_id}: {type(exc).__name__}: {exc}")
             out(f"  ⚠ {law['name']} {version.doc_id} 실패: {type(exc).__name__}: {exc}")
         plan["versions"].append(item)
+    for index, detail in unlinked:
+        if any(later["new_rows"] for later in plan["versions"][index + 1:]) and outcome("history_version_no_body") == "fail":
+            plan["failed"].append(detail)
     return plan
 
 

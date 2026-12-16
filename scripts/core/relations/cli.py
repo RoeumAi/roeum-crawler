@@ -61,6 +61,11 @@ def cmd_sync_decisions(args) -> int:
     """행정해석·노동위 판정·재결이 인용한 판례(저장 종류는 case_citation). 일일 단계에는 없다."""
     owner_ids = [o for o in args.owner.split(",") if o] if args.owner else None
     collections = [c for c in args.collection.split(",") if c] or None
+    from scripts.core.relations.decision_citation import DECISION_COLLECTIONS
+    bad = [c for c in collections or [] if c not in DECISION_COLLECTIONS]
+    if bad:
+        print(f"지원하지 않는 컬렉션: {bad} (지원: {', '.join(DECISION_COLLECTIONS)}) — 아무것도 쓰지 않았습니다", file=sys.stderr)
+        return 2
     summary = run_decision_sync(_db(), apply=args.apply, collections=collections, owner_ids=owner_ids, force=args.force)
     mode = "저장" if args.apply else "미리 보기(쓰기 없음)"
     print(f"[{mode}] {summary.as_dict()}")

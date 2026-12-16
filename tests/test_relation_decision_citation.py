@@ -89,3 +89,44 @@ def test_csv_round_trip_only_confirmed_with_reviewer():
     assert cc.confirmed_targets(text) == {}
     reviewed = text.replace("pending", "confirmed").replace(",,,", ",홍길동,2026-12-18,", 1)
     assert cc.confirmed_targets(reviewed) == {"casenum:대법원|2006다13070": ["casenum:대법원|2012다89399"]}
+
+# ---- 1차 리뷰 반영 ----
+def test_constitutional_court_is_not_inherited_by_ordinary_docket():
+    assert keys("헌재 2004헌바1, 2006다2") == ["casenum:헌법재판소|2004헌바1"]
+    assert keys("대법원 2004다1, 2006다2") == ["casenum:대법원|2004다1", "casenum:대법원|2006다2"]
+
+def test_old_and_family_case_codes_are_read():
+    assert keys("대법원 1988. 5. 10. 선고 87다카2429 판결") == ["casenum:대법원|87다카2429"]
+    for code in ("므", "스", "르", "드", "느", "추", "그", "오", "카", "재다", "모", "다카", "누", "두", "도", "마", "라"):
+        assert keys(f"대법원 2010{code}123 판결") == [f"casenum:대법원|2010{code}123"], code
+    assert keys("대법원 2010부해123 판결") == []
+
+def test_unknown_collection_fails_before_anything_is_written():
+    import pytest
+    from scripts.core.relations import cli
+    class Boom:
+        def __getitem__(self, name):
+            raise AssertionError("DB 를 건드리면 안 됨")
+    with pytest.raises(ValueError):
+        dc.run_decision_sync(Boom(), apply=True, collections=["interpretation", "nope"])
+    class Args: apply = False; owner = ""; collection = "interpretation,nope"; force = False; sample = 0
+    cli._db = lambda: Boom()
+    assert cli.cmd_sync_decisions(Args()) == 2
+
+def test_generic_change_sentence_and_order_are_not_candidates():
+    plain = [{"doc_type": "이유", "content": "원심판결 중 피고 패소 부분을 다음과 같이 변경한다."}]
+    assert cc.candidates(1, DECIDER, plain) == []
+    order = [{"doc_type": "주문", "content": "대법원 2007. 6. 15. 선고 2006다13070 판결 중 이 부분을 변경한다."}]
+    assert cc.candidates(1, DECIDER, order) == []
+    assert cc.declaration_sentences("제1심판결을 변경한다. 피고는 지급하라.") == []
+    assert len(cc.declaration_sentences("대법원 2007. 6. 15. 선고 2006다13070 판결은 이를 변경한다.")) == 1
+
+def test_cited_precedent_before_paren_period_is_not_a_target():
+    body = ("임금이 아니다(대법원 2005. 9. 9. 선고 2004다41217 판결 참조). 그러나 대법원 2007. 6. 15. 선고 2006다13070 판결은 "
+            "이 판결의 견해에 배치되는 범위 내에서 변경하기로 한다.")
+    rows = cc.candidates(1, DECIDER, [{"doc_type": "이유", "content": body}])
+    assert [r["target_key"] for r in rows] == ["casenum:대법원|2006다13070"]
+
+def test_decided_at_of_uses_effective_or_none():
+    assert dc.decided_at_of([{"metadata": {}}, {"metadata": {"effective": "2020-01-02"}}]) == "2020-01-02"
+    assert dc.decided_at_of([{"metadata": {}}, {}]) is None

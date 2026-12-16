@@ -14,7 +14,11 @@ from scripts.core.relations import decision_citation as dc
 
 # 변경 선언 문장의 끝. "제1심판결을 …변경하기로 하여"(하급심 주문)·"…방식으로 변경하기로 결의"는 "한다" 로 끝나지 않아 걸러진다.
 _DECLARE = re.compile(r"변경하기로\s*한다|변경한다|변경함이?\s*(?:상당|타당)하다")
-_SENTENCE_START = re.compile(r"(?<=[가-힣]다)\.\s+")
+_SENTENCE_START = re.compile(r"(?<=[가-힣]다)\.\s+|(?<=\))\.\s+")  # '…판결 참조). ' 도 문장 끝
+# '변경한다' 만으로는 주문·하급심의 "…부분을 다음과 같이 변경한다"와 구별되지 않아, 앞에 대법원 판결 언급이 있는 문장만 선언으로 본다.
+_PLAIN_CHANGE = re.compile(r"변경한다")
+_PRECEDENT_MENTION = re.compile(r"당원|대법원|\d{2,4}\s*[가-힣]{1,3}\s*\d{1,7}\s*(?:전원합의체\s*)?판결")
+_ORDER_FORM = re.compile(r"다음과\s*같이|제1심|원심|원고|피고|항소|상고")
 _PARTIAL = re.compile(r"\s중\s|부분")
 _CSV_COLUMNS = ["decider_key", "decider_doc_id", "decider_decided_at", "target_key", "scope", "status", "reviewer",
                 "reviewed_at", "note", "sentence"]
@@ -29,7 +33,11 @@ def declaration_sentences(text: str) -> List[str]:
         head = plain[:match.start()]
         starts = list(_SENTENCE_START.finditer(head))
         begin = starts[-1].end() if starts else 0
-        found.append(plain[begin:match.end()])
+        sentence = plain[begin:match.end()]
+        if _PLAIN_CHANGE.fullmatch(match.group(0)) and (
+                not _PRECEDENT_MENTION.search(sentence) or _ORDER_FORM.search(sentence)):
+            continue
+        found.append(sentence)
     return found
 
 
@@ -42,6 +50,8 @@ def candidates(doc_id, subtitle: str, sections: Iterable[dict]) -> List[dict]:
         return []
     seen, rows = set(), []
     for section in sorted(sections, key=lambda s: 0 if s.get("doc_type") == "이유" else 1):
+        if section.get("doc_type") == "주문":
+            continue
         for sentence in declaration_sentences(section.get("content") or ""):
             if sentence in seen:
                 continue

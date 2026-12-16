@@ -33,9 +33,12 @@ _REGIONS = ("서울", "서울중앙", "서울동부", "서울서부", "서울남
             "수원", "춘천", "청주", "전주", "제주", "창원", "의정부", "마산", "대구서부", "부산동부", "서울가정")
 _VALID_COURT = re.compile(r"^(?:대법원|헌법재판소|특허법원|(?:" + "|".join(_REGIONS) +
                           r")(?:고등법원|지방법원|행정법원|가정법원)(?:[가-힣]{1,4}지원)?)$")
-# 사건부호(민·형·행정·가사·헌재 사건). 노동위 사건부호(부해 등)나 숫자+글자 우연 일치는 제외한다.
-_CASE_CODES = frozenset("""다 도 누 두 구 구합 구단 구함 나 노 가합 가단 가소 고합 고단 고정 후 허 카합 카기 카단 마 라 모 재다 재두 재누 재도
-헌가 헌나 헌다 헌라 헌마 헌바 헌사 헌아 헌자 헌타""".split())
+# 사건부호(대법원 재판사무 규칙의 사건별 부호문자: 민사·형사·행정·가사·특허·신청·재심·헌재). 이 저장소에는 `parse_case_refs` 쪽 목록이 없어
+# 여기가 유일한 출처다. 노동위 사건부호(부해 등)나 숫자+글자 우연 일치는 제외한다.
+_BASE = "가 나 다 라 마 바 사 아 자 차 카 타 파 하 구 누 두 도 로 모 오 초 노 고 후 허 느 드 르 므 브 스 으 즈 추 그 너 더 러 머 버 서 어 저 처 커 터 퍼 허".split()
+_COMPOUND = "가합 가단 가소 나합 고합 고단 고정 고약 고약전 구합 구단 구함 카합 카단 카기 카확 카담 카조 카불 카경 카공 카임 카열 카명 다카 느합 느단 드합 드단 라합 머합 비합".split()
+_CASE_CODES = frozenset(_BASE + _COMPOUND + ["재" + c for c in _BASE + _COMPOUND] +
+                        ["헌가", "헌나", "헌다", "헌라", "헌마", "헌바", "헌사", "헌아", "헌자", "헌타"])
 # 법원 이름 끝과 사건번호 사이에 올 수 있는 글(선고일·"선고"·판결 종류·앞서 적힌 같은 목록의 번호).
 _GAP = re.compile(r"^[\s\d.,ㆍ·\-~()（）\[\]년월일선고자판결결정전원합의체및또는각]*$")
 _MAX_GAP = 60
@@ -66,6 +69,8 @@ def scan_case_refs(text: str):
             if before:
                 start, end, name = before[-1]
                 gap = ct._DOCKET.sub(" ", plain[end:match.start()])
+                if name == "헌법재판소":
+                    name = ""  # 헌재 사건이 아닌 번호에 헌재를 잇지 않는다(`parse_case_refs` 와 같다)
                 if _VALID_COURT.match(name) and len(gap) <= _MAX_GAP and _GAP.match(gap):
                     court = name
             if not court:
@@ -91,6 +96,10 @@ def decision_source_hash(rows: List[dict]) -> str:
     return source_hash(rows)
 
 
+def decided_at_of(rows: List[dict]) -> Optional[str]:
+    """문서의 결정일. 지금은 `metadata.effective` 뿐이고 없으면 None(#130 머지 뒤 `parse_decision_meta` 로 대체할 자리)."""
+    return next((e for e in (str((r.get("metadata") or {}).get("effective") or "") for r in rows) if e), None)
+
 def build_decision_doc(collection: str, doc_id, rows: List[dict], now: Optional[str] = None) -> Optional[dict]:
     """한 문서의 모든 섹션 행 → 관계 문서. 인용이 없으면 None."""
     seen: Dict[str, dict] = {}
@@ -100,7 +109,7 @@ def build_decision_doc(collection: str, doc_id, rows: List[dict], now: Optional[
     edges = list(seen.values())
     if not edges:
         return None
-    decided = next((e for e in (str((r.get("metadata") or {}).get("effective") or "") for r in rows) if e), None)
+    decided = decided_at_of(rows)
     owner = {"key": f"doc:{collection}:{doc_id}", "collection": collection, "doc_id": str(doc_id),
              "case_key": None, "decided_at": decided}
     source = {"type": "parsed", "hash": source_hash(rows), "citation_parser": ct.CITATION_PARSER_VERSION,
@@ -138,12 +147,14 @@ def _batches(collection, doc_ids: list) -> Iterable[tuple]:
 def run_decision_sync(database, *, apply: bool, collections: Optional[Iterable[str]] = None,
                       owner_ids: Optional[List[str]] = None, force: bool = False) -> CaseSummary:
     """미리 보기(`apply=False`)는 아무것도 쓰지 않는다. 판례 인용과 같은 요약·급감 보류·삭제 보류 규칙."""
+    names = list(collections or DECISION_COLLECTIONS)
+    bad = [n for n in names if n not in DECISION_COLLECTIONS]
+    if bad:  # 앞 컬렉션을 쓰기 전에, DB 에 닿기 전에 전부 검사한다
+        raise ValueError(f"지원하지 않는 컬렉션: {bad}")
     summary = CaseSummary()
     store = RelationStore(database)
     wanted = set(map(str, owner_ids)) if owner_ids else None
-    for name in collections or DECISION_COLLECTIONS:
-        if name not in DECISION_COLLECTIONS:
-            raise ValueError(f"지원하지 않는 컬렉션: {name}")
+    for name in names:
         collection = database[name]
         live = sorted(collection.distinct("doc_id", ROW_FILTER), key=str)
         stored = stored_owners(store, name)

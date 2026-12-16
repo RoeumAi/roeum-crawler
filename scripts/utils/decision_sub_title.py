@@ -23,10 +23,14 @@ FIELDS = ("case_number", "effective", "result")
 _HYPHEN_LIKE = "‐‑‒–—―−﹣－"
 _HYPHEN_SPACES = re.compile(rf"\s*([{_HYPHEN_LIKE}-])\s*")
 _DATE = re.compile(r"^(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?$")
-_CONSTITUTIONAL_CASE = re.compile(r"(\d{2,4}헌[가-힣]{1,2}\d+)\s*$")
+_CONSTITUTIONAL_CASE = re.compile(r"(?<!\d)(\d{2,4}헌[가-힣]{1,2}\d+)")
+# 재결·해석례 번호 낱말: 기관 접두 글자(제특행심 …)가 붙을 수 있고 숫자로 끝난다. '제…호' 장식은 앞뒤에서 벗긴다.
+_NUMBER_TOKEN = re.compile(r"[가-힣]*\d[\d-]*\d")
+_COUNT_NOISE = re.compile(r"외\s*\d+\s*건|\(\s*\d+\s*건\s*\)|(?<![\d-])\d+\s*건")
+_DATE_LIKE = re.compile(r"^[\d\s.]*$")
 # 행정심판 재결 결과 — 닫힌 낱말만 받는다("민원인" 같은 당사자 칸을 결과로 오인하지 않게).
 _ADMIN_RESULT = re.compile(
-    r"^(?:일부\s*)?(?:인용|기각|각하|취하|취소|변경|이행|확인|심판절차종료|조정|화해)(?:\s*(?:재결|결정))?$")
+    r"^(?:일부\s*)?(?:인용|기각|각하|취하|취소|변경|이행|확인|심판절차종료|조정|화해|기타)(?:\s*(?:재결|결정))?$")
 _MAX_RESULT_LEN = 30
 
 def _cells(sub_title: str) -> list[str]:
@@ -45,12 +49,33 @@ def parse_date_cell(cell: str) -> str:
         return ""
 
 def _head_number(head: str) -> str:
-    """첫 칸 '기관 번호' 에서 숫자가 든 마지막 낱말(하이픈은 '-' 로, 하이픈 주변 공백은 없앤다)."""
+    """첫 칸 '기관 번호' 에서 번호 모양 낱말 첫 매치(하이픈은 '-' 로). '외 N건'·'(N건)' 은 무시, '제…호' 는 벗긴다."""
     joined = _HYPHEN_SPACES.sub("-", re.sub(f"[{_HYPHEN_LIKE}]", "-", head.strip()))
-    for token in reversed([t for t in re.split(r"\s+", joined) if t]):
-        if re.search(r"\d", token):
+    joined = _COUNT_NOISE.sub(" ", joined)
+    for token in re.split(r"[\s()]+", joined):
+        token = re.sub(r"^제(?=\d)", "", token)
+        token = re.sub(r"(?<=\d)호$", "", token)
+        if _NUMBER_TOKEN.fullmatch(token):
             return token
     return ""
+
+def _tail_cells(cells: list[str]) -> list[str]:
+    """날짜 칸 뒤의 비어 있지 않은 칸들. 날짜를 못 읽었으면 날짜 모양(깨진 날짜 포함) 칸만 건너뛴 나머지."""
+    idx = next((i for i in range(1, len(cells)) if parse_date_cell(cells[i])), -1)
+    if idx > 0:
+        rest = cells[idx + 1:]
+    else:
+        rest = cells[1:]
+        while rest and _DATE_LIKE.match(rest[0]):
+            rest = rest[1:]
+    return [c for c in rest if c]
+
+def has_result_cell(collection: str, sub_title: str) -> bool:
+    """결과 칸이 있는 부제인가(해석례는 결과 칸이 없다). 백필 미리 보기가 '읽은 비율' 분모로 쓴다."""
+    if collection not in ("admin_decc", "constitutional_decc"):
+        return False
+    cells = _cells(sub_title)
+    return bool(cells) and bool(_tail_cells(cells))
 
 def parse_decision_meta(collection: str, sub_title: str) -> dict:
     """{'case_number', 'effective', 'result'} 중 읽은 것만."""
@@ -70,10 +95,10 @@ def parse_decision_meta(collection: str, sub_title: str) -> dict:
     idx = next((i for i in range(1, len(cells)) if parse_date_cell(cells[i])), -1)
     if idx > 0:
         meta["effective"] = parse_date_cell(cells[idx])
-        tail = [c for c in cells[idx + 1:] if c]
-        result = tail[0] if len(tail) == 1 else ""
-        if result and len(result) <= _MAX_RESULT_LEN and not re.search(r"\d", result):
-            if collection == "constitutional_decc" or (
-                    collection == "admin_decc" and _ADMIN_RESULT.match(result)):
-                meta["result"] = result
+    tail = _tail_cells(cells)
+    result = tail[0] if len(tail) == 1 else ""
+    if result and len(result) <= _MAX_RESULT_LEN and not re.search(r"\d", result):
+        if collection == "constitutional_decc" or (
+                collection == "admin_decc" and _ADMIN_RESULT.match(result)):
+            meta["result"] = result
     return meta

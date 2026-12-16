@@ -1,4 +1,5 @@
 """테스트용 가짜 MongoDB. 네트워크·실제 DB 없이 저장 로직의 결과 행을 확인한다."""
+import re
 
 
 def _get(doc, path):
@@ -53,6 +54,10 @@ def _match(filter_, doc):
                 if op == "$ne" and value == arg:
                     return False
                 if op == "$exists" and _has(doc, key) != bool(arg):
+                    return False
+                if op == "$not" and _match({key: arg}, doc):
+                    return False
+                if op == "$regex" and not (isinstance(value, str) and re.search(arg, value)):
                     return False
         elif value != cond:
             return False

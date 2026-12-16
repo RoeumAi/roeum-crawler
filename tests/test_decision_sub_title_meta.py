@@ -38,6 +38,22 @@ class ParseTest(unittest.TestCase):
         self.assertNotIn("effective", parse("constitutional_decc", "전원재판부 2019헌바454, 2022 . . ."))
         self.assertNotIn("effective", parse("admin_decc", "A 1-1, 2023. 2. 30."))
 
+    def test_review_samples(self):
+        # 헌재: 번호 뒤 '등'·'(병합)' 이 붙어도 칸 안 첫 번호
+        self.assertEqual(parse("constitutional_decc", "전원재판부 2019헌바454 등, 2022. 10. 27.")["case_number"], "2019헌바454")
+        self.assertEqual(parse("constitutional_decc", "전원재판부 2019헌바454(병합), 2022. 10. 27.")["case_number"], "2019헌바454")
+        # 재결: '제…호' 장식 제거, '외 N건'·'(N건)' 무시, 기관 접두 글자 유지
+        self.assertEqual(parse("admin_decc", "경기도행정심판위원회 제2017-982호, 2017. 7. 31.")["case_number"], "2017-982")
+        self.assertEqual(parse("admin_decc", "중앙행정심판위원회 2020-13097 외 1건, 2020. 9. 5.")["case_number"], "2020-13097")
+        self.assertEqual(parse("admin_decc", "중앙행정심판위원회 2020-13097 (3건), 2020. 9. 5.")["case_number"], "2020-13097")
+        self.assertEqual(parse("legislation_expc", "법제처 24-0605 외 1건, 2024. 9. 13.")["case_number"], "24-0605")
+        self.assertEqual(parse("admin_decc", "제주특별자치도행정심판위원회 제특행심2012-17 , 인용"),
+                         {"case_number": "제특행심2012-17", "result": "인용"})
+        self.assertEqual(parse("admin_decc", "국민권익위원회 2017-13134, 2017. 12. 12., 기타"),
+                         {"case_number": "2017-13134", "effective": "2017-12-12", "result": "기타"})
+        self.assertEqual(parse("constitutional_decc", "지정재판부 2018헌바15, 0 . . ., 각하"),
+                         {"case_number": "2018헌바15", "result": "각하"})
+
     def test_unreadable(self):
         self.assertEqual(parse("admin_decc", ""), {})
         self.assertEqual(parse("case", "대법원 2020다1, 2020. 1. 1."), {})
@@ -64,7 +80,7 @@ class BackfillTest(unittest.TestCase):
             {**base, "doc_id": "2", "sub_title": "이상한 부제", "title": "b", "metadata": {"updated_at": "t"}}]
         self.db["constitutional_decc"].docs += [
             {**base, "doc_id": "3", "sub_title": "전원재판부 2019헌바454, 2022. 10. 27.", "title": "c",
-             "metadata": {"updated_at": "t", "effective": "keep"}}]
+             "metadata": {"updated_at": "t", "effective": "2020-01-02"}}]
 
     def run_tool(self, apply):
         return tool.run(SimpleNamespace(apply=apply, samples=5), self.db, out=lambda *a: None)
@@ -83,15 +99,62 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual(self.db["admin_decc"].docs[0]["metadata"]["updated_at"], "t")
         self.assertEqual(self.db["admin_decc"].docs[1]["metadata"], {"updated_at": "t"})
         c = self.db["constitutional_decc"].docs[0]["metadata"]
-        self.assertEqual((c["effective"], c["case_number"]), ("keep", "2019헌바454"))
+        self.assertEqual((c["effective"], c["case_number"]), ("2020-01-02", "2019헌바454"))
 
+
+class BlankAndBadRowsTest(unittest.TestCase):
+    def setUp(self):
+        self.db = FakeDBBulk()
+        sub = "국민권익위원회 2000-01715, 2000. 9. 13., 기각"
+        self.db["admin_decc"].docs += [
+            {"doc_id": "1", "sub_title": sub, "title": "a", "metadata": {"case_number": "", "result": None, "effective": "2000-9-13"}},
+            {"doc_id": "2", "sub_title": sub, "title": "b", "metadata": None},
+            {"doc_id": "3", "sub_title": sub, "title": "c", "metadata": {"case_number": "keep", "effective": "2000-09-13", "result": "인용"}},
+            {"doc_id": "4", "sub_title": sub, "title": "d"}]
+
+    def run_tool(self, apply, out=lambda *a: None):
+        return tool.run(SimpleNamespace(apply=apply, samples=5), self.db, out=out)
+
+    def test_preview_and_apply_share_blank_rule(self):
+        stat = self.run_tool(False)["admin_decc"]
+        # 빈 문자열·null·키 없음·0패딩 아닌 날짜를 같이 센다
+        self.assertEqual((stat["case_number 채울 문서"], stat["effective 채울 문서"], stat["result 채울 문서"]), (3, 3, 3))
+        self.assertEqual(stat["effective 형식 고침"], 1)
+        self.assertEqual(stat["metadata 비객체 행"], 1)
+        self.assertEqual(stat["결과 칸 있는 부제 중 읽은 비율"], "4/4 (100%)")
+
+    def test_apply_fills_blank_and_bad_format_and_survives_null_metadata(self):
+        lines = []
+        stat = self.run_tool(True, out=lines.append)["admin_decc"]
+        docs = {d["doc_id"]: d for d in self.db["admin_decc"].docs}
+        self.assertEqual(docs["1"]["metadata"], {"case_number": "2000-01715", "result": "기각", "effective": "2000-09-13"})
+        self.assertEqual(docs["4"]["metadata"], {"case_number": "2000-01715", "effective": "2000-09-13", "result": "기각"})
+        self.assertEqual(docs["3"]["metadata"]["case_number"], "keep")
+        self.assertIsNone(docs["2"]["metadata"])
+        self.assertGreaterEqual(stat["쓰기 오류"], 1)
+        self.assertTrue(any("쓰기 오류" in line for line in lines))
+        self.assertEqual(lines[-1], "적용 끝")
+
+    def test_continues_to_next_collection_after_error(self):
+        self.db["constitutional_decc"].docs.append(
+            {"doc_id": "9", "sub_title": "전원재판부 2019헌바454, 2022. 10. 27.", "title": "x", "metadata": {}})
+        self.run_tool(True)
+        self.assertEqual(self.db["constitutional_decc"].docs[0]["metadata"]["case_number"], "2019헌바454")
 
 class FakeDBBulk(FakeDB):
     def __missing__(self, name):
         coll = super().__missing__(name)
 
         def bulk_write(ops, ordered=False):
-            n = sum(coll.update_many(op._filter, op._doc).modified_count for op in ops)
+            from pymongo.errors import BulkWriteError
+            n, errs = 0, []
+            for op in ops:
+                try:
+                    n += coll.update_many(op._filter, op._doc).modified_count
+                except (AttributeError, TypeError):   # metadata 가 null 이라 $set 할 수 없는 행
+                    errs.append({"errmsg": "Cannot create field in element {metadata: null}"})
+            if errs:
+                raise BulkWriteError({"nModified": n, "writeErrors": errs})
             return SimpleNamespace(modified_count=n)
         coll.bulk_write = bulk_write
         return coll

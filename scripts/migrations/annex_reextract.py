@@ -27,7 +27,7 @@ from scripts.core.annex_reextract import (  # noqa: E402
     EST_USD_PER_PAGE, apply_reextract, estimated_pages, judge, needs_review, pick_annex, reasons,
 )
 from scripts.core.lawgokr_annex import (  # noqa: E402
-    TABLE_RESTORED_QUALITY, annex_articles, record_reference_text, unreadable_annexes,
+    TABLE_RESTORED_QUALITY, annex_articles, assess_record, record_reference_text,
 )
 from scripts.core.lawgokr_stable_id import fetch_record  # noqa: E402
 from scripts.migrations.annex_backfill import write_backup  # noqa: E402
@@ -90,7 +90,7 @@ def run(db, args, *, fetch: Optional[Callable] = None, extract: Optional[Callabl
             "annexes": len(targets), "docs": len({str(r["doc_id"]) for r in targets}),
             "pages": sum(estimated_pages(r) for r in targets), "review_rows": sum(review.values()),
             "fixable_review_rows": sum(review.get((str(r["doc_id"]), str(r["article_number"])), 0) for r in targets),
-            "ok": 0, "held": 0, "errors": 0, "written": 0, "failed": 0, "cost_usd": 0.0,
+            "ok": 0, "held": 0, "errors": 0, "warnings": 0, "written": 0, "failed": 0, "cost_usd": 0.0,
             "review_rows_fixed": 0}
         out(f"[{name}] 대상 별표 {stat['annexes']}개(문서 {stat['docs']}건) · 읽을 쪽 어림 {stat['pages']}쪽 · "
             f"재검토 필요 행 전체 {stat['review_rows']}행 중 대상 별표가 가진 것 {stat['fixable_review_rows']}행")
@@ -109,13 +109,17 @@ def run(db, args, *, fetch: Optional[Callable] = None, extract: Optional[Callabl
                     time.sleep(interval)
             record = records[doc_id]
             body = document_body(collection, kind, row["doc_id"])
-            unreadable = unreadable_annexes(kind.collection, record, body=body)
-            if unreadable:  # 번호가 겹치는 별표는 하나가 빠지면 순번이 밀려 다른 원본을 고를 수 있다
+            assessment = assess_record(kind.collection, record, body=body)
+            if assessment.failures:  # 번호가 겹치는 별표는 하나가 빠지면 순번이 밀려 다른 원본을 고를 수 있다
                 stat["errors"] += 1
-                out(f"    ! 상세 응답을 다 읽지 못함: {'; '.join(unreadable)}")
+                out(f"    ! 상세 응답을 다 읽지 못함: {'; '.join(assessment.failures)}")
                 continue
             annex = (pick_annex(kind.annexes(record, body), number)
                      if record else None)
+            if annex is None and any(f.reason == "no_body" for f in assessment.warnings):  # 본체가 없는 응답처럼 읽을 별표가 없는 것은 오류가 아니라 경고다
+                stat["warnings"] += 1
+                out(f"    ? 응답 모양 경고(다시 받아도 같음): {', '.join(f.reason for f in assessment.warnings)}")
+                continue
             if annex is None:
                 stat["errors"] += 1
                 out(f"    ! 원본을 찾지 못함({'상세 API 조회 실패' if record is None else '상세 응답에 이 별표 없음'})")
@@ -178,6 +182,7 @@ def run(db, args, *, fetch: Optional[Callable] = None, extract: Optional[Callabl
         if do_extract:
             out(f"[{name}] 저장 대상 {stat['ok']} · 보류 {stat['held']} · 오류 {stat['errors']} · "
                 f"재검토 필요 행 {stat['review_rows']} → {stat['review_rows'] - stat['review_rows_fixed']}(저장 대상 반영) · "
+                f"응답 모양 경고 {stat['warnings']} · "
                 f"추출 비용 ${stat['cost_usd']:.4f}" + (f" · 저장 {stat['written']} · 저장 실패 {stat['failed']}"
                                                          if args.apply else ""))
         else:

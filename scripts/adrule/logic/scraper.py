@@ -21,7 +21,8 @@ from scripts.core.identifiers import article_chunk_id, normalize_article_number
 from scripts.adrule.logic.attachment_body import POINTER, attachment_need, notice_files, stated_period
 from scripts.core.annex_units import is_unlisted_annex_number, stored_body
 from scripts.core.lawgokr_annex import (
-    adrule_annexes, annex_metadata, attachment_field_unreadable, collect_annex_articles, download_and_extract, stored_unrestored_annexes,
+    adrule_annexes, annex_metadata, attachment_field_unreadable, collect_annex_articles, download_and_extract, stored_total_articles,
+    stored_unrestored_annexes,
 )
 from scripts.core.run_report import note_annex
 from scripts.core.lawgokr_document_saver import (  # noqa: F401 - split_articles_by_number 는 기존 import 경로 유지
@@ -406,7 +407,8 @@ def save_to_mongodb(chunks: list, doc_title: str, doc_id: str, url: str, dept_co
 
         # 변경 감지 포함 upsert (law.py와 동일한 버전관리 경로)
         action = save_articles(repo, articles, build_doc=build_doc, log_action=log_action,
-                               source_url=url, annex_failed=annex_failed, logger=logger)
+                               source_url=url, annex_failed=annex_failed, logger=logger,
+                               min_total=stored_total_articles(repo.collection, doc_id) if annex_failed else 0)
         if action and target.replace_rows:
             written_chunk_ids += _skipped_form_rows(repo, doc_id, adrule_annexes(lawgokr_record, body), annex_rows)
             retired = repo.retire_rows_outside(doc_id, written_chunk_ids)

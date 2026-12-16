@@ -1100,3 +1100,17 @@ def test_list_kind_filter_matches_detail_rule():
     rows = [{"관련법령일련번호": "1", "별표번호": "000100", "별표종류": " 별표 "},
             {"관련법령일련번호": "1", "별표번호": "000200", "별표종류": "서식"}]
     assert dict(annex_audit.listed_annexes(rows)["1"]) == {"별표1": 1}
+
+
+class TestBodylessResponseIsAWarningNotAMismatch:
+    """2차 3번: 정비 도구가 본체 없는 응답(no_body, C)을 번호 불일치로 세지 않고 경고 건수로 남긴다."""
+
+    def test_daily_fill_counts_no_body_as_warning_not_unmatched(self, db, monkeypatch):
+        save_many_laws(db, monkeypatch, 1)
+        items, listed = many(1)
+        report = start_run_report("law")
+        failed = annex_audit.audit_skipped("law", items, db=db, get=list_api(listed),
+                                           fetch=lambda t, d: {"다른": "응답"})
+        assert failed == []
+        assert (report.annex_counts["unmatched"], report.annex_counts["no_body"]) == (0, 1)
+        assert report.annex_counts["missing_documents"] == 0 and report.annex_counts["failed"] == 0

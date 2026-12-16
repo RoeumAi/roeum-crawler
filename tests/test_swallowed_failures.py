@@ -45,25 +45,19 @@ def test_well_shaped_meta_blocks_are_not_reported():
     assert unreadable_meta_parts({"법령": {"제개정이유": "", "기본정보": {}}}) == []
 
 
-# 지적 4 — 행정규칙 첨부파일이 객체가 아니어도 저장 전체가 끝나지 않는다. 별표 단위 유무와 관계없이 보고한다(C)
+# 같은 `첨부파일` 비객체 모양: 별표가 첨부로만 오는 문서(읽을 별표단위 없음)는 A, 별표가 별표단위에서 오면 C(2차 7번)
 @pytest.mark.parametrize("files", ["글", ["a.pdf"], 3])
-def test_non_object_attachment_block_is_reported_as_shape_warning_not_an_exception(files):
+def test_non_object_attachment_block_is_a_failure_when_annexes_come_only_from_attachments(files):
     record = {"AdmRulService": {"첨부파일": files}}
     assert adrule_attachment_files(record, lambda stem: True) == {}
     assert adrule_annexes(record, "") == []
-    assert [f.reason for f in record_findings("adrule", record)] == ["attachment_field_shape"]
-    assert unreadable_annexes("adrule", record) == []  # 실패가 아니다(다시 받아도 같다)
+    assert [f.reason for f in record_findings("adrule", record)] == ["attachment_annex_unreadable"]
+    assert len(unreadable_annexes("adrule", record)) == 1
     assert skipped_annexes("adrule", record) == {}
     report = start_run_report("adrule")
     rows, failed = collect_annex_articles("adrule", record, Mock(), doc_id="9", title="고시")
-    assert (rows, failed) == ([], 0)
-    assert report.annex_counts["attachment_field_shape"] == 1 and not report.document_details
-
-
-def test_non_object_attachment_block_is_reported_even_when_annex_units_are_readable():
-    record = {"AdmRulService": {"별표": {"별표단위": [{"별표번호": "0001", "별표내용": "| 표 |"}]}, "첨부파일": "글"}}
-    assert [f.reason for f in record_findings("adrule", record)] == ["attachment_field_shape"]
-    assert unreadable_annexes("adrule", record) == []
+    assert (rows, failed) == ([], 1)
+    assert "adrule:doc:9" in report.document_details
 
 
 def test_image_body_document_with_unreadable_attachment_block_fails_instead_of_saving_screen_text():

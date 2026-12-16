@@ -15,7 +15,7 @@ import logging
 import re
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
-from typing import Callable, Collection, Optional
+from typing import Callable, Collection, NamedTuple, Optional
 
 import requests
 
@@ -133,10 +133,29 @@ def record_findings(kind: str, record: Optional[dict], *, links: bool = True, bo
         return [Finding("no_body", f"상세 응답에 {BODY_KEYS[kind]} 본체가 없음")]
     findings = annex_findings(service, links=links, body_text=body,
                               attachments=(kind == "adrule") if attachments is None else attachments)
-    if kind == "adrule" and attachment_field_unreadable(record):  # 별표 단위 유무와 관계없이 첨부 목록을 못 읽는다
-        findings.append(Finding("attachment_field_shape", "첨부파일 칸을 읽을 수 없음"))
+    if kind == "adrule" and attachment_field_unreadable(record):
+        # 같은 응답 모양이라도 별표를 첨부로만 받는 문서(읽을 별표단위 없음)는 다시 받아야 별표를 고를 수 있어 A,
+        # 별표가 별표단위에서 오면 첨부 칸은 별표와 관계없어 C 다(본문이 첨부에 있으면 스크레이퍼가 attachment_body_missing 으로 A)
+        reason = "attachment_field_shape" if dict_units(raw_units(service)) else "attachment_annex_unreadable"
+        findings.append(Finding(reason, "첨부파일 칸을 읽을 수 없음"))
     return findings
 
+
+class Assessment(NamedTuple):
+    """상세 응답을 읽은 결과: failures = 실패(A)의 설명, warnings = 경고(C)의 Finding."""
+    failures: list
+    warnings: list
+
+def assess_record(kind: str, record: Optional[dict], **kwargs) -> Assessment:
+    """record_findings 를 분류표로 가른다. 정비 도구가 호출처마다 다르게 가르지 않게 하는 입구다."""
+    findings = record_findings(kind, record, **kwargs)
+    return Assessment(details(findings), [f for f in findings if outcome(f.reason) == "warn"])
+
+def note_warnings(assessment: Assessment, logger, doc_id=None) -> None:
+    """경고(C)를 사유 코드 건수로 남기고 기록한다. 다시 받아도 같은 원자료 모양이라 실패로 세지 않는다."""
+    for finding in assessment.warnings:
+        note_annex(finding.reason)
+        logger.warning(f"별표 응답 모양 경고({finding.reason}): {finding.detail} doc_id={doc_id}")
 
 def unreadable_annexes(kind: str, record: Optional[dict], **kwargs) -> list[str]:
     """record_findings 중 실패(A: 다시 받으면 고쳐질 수 있다)로 남길 것의 설명. 비어 있지 않으면 그 문서의 별표는 쓰지 않는다."""
@@ -374,6 +393,16 @@ def _pages(numbers) -> str:
     return ",".join(str(n) for n in numbers)
 
 
+def stored_total_articles(collection, doc_id) -> int:
+    """이 문서(doc_id)의 켜진 저장 행이 가진 `total_articles` 중 가장 큰 값(없으면 0). 별표를 못 읽어 건너뛰는 실행이 새 행의
+    total_articles 를 이 값보다 낮추지 않게 하는 기준이다(저장된 별표 행의 번호·개수와 어긋나지 않게)."""
+    try:
+        rows = collection.find({"doc_id": doc_id, "metadata.is_active": True}, {"metadata.total_articles": 1})
+        return max((int((row.get("metadata") or {}).get("total_articles") or 0) for row in rows), default=0)
+    except Exception as e:  # noqa: BLE001 - 저장은 계속한다(값을 못 읽으면 낮출 수 있다는 경고만)
+        logger.warning(f"저장된 total_articles 조회 실패: doc_id={doc_id}: {type(e).__name__}: {e}")
+        return 0
+
 def collect_annex_articles(kind: str, record: Optional[dict], logger,
                            extract: Optional[Callable[[bytes, str], dict]] = None,
                            doc_id: Optional[str] = None, title: str = "",
@@ -390,12 +419,9 @@ def collect_annex_articles(kind: str, record: Optional[dict], logger,
         logger.error("별표 목록 조회 실패(Open API) — 다음 실행에서 다시 시도")
         failed(LAWGOKR_API_ERROR, "별표 목록 조회 실패")
         return [], 1
-    findings = record_findings(kind, record, body=body)
-    for finding in findings:
-        if outcome(finding.reason) == "warn":  # 다시 받아도 같은 원자료 모양(C): 건수만 남기고 진행한다
-            note_annex(finding.reason)
-            logger.warning(f"별표 응답 모양 경고({finding.reason}): {finding.detail} doc_id={doc_id}")
-    unreadable = details(findings)
+    assessment = assess_record(kind, record, body=body)
+    note_warnings(assessment, logger, doc_id)  # 다시 받아도 같은 원자료 모양(C): 건수만 남기고 진행한다
+    unreadable = assessment.failures
     for detail in unreadable:
         logger.error(f"별표 응답 읽기 실패: {detail}")
     for key, count in skipped_annexes(kind, record).items():

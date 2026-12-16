@@ -141,7 +141,7 @@ class SaveIntegrationTest(unittest.TestCase):
         with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \
              patch.object(law_scraper, "UnifiedDocumentRepository", return_value=repo), \
              patch.object(law_scraper, "fetch_record", return_value={"법령": {}}), \
-             patch.object(law_scraper, "law_document_meta", side_effect=ValueError("boom")), \
+             patch("scripts.core.law_meta.law_document_meta", side_effect=ValueError("boom")), \
              patch.object(law_scraper, "collect_annex_articles", return_value=([], 0)):
             report = start_run_report("law")
             self.assertNotEqual(law_scraper.save_to_mongodb(doc), "")
@@ -477,7 +477,7 @@ class BackfillTest(unittest.TestCase):
         lines = []
         stat = tool.run(self.db, apply=True, unset_vanished=True, doc_ids={"285279-20261008"},
                         fetch=self.fetch, sleep=lambda s: None, out=lines.append)
-        self.assertEqual((stat["no_law_body"], stat["written"]), (0, 1))
+        self.assertEqual((stat["no_body"], stat["written"]), (0, 1))
         self.assertNotIn("forms", rep["metadata"])
         self.assertNotIn("abbreviation", rep["metadata"])
         sample = next(line for line in lines if "[표본]" in line)
@@ -516,7 +516,8 @@ class BackfillTest(unittest.TestCase):
 
     def test_one_broken_document_does_not_stop_the_rest(self):
         from unittest.mock import patch
-        real = tool.law_document_meta
+        from scripts.core import law_meta
+        real = law_meta.law_document_meta
 
         def parse(record):
             if record == "깨짐":
@@ -524,7 +525,7 @@ class BackfillTest(unittest.TestCase):
             return real(record)
         self.db["law"].docs.append(law_row(7, "100", "1", 0))  # 정렬상 285279 보다 앞
         self.fetch = lambda target, mst: "깨짐" if mst == "100" else RECORD if mst == "285279" else None
-        with patch.object(tool, "law_document_meta", parse):
+        with patch.object(law_meta, "law_document_meta", parse):
             stat = self.run_tool(apply=True)
         self.assertEqual((stat["meta_exception"], stat["parse_failed"], stat["written"]), (1, 0, 1))
 

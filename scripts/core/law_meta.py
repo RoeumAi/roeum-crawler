@@ -21,7 +21,7 @@
 """
 import html
 import re
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from scripts.core.annex_units import (
     LINK_KEYS, annex_findings, annex_number, dict_units, file_url, form_list_units, is_annex_unit, is_deleted_title,
@@ -167,8 +167,7 @@ def meta_findings(record: Optional[dict]) -> List[Finding]:
         if not is_empty(basic.get(label)) and not isinstance(basic.get(label), str):
             shapes.append(f"{label} 값을 읽을 수 없음")
     # 마지막 값: 칸이 목록으로 바로 와도 파서가 읽는가(parse_addenda 만 그렇다)
-    for label, outer, list_ok in (("부칙단위", law.get("부칙"), True), ("부서단위", basic.get("연락부서"), False),
-                                  ("조문단위", law.get("조문"), False)):
+    for label, outer, list_ok in (("부칙단위", law.get("부칙"), True), ("부서단위", basic.get("연락부서"), False)):
         if is_empty(outer):
             continue
         if isinstance(outer, dict):
@@ -177,13 +176,34 @@ def meta_findings(record: Optional[dict]) -> List[Finding]:
             count = unreadable_items(outer) if list_ok and isinstance(outer, list) else 1
         if count:
             shapes.append(f"{label} 중 읽을 수 없는 원소 {count}개")
+    # 조문 칸·조문단위 원소는 연혁(version_unreadable)과 같은 응답 모양이라 같은 사유 코드(A)다
+    articles = law.get("조문")
+    if not is_empty(articles):
+        count = unreadable_items(articles.get("조문단위")) if isinstance(articles, dict) else 1
+        if count:
+            findings.append(Finding("unit_unreadable", f"조문단위 중 읽을 수 없는 원소 {count}개" if isinstance(articles, dict)
+                                    else "조문 칸을 읽을 수 없음"))
     return findings + [Finding("meta_shape", detail) for detail in shapes]
-
 
 def unreadable_meta_parts(record: Optional[dict]) -> List[str]:
     """meta_findings 의 설명 전부(실패·경고 구분 없이). 구분은 `failure_class.outcome(finding.reason)` 이 한다."""
     return [finding.detail for finding in meta_findings(record)]
 
+
+def read_document_meta(record: Optional[dict]) -> Tuple[Dict[str, Any], List[Finding]]:
+    """(읽은 칸, 읽지 못한 것의 Finding 목록) — 문서 단위 칸을 읽는 모든 호출처(일일 수집·연혁·`fix:law-meta`)의 단일 입구.
+
+    `meta_findings` 와 `law_document_meta` 를 따로 지켜 부른다. 한쪽의 예외가 다른 쪽이 이미 모은 판정(서식 목록 A 등)을 덮지
+    않고, 예외는 `meta_exception`(C)으로 합쳐진다. 해석 예외면 읽은 칸이 없다({})."""
+    findings: List[Finding] = []
+    try:
+        findings = meta_findings(record)
+    except Exception as e:  # noqa: BLE001 - 판정 자체의 예외도 다시 받아도 같다(C)
+        findings = [Finding("meta_exception", f"{type(e).__name__}: {e}")]
+    try:
+        return law_document_meta(record), findings
+    except Exception as e:  # noqa: BLE001
+        return {}, findings + [Finding("meta_exception", f"{type(e).__name__}: {e}")]
 
 def law_document_meta(record: Optional[dict]) -> Dict[str, Any]:
     """상세 API 응답 전체 → 대표 행 metadata 에 넣을 칸. 법령 본체가 없으면 빈 dict(아무것도 쓰지 않는다)."""

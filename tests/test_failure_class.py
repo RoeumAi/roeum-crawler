@@ -10,7 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_doc_table_matches_reasons():
-    rows = re.findall(r"^\| `(\w+)` \| ([ABC]) \| (.+) \|$", (ROOT / "docs/failure-classification.md").read_text(), re.M)
+    text = (ROOT / "docs/failure-classification.md").read_text()
+    section = text[text.index("\n## 사유 코드\n"):]
+    rows = re.findall(r"^\| `(\w+)` \| ([ABC]) \| (.+) \|$", section, re.M)
     assert {code: (cls, desc) for code, cls, desc in rows} == {k: (c, d) for k, (c, d) in REASONS.items()}
 
 

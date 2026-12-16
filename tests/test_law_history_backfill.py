@@ -146,7 +146,7 @@ class BuildRowsTest(unittest.TestCase):
     def test_broken_document_meta_keeps_rows(self):
         from unittest.mock import patch
         expected, _ = lh.build_rows(record(), self.version, now=NOW, doc_meta=False)
-        with patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), \
+        with patch("scripts.core.law_meta.law_document_meta", side_effect=ValueError("boom")), \
              self.assertLogs(lh.logger, "WARNING"):
             rows, stats = lh.build_rows(record(), self.version, now=NOW)
         self.assertEqual(rows, expected)
@@ -333,7 +333,7 @@ class RunTest(unittest.TestCase):
         """메타 해석 예외는 다시 받아도 같다(C): 경고·건수만 남기고 시행본을 넣는다."""
         from unittest.mock import patch
         lines = []
-        with patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), \
+        with patch("scripts.core.law_meta.law_document_meta", side_effect=ValueError("boom")), \
              self.assertLogs(lh.logger, "WARNING"):
             result = backfill.run(args(), FakeLaw(), out=lines.append, get=FakeApi())
         total = result["total"]
@@ -346,7 +346,7 @@ class RunTest(unittest.TestCase):
         law = FakeLaw()
         before = len(law.docs)
         with tempfile.TemporaryDirectory() as tmp, \
-             patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), \
+             patch("scripts.core.law_meta.law_document_meta", side_effect=ValueError("boom")), \
              self.assertLogs(lh.logger, "WARNING"):
             backup = Path(tmp) / "backup.jsonl"
             result = backfill.run(args(apply=True, backup=str(backup)), law, out=lambda line: None, get=FakeApi())
@@ -354,10 +354,10 @@ class RunTest(unittest.TestCase):
         self.assertGreater(len(law.docs), before)
 
     def test_law_without_history_rows_is_counted_not_failed(self):
-        """개정 이력이 없는 법령(연혁 목록에 이 법령 행 0)은 B: 건수만 세고 --apply 를 막지 않는다."""
+        """개정 이력이 없는 법령(목록에 이 법령 행은 있으나 넣을 연혁 시행본 0)은 B: 건수만 세고 --apply 를 막지 않는다."""
         lines = []
         api = FakeApi()
-        api.history = []
+        api.history = [row("103", "20200101", status="현행")]
         result = backfill.run(args(), FakeLaw(), out=lines.append, get=api)
         self.assertEqual((result["total"]["failed"], result["total"]["no_history"]), (0, 1))
 

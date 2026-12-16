@@ -21,7 +21,7 @@ from scripts.core import provenance as prov
 from scripts.core.database.source_versioning import enrich_source_document
 from scripts.core.identifiers import article_chunk_id
 from scripts.core.failure_class import is_empty, outcome
-from scripts.core.law_meta import iso_day, law_document_meta, meta_findings
+from scripts.core.law_meta import iso_day, read_document_meta
 from scripts.core.annex_units import raw_units, unreadable_items
 from scripts.core.lawgokr_annex import law_annexes, unreadable_annexes
 from scripts.core.relations.keys import normalize_name
@@ -271,6 +271,9 @@ def build_rows(record: dict, version: Version, *, now: Optional[datetime] = None
     """한 시행본의 `law` 행 목록(조문 → 별표 순)과 센 값. `_id`·`version`·`previous_version_id` 는 사슬을 이을 때 붙인다."""
     now = now or datetime.now()
     articles, stats = parse_articles(record)
+    if not isinstance((record or {}).get("법령"), dict):  # no_body(C): 읽을 본체가 없어 이 시행본은 넣지 않고 건수만 센다
+        stats["no_body"] = 1
+        return [], stats
     annexes, annex_stats = parse_annexes(record)
     stats.update(annex_stats)
     unreadable, unreadable_count = version_unreadable(record)
@@ -291,17 +294,16 @@ def build_rows(record: dict, version: Version, *, now: Optional[datetime] = None
     source["license_note"] = LICENSE_NOTE
     meta_extra: Dict[str, Any] = {}
     if doc_meta:
-        # 메타 칸의 알 수 없는 모양·해석 예외는 다시 받아도 같다(C). 경고와 건수만 남기고 판본은 넣는다 — 서식 목록의 단위·링크(A)는
-        # 위 version_unreadable 이 이미 실패로 남긴다.
-        try:
-            meta_extra = law_document_meta(record)
-            shapes = [f.detail for f in meta_findings(record) if outcome(f.reason) == "warn"]
-            if shapes:
-                logger.warning("문서 단위 칸 모양 경고(meta_shape): doc_id=%s: %s", version.doc_id, "; ".join(shapes))
-                stats["doc_meta_warned"] = 1
-        except Exception:  # noqa: BLE001 - 부가 칸 해석 실패로 판본을 버리지 않는다
-            logger.warning("문서 단위 칸 해석 예외(meta_exception): doc_id=%s", version.doc_id, exc_info=True)
+        # 메타 칸의 알 수 없는 모양·해석 예외는 다시 받아도 같다(C): 경고와 건수만 남기고 읽은 칸은 넣는다. 서식 목록·조문 단위·링크(A)는
+        # 판본의 대표 행에 들어갈 칸이 빠지는 것이라 계획의 실패로 남겨 --apply 를 막는다(stats["meta_unreadable"]).
+        meta_extra, found = read_document_meta(record)
+        shapes = [f.detail for f in found if outcome(f.reason) == "warn"]
+        if shapes:
+            logger.warning("문서 단위 칸 경고(C): doc_id=%s: %s", version.doc_id, "; ".join(shapes))
             stats["doc_meta_warned"] = 1
+        failed_meta = [f.detail for f in found if outcome(f.reason) == "fail" and f.detail not in unreadable]
+        if failed_meta:
+            stats["meta_unreadable"] = failed_meta
 
     rows = []
     for idx, entry in enumerate(entries, 1):

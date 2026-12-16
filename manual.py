@@ -79,6 +79,9 @@ TASKS = [
     Task("relation:report", "scripts.core.relations.cli", "법령 관계 정보", READ_ONLY,
          "검수용 CSV: 해석 못 한 위임 대상 목록", ("report",)),
 
+    Task("terms:definitions", "scripts.migrations.law_term_definitions", "법령 용어", READ_ONLY,
+         "핵심 법령 현행판 제2조(정의)에서 용어 정의를 뽑아 건수·못 읽은 호·CSV 로 보기(쓰기 없음, --source db|api)"),
+
     # 데이터 정비(문단·텍스트 정리 — 순서는 docs/manual-tasks.md)
     Task("fix:rescrape-paragraphs", "scripts.migrations.rescrape_paragraphs", "데이터 정비", DRY_RUN_DEFAULT,
          "문단 없이 한 줄로 저장된 재결례·결정례·판례를 원문에서 다시 받아 문단 살리기"),

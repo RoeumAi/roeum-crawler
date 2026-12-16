@@ -476,6 +476,35 @@ class RunTest(unittest.TestCase):
             result, lines = self.run_it(law, Api(True), backup=None)
         self.assertEqual((result["total"]["failed"], result["total"]["no_body"]), (0, 1), lines)
 
+    def test_stored_no_body_version_keeps_chain_from_its_stored_rows(self):
+        """V1·V2 저장 뒤 V2 가 본체 없이 오고 V3 가 새로 들어오면, V3 행은 V1 이 아니라 저장된 V2 행에 이어진다(실패 아님)."""
+        class Api(FakeApi):
+            def __init__(self, with_v3):
+                super().__init__()
+                self.history = [row("101", "20160101", promulgated="20151201", number="1"),
+                                row("102", "20180320", promulgated="20180320", number="2")]
+                if with_v3:
+                    self.history.append(row("104", "20190101", promulgated="20181201", number="3"))
+                self.history.append(row("103", "20210101", status="현행"))
+                self.no_body = with_v3
+
+            def __call__(self, url, params=None, timeout=None):
+                response = super().__call__(url, params, timeout)
+                if self.no_body and params["target"] == "eflaw" and params.get("MST") == "102":
+                    response.payload = {"Law": {"x": 1}}
+                return response
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            v2 = {d["article_number"]: d for d in law.docs if "102" in str(d["doc_id"])}
+            result, lines = self.run_it(law, Api(True), apply=True, backup=str(Path(tmp) / "again.jsonl"))
+        self.assertEqual(result["total"]["failed"], 0, lines)
+        v3 = [d for d in law.docs if "104" in str(d["doc_id"])]
+        self.assertTrue(v3)
+        for d in v3:
+            self.assertEqual(d["metadata"]["previous_version_id"], v2[d["article_number"]]["_id"])
+            self.assertEqual(d["metadata"]["version"], v2[d["article_number"]]["metadata"]["version"] + 1)
+
     def test_broken_nested_node_in_fully_stored_version_is_only_a_warning(self):
         """이미 다 저장된 시행본에서 항 하나가 비객체여도 행을 만들 원소가 아니므로 --apply 를 막지 않는다."""
         article = {"조문번호": "1", "조문여부": "조문", "조문제목": "목적", "조문내용": "제1조(목적) 이 영은 목적을 정한다.", "항": ["깨짐"]}

@@ -20,7 +20,7 @@ REASONS = {
     "annex_block_unreadable": (A, "`별표` 칸이 객체가 아님"),
     "annex_link_unreadable": (A, "저장 대상 별표의 파일 링크 값이 글자가 아님"),
     "history_row_unreadable": (A, "연혁 목록 행에서 시행일·일련번호를 못 읽음"),
-    "history_version_no_body": (A, "연혁 시행본 상세에 본체 키(`법령`)가 없음(저장 안 된 시행본이거나 뒤 시행본에 새 행이 있으면 실행 전체 `--apply` 차단)"),
+    "history_version_no_body": (A, "연혁 시행본 상세에 본체 키(`법령`)가 없음(저장 안 된 시행본이면 실행 전체 `--apply` 차단, 저장된 시행본은 저장 행으로 사슬을 잇고 경고)"),
     "history_list_empty": (A, "법령ID를 정했는데 연혁 목록에 이 법령 행이 0건(응답 이상)"),
     "law_id_unresolved": (A, "이름으로 법령ID를 정하지 못함"),
     "attachment_body_missing": (A, "본문이 첨부에 있는데 첨부 칸을 못 읽어 본문을 만들 수 없음"),

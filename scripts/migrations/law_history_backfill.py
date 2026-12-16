@@ -187,9 +187,15 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
                 # 단 이미 저장된 시행본이면 그 저장 행에서 조번호별 사슬 자리(_id·version)를 되살려 뒤 시행본이 그 행에 이어지게 한다 —
                 # 사슬이 끊기지 않으므로 경고만. 저장 안 된 시행본만 실패다.
                 detail = f"{version.doc_id}: 상세 응답에 법령 본체가 없음(no_body) — 이 시행본이 빠지면 판본 사슬이 끊긴다"
-                chain = stored_chain(collection, version) if have else None
-                if chain is not None:
-                    previous.update(chain)
+                recovered = stored_chain(collection, version) if have else None
+                if recovered is not None:
+                    # 앞 붙이기로 이 저장 행의 version 이 다시 매겨질 수 있다: 뒤 행이 재연결 뒤 값에 이어지게 version 을 chain.link 기준으로 바꾼다
+                    relinked_versions = {str(r["_id"]): r["metadata"]["version"] for r in chain.link(
+                        stored_history_rows(collection, law["law_id"])
+                        + [r for it in plan["versions"] if not it["overlap"] for r in it["new_rows"]])}
+                    for slot in recovered.values():
+                        slot["version"] = relinked_versions.get(str(slot["_id"]), slot["version"])
+                    previous.update(recovered)
                     out(f"  ⚠ {law['name']} {version.doc_id}: 본체 없이 왔으나 저장된 행으로 사슬을 잇는다(no_body)")
                 elif not have:
                     if outcome("history_version_no_body") == "fail":
@@ -398,7 +404,7 @@ def run_undo(args, collection, out=print) -> dict:
         + ("" if args.apply else " — 실행하려면 --undo <백업> --apply"))
     if not args.apply:
         return result
-    relinked = deleted = 0
+    relinked = deleted = relink_failed = 0
     for op in ops["relinks"]:
         doc, ok = current(op)
         if not ok:
@@ -406,11 +412,36 @@ def run_undo(args, collection, out=print) -> dict:
         update = {"$set": {f"metadata.{k}": v for k, v in op["before"].items()}}
         if collection.update_one(chain.relink_filter(doc["_id"], doc["metadata"].get("law_id"), op["after"]), update).matched_count:
             relinked += 1
+        else:
+            relink_failed += 1
+            out(f"  ⚠ {doc.get('doc_id')} 사슬 되돌리기: 그사이 값이 바뀌어 고치지 않음(경합)")
+    # 아직 지우지 않을 행이 가리키는 넣은 행은 지우면 previous_version_id 가 끊기므로 남긴다(남은 행이 늘면 그 행이 가리키는 행도 남긴다)
+    keep: set = set()
+    while True:
+        grown = False
+        for _id in inserted:
+            if str(_id) in keep:
+                continue
+            referrers = [r for r in collection.find({"metadata.previous_version_id": _oid(_id)}, {"_id": 1})]
+            if any(str(r["_id"]) not in {str(i) for i in inserted} - keep for r in referrers):
+                keep.add(str(_id))
+                grown = True
+                out(f"  ⚠ 넣은 행 {_id} 는 아직 다른 행이 previous_version_id 로 가리켜 지우지 않음")
+        if not grown:
+            break
     for _id in inserted:
+        if str(_id) in keep:
+            continue
         deleted += collection.delete_one({"_id": _oid(_id), "metadata.history_run_id": ops["run_id"], "metadata.history": True}).deleted_count
     out(f"되돌림: 사슬 {relinked}행, 넣은 행 삭제 {deleted}행")
-    result.update(relinked=relinked, deleted=deleted)
+    result.update(relinked=relinked, deleted=deleted, kept=len(keep), relink_failed=relink_failed)
     return result
+
+
+def undo_failed(result: dict) -> bool:
+    """--undo --apply 가 다 되돌리지 못했나: 건너뛴 사슬·조건부 갱신 0건·지우지 못한 넣은 행."""
+    return bool(result.get("skipped") or result.get("relink_failed") or result.get("deleted", 0) < result.get("inserted", 0))
+
 
 def run(args, collection, out=print, get=None) -> dict:
     names = args.law or list(lh.CORE_LAW_NAMES)
@@ -478,8 +509,8 @@ def main(argv=None) -> int:
         from scripts.core.database.mongo_client import get_mongo_db
         collection = get_mongo_db()["law"]
     if args.undo:
-        run_undo(args, collection)
-        return 0
+        result = run_undo(args, collection)
+        return 1 if args.apply and undo_failed(result) else 0
     result = run(args, collection)
     failed = (result["total"]["failed"] or result.get("aborted")
               or result.get("done", {}).get("failed_versions") or result.get("done", {}).get("conflicts")

@@ -555,6 +555,76 @@ class RunTest(unittest.TestCase):
             done = backfill.run_undo(Namespace(undo=str(backup), apply=True), law, out=lambda line: None)
         self.assertEqual((done["relinked"], done["skipped"], done["deleted"]), (0, 1, 0))
 
+    def test_undo_keeps_inserted_rows_still_pointed_at_by_skipped_relink(self):
+        """사슬 되돌리기를 건너뛴 저장 행이 넣은 행을 가리키면 그 행은 지우지 않는다(끊어진 previous_version_id 방지)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            backup = Path(tmp) / "b2.jsonl"
+            self.run_it(law, api, apply=True, backup=str(backup))
+            stored = next(d for d in law.docs if d["doc_id"] == "102-20180320")
+            stored["metadata"]["version"] = 7   # 지금 값이 after 와 달라 되돌리기를 건너뜀(previous_version_id 는 넣은 행)
+            lines = []
+            done = backfill.run_undo(Namespace(undo=str(backup), apply=True), law, out=lines.append)
+            ids = {d["_id"] for d in law.docs}
+        self.assertEqual((done["skipped"], done["deleted"], done["kept"]), (1, 0, 1), lines)
+        self.assertIn(stored["metadata"]["previous_version_id"], ids)
+
+    def test_undo_exit_code_is_nonzero_when_anything_is_left_undone(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            backup = Path(tmp) / "b2.jsonl"
+            self.run_it(law, api, apply=True, backup=str(backup))
+            with patch("scripts.core.database.mongo_client.get_mongo_db", return_value={"law": law}):
+                clean = backfill.main(["--undo", str(backup), "--apply"])
+        self.assertEqual(clean, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            backup = Path(tmp) / "b2.jsonl"
+            self.run_it(law, api, apply=True, backup=str(backup))
+            next(d for d in law.docs if d["doc_id"] == "102-20180320")["metadata"]["version"] = 7
+            with patch("scripts.core.database.mongo_client.get_mongo_db", return_value={"law": law}):
+                self.assertEqual(backfill.main(["--undo", str(backup), "--apply"]), 1)
+
+    def test_undo_update_matching_nothing_is_counted_as_failed(self):
+        class Racy(FakeLaw):
+            def update_one(self, filter_, update):
+                return Namespace(matched_count=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            backup = Path(tmp) / "b2.jsonl"
+            self.run_it(law, api, apply=True, backup=str(backup))
+            racy = Racy(law.docs)
+            done = backfill.run_undo(Namespace(undo=str(backup), apply=True), racy, out=lambda line: None)
+        self.assertEqual(done["relink_failed"], 1)
+        self.assertEqual(backfill.undo_failed(done), True)
+
+    def test_front_attach_with_stored_no_body_version_and_new_later_version_keeps_i6(self):
+        """앞 붙이기(V1 새로)·저장된 V2 가 본체 없이 옴·V3 새로: V3 는 재연결될 V2(version 2)에 이어져 사슬 검사(I6)를 통과한다."""
+        class Api(FakeApi):
+            def __init__(self, full):
+                super().__init__()
+                self.full = full
+                self.history = [row("102", "20180320", promulgated="20180320", number="2")]
+                if full:
+                    self.history = [row("101", "20160101", promulgated="20151201", number="1"), self.history[0],
+                                    row("104", "20190101", promulgated="20181201", number="3")]
+
+            def __call__(self, url, params=None, timeout=None):
+                response = super().__call__(url, params, timeout)
+                if self.full and params["target"] == "eflaw" and params.get("MST") == "102":
+                    response.payload = {"Law": {"x": 1}}
+                return response
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            result, lines = self.run_it(law, Api(True), apply=True, backup=str(Path(tmp) / "again.jsonl"))
+            self.assertEqual(result["total"]["failed"], 0, lines)
+        by = {d["doc_id"]: d for d in law.docs if d["article_number"] == "1"}
+        v1, v2, v3 = by["101-20160101"], by["102-20180320"], by["104-20190101"]
+        self.assertEqual([x["metadata"]["version"] for x in (v1, v2, v3)], [1, 2, 3])
+        self.assertEqual(v3["metadata"]["previous_version_id"], v2["_id"])
+
     def test_undo_cannot_combine_with_other_options(self):
         for extra in (["--law", "x"], ["--backup", "y"]):
             with self.assertRaises(SystemExit):

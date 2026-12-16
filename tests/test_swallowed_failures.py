@@ -112,7 +112,7 @@ def test_history_still_checks_form_link_values_because_it_stores_them():
 def test_history_counts_unreadable_elements_for_the_stored_row_comparison():
     law = {"조문": {"조문단위": [{"조문번호": "1"}, "깨짐", {"항": ["깨짐"]}]}}
     problems, count = lh.version_unreadable({"법령": law})
-    assert count == 2 and problems == ["조문·항·호·목 중 읽을 수 없는 원소 2개"]
+    assert count == 1 and problems == ["조문·항·호·목 중 읽을 수 없는 원소 2개"]  # 상한은 행이 될 뻔한 비객체 조문단위만
     assert lh.version_unreadable({"법령": {"조문": "깨짐"}}) == (["조문 칸을 읽을 수 없음"], 1)
 
 

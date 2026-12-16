@@ -172,14 +172,16 @@ def _unreadable_nodes(node: dict, level: int = 0) -> int:
 def version_unreadable(record: Optional[dict]) -> Tuple[List[str], int]:
     """이 시행본에서 읽지 못해 조문·별표 행이 빠지거나 줄어드는 것의 (설명 목록, 못 읽은 원소 수).
 
-    원소 수는 행이 몇 개 빠질 수 있는지의 상한이다(저장된 행 수와 견주는 데 쓴다). 칸 하나를 통째로 못 읽으면 1로 센다."""
+    원소 수는 행이 몇 개 빠질 수 있는지의 상한이다(비객체 `조문단위`·못 읽은 `별표단위`만 센다. 조문 안 항·호·목 깨짐은 설명에만 남는다)(저장된 행 수와 견주는 데 쓴다). 칸 하나를 통째로 못 읽으면 1로 센다."""
     law = (record or {}).get("법령")
     block = law.get("조문") if isinstance(law, dict) else None
     if not is_empty(block) and not isinstance(block, dict):
         return ["조문 칸을 읽을 수 없음"], 1
     units = _as_list((block or {}).get("조문단위"))
-    count = sum(1 if not isinstance(u, dict) else _unreadable_nodes(u) for u in units)
-    problems = [f"조문·항·호·목 중 읽을 수 없는 원소 {count}개"] if count else []
+    skipped_units = sum(1 for u in units if not isinstance(u, dict))  # 행이 될 뻔한 원소: 행 상한에 넣는다
+    nested = sum(_unreadable_nodes(u) for u in units if isinstance(u, dict))  # 이미 저장된 조문 안 항·호·목: 행을 만들지 않으므로 상한에 넣지 않는다
+    count = skipped_units
+    problems = [f"조문·항·호·목 중 읽을 수 없는 원소 {skipped_units + nested}개"] if skipped_units or nested else []
     # 연혁은 별표 파일을 받지 않고 응답 글만 쓰므로 별표의 파일 링크 값은 보지 않는다
     annex_problems = unreadable_annexes("law", record, links=False)
     units_broken = unreadable_items(raw_units(law)) if isinstance(law, dict) else 0

@@ -44,7 +44,7 @@
 | `annex_audit` 대조 탐지 (`annex_audit`) | C | 전부 | 아니오 | <사유 코드> | - |
 | 연혁 `build_rows`·`plan_law`·`version_unreadable`(`import:law-history`) (`history`) | A | 안 함 | 예 | failed | `--apply` 차단·종료코드 1 |
 | 연혁 `build_rows`·`plan_law`·`version_unreadable`(`import:law-history`) (`history`) | B | 안 함 | 아니오 | no_history | - |
-| 연혁 `build_rows`·`plan_law`·`version_unreadable`(`import:law-history`) (`history`) | C | 읽은 칸·행만 | 아니오 | doc_meta_warned·no_body | - |
+| 연혁 `build_rows`·`plan_law`·`version_unreadable`(`import:law-history`) (`history`) | C | 읽은 칸·행만 | 아니오 | doc_meta_warned | - |
 | `law_meta_backfill`(`fix:law-meta`) (`law_meta_backfill`) | A | 안 함 | 예 | parse_failed | 종료코드 1 |
 | `law_meta_backfill`(`fix:law-meta`) (`law_meta_backfill`) | B | 전부 | 아니오 | - | - |
 | `law_meta_backfill`(`fix:law-meta`) (`law_meta_backfill`) | C | 읽은 칸·행만 | 아니오 | <사유 코드> | - |
@@ -66,12 +66,13 @@
 
 | 사유 코드 | 일일 | 별표 도구 | 연혁 | 메타 | 비고 |
 |---|---|---|---|---|---|
-| `fetch_failed` | ✓ | ✓ | ✓ | ✓ | 연혁은 상세에 `법령`이 없는 응답을 `no_body` 로 본다 |
+| `fetch_failed` | ✓ | ✓ | ✓ | ✓ | 연혁은 상세에 `법령`이 없는 응답을 `history_version_no_body` 로 본다 |
 | `unit_unreadable` | ✓ | ✓ | ✓ | ✓ | `별표단위` 원소(일일·별표 도구·연혁), `조문` 칸·`조문단위`·항·호·목 원소(일일 메타·연혁·메타) |
 | `annex_block_unreadable` | ✓ | ✓ | ✓ | ✓ | `annex_findings` 를 부르는 곳 전부 |
 | `annex_link_unreadable` | ✓ | ✓ | ✓ | ✓ | 연혁은 별표 파일을 받지 않아 별표 링크는 보지 않고 서식(`forms`) 링크만 본다 |
 | `history_row_unreadable` | – | – | ✓ | – | |
 | `history_list_empty` | – | – | ✓ | – | 연혁 목록 0건 = 응답 이상 |
+| `history_version_no_body` | – | – | ✓ | – | 연혁 시행본 상세에 `법령` 본체 없음. 같은 모양의 `no_body`(C)와 사유 코드를 나눈 근거는 아래 '연혁 시행본 본체 없음' |
 | `law_id_unresolved` | – | – | ✓ | – | |
 | `attachment_body_missing` | ✓ | – | – | – | 행정규칙 본문이 첨부에 있을 때 |
 | `attachment_annex_unreadable` | ✓ | ✓ | – | – | 행정규칙 별표가 첨부로만 올 때(읽을 `별표단위` 없음) |
@@ -79,7 +80,7 @@
 | `deleted_slot` | ✓ | – | – | – | 건수는 일일만 센다 |
 | `unsupported_format` | ✓ | – | – | – | 같음 |
 | `no_history` | – | – | ✓ | – | 목록에 이 법령 행은 있으나 넣을 연혁 시행본 0 |
-| `no_body` | ✓ | ✓ | ✓ | ✓ | 연혁은 그 시행본을 넣지 않고 `no_body` 건수 |
+| `no_body` | ✓ | ✓ | – | ✓ | 연혁은 `history_version_no_body`(A)로 나눈다 |
 | `meta_shape` | ✓ | – | ✓ | ✓ | 메타 칸(부칙·담당부서·기본정보·제개정이유 등) |
 | `meta_exception` | ✓ | – | ✓ | ✓ | `read_document_meta` 가 앞선 판정에 합친다(덮지 않는다) |
 | `attachment_field_shape` | ✓ | ✓ | – | – | 행정규칙 별표가 `별표단위`에서 오고 본문도 화면에 있을 때만 C. 첨부가 필요하면 위 두 A 코드 |
@@ -96,6 +97,7 @@
 | `annex_link_unreadable` | A | 저장 대상 별표의 파일 링크 값이 글자가 아님 |
 | `history_row_unreadable` | A | 연혁 목록 행에서 시행일·일련번호를 못 읽음 |
 | `history_list_empty` | A | 법령ID를 정했는데 연혁 목록에 이 법령 행이 0건(응답 이상) |
+| `history_version_no_body` | A | 연혁 시행본 상세에 본체 키(`법령`)가 없음(그 법령 `--apply` 차단) |
 | `law_id_unresolved` | A | 이름으로 법령ID를 정하지 못함 |
 | `attachment_body_missing` | A | 본문이 첨부에 있는데 첨부 칸을 못 읽어 본문을 만들 수 없음 |
 | `attachment_annex_unreadable` | A | 별표가 첨부로만 오는 행정규칙(읽을 `별표단위` 없음)의 `첨부파일` 칸이 객체가 아님 |
@@ -124,3 +126,10 @@
   연혁 시행본이 없으면(현행·시행예정뿐, 기준 연도 이전뿐) `no_history`(B)로 건수만 세고 `--apply` 를 막지 않는다.
 - 문서 단위 칸(`read_document_meta`)은 `meta_findings` 와 `law_document_meta` 를 **따로** 보호해 부른다. 한쪽 예외가 다른 쪽이 이미 모은 A 판정을 덮지
   않고, 예외는 `meta_exception`(C)로 합쳐진다. 스크레이퍼·연혁·`fix:law-meta` 가 같은 함수를 쓴다.
+
+## 연혁 시행본 본체 없음 (`history_version_no_body`)
+
+같은 응답 모양(`법령` 본체 없음)이라도 일일·별표·메타 도구에서는 그 문서 하나가 빠질 뿐이라 `no_body`(C)다. 연혁에서는 한 시행본만 빠지면
+앞 판본의 `superseded_by`·`effective_to` 와 다음 판본의 `previous_version_id` 가 빠진 판본을 건너 이어지고, 이미 저장된 행은 다음 실행에서
+고치지 않아 틀린 사슬이 영구히 남는다. 그래서 분류가 아니라 호출처 동작(사슬이 끊기면 `--apply` 차단)이 다르다. 호출처 표가 분류 단위라
+C 칸에 "연혁만 차단"을 둘 수 없어, 연혁 전용 사유 코드 `history_version_no_body`(A)로 나눠 연혁 A 동작(저장 안 함·`--apply` 차단·`failed`)을 따른다.

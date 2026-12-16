@@ -161,7 +161,12 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
             if stats.get("doc_meta_warned") and item["new_rows"]:
                 out(f"  ⚠ {law['name']} {version.doc_id} 문서 단위 칸 모양·해석 경고(C) — 읽은 칸만 넣는다(--skip-doc-meta 로 칸 없이도 가능)")
             if stats.get("no_body"):
-                out(f"  ⚠ {law['name']} {version.doc_id} 상세 응답에 법령 본체가 없음(no_body, C) — 이 시행본은 넣지 않는다")
+                # 같은 응답 모양(no_body)이지만 연혁에서는 이 시행본만 빠지면 앞 판본의 superseded_by·effective_to 와 다음 판본의
+                # previous_version_id 가 빠진 판본을 건너 이어져 재실행해도 고쳐지지 않는다. 그래서 호출처 동작으로 계획 실패(A)로 센다.
+                detail = f"{version.doc_id}: 상세 응답에 법령 본체가 없음(no_body) — 이 시행본이 빠지면 판본 사슬이 끊긴다"
+                if outcome("history_version_no_body") == "fail":
+                    plan["failed"].append(detail)
+                out(f"  ⚠ {law['name']} {detail}")
             elif not built:
                 plan["failed"].append(f"{version.doc_id}: 조문 행이 없음")
         except Exception as exc:  # noqa: BLE001 - 한 시행본 실패는 기록하고 나머지를 본다

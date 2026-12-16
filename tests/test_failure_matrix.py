@@ -160,8 +160,8 @@ class HistoryTest(unittest.TestCase):
         result = hb.run(args(), FakeLaw(), out=lambda m: None, get=api)
         self.assertEqual((result["total"]["failed"], result["total"]["no_history"]), (1, 0))
 
-    # 연혁도 본체 없는 응답(no_body, C)을 실패가 아닌 건수로 센다
-    def test_history_version_without_body_is_counted_not_failed(self):
+    # 연혁은 본체 없는 시행본이 사슬을 끊으므로 history_version_no_body(A)로 계획 실패
+    def test_history_version_without_body_is_a_plan_failure(self):
         class Api(FakeApi):
             def __call__(self, url, params=None, timeout=None):
                 response = super().__call__(url, params, timeout)
@@ -170,7 +170,7 @@ class HistoryTest(unittest.TestCase):
                 return response
         lines = []
         result = hb.run(args(), FakeLaw(), out=lines.append, get=Api())
-        self.assertEqual((result["total"]["failed"], result["total"]["no_body"] > 0), (0, True), lines)
+        self.assertEqual((result["total"]["failed"] > 0, result["total"]["no_body"] > 0), (True, True), lines)
 
     # ⑧ 조문단위 비객체는 연혁에서도 메타에서도 A(unit_unreadable)
     def test_article_unit_shape_is_a_in_history_too(self):

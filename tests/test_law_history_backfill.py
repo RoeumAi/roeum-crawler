@@ -413,6 +413,48 @@ class RunTest(unittest.TestCase):
         self.assertTrue(result["aborted"])
         self.assertNotIn("(넣을 행 없음)", "\n".join(lines))
 
+    def test_version_without_body_breaks_the_chain_and_blocks_apply(self):
+        """V1·V2(본체 없음)·V3: V2 만 빠지면 사슬이 V1→V3 로 건너 이어져 영구히 틀리므로 미리 보기가 실패로 세고 --apply 는 넣지 않는다."""
+        class Api(FakeApi):
+            def __init__(self):
+                super().__init__()
+                self.history = [row("101", "20160101", promulgated="20151201", number="1"),
+                                row("102", "20180320", promulgated="20180320", number="2"),
+                                row("104", "20190101", promulgated="20181201", number="3"),
+                                row("103", "20200101", status="현행")]
+
+            def __call__(self, url, params=None, timeout=None):
+                response = super().__call__(url, params, timeout)
+                if params["target"] == "eflaw" and params.get("MST") == "102":
+                    response.payload = {"Law": {"x": 1}}
+                return response
+        result, lines = self.run_it(FakeLaw(), Api())
+        self.assertEqual((result["total"]["failed"], result["total"]["no_body"]), (1, 1))
+        law = FakeLaw()
+        before = len(law.docs)
+        with tempfile.TemporaryDirectory() as tmp:
+            result, _ = self.run_it(law, Api(), apply=True, backup=str(Path(tmp) / "b.jsonl"))
+        self.assertTrue(result["aborted"])
+        self.assertEqual((len(law.docs), law.inserted), (before, 0))
+
+    def test_broken_nested_node_in_fully_stored_version_is_only_a_warning(self):
+        """이미 다 저장된 시행본에서 항 하나가 비객체여도 행을 만들 원소가 아니므로 --apply 를 막지 않는다."""
+        article = {"조문번호": "1", "조문여부": "조문", "조문제목": "목적", "조문내용": "제1조(목적) 이 영은 목적을 정한다.", "항": ["깨짐"]}
+
+        class Api(FakeApi):
+            def __call__(self, url, params=None, timeout=None):
+                response = super().__call__(url, params, timeout)
+                if params["target"] == "eflaw" and "MST" in params:
+                    response.payload = record(articles=[article])
+                return response
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            result, lines = self.run_it(law, Api(), apply=True, backup=str(Path(tmp) / "again.jsonl"))
+        self.assertEqual(result["total"]["failed"], 0, lines)
+        self.assertNotIn("aborted", result)
+        self.assertIn("(넣을 행 없음)", "\n".join(lines))
+
     def test_unresolved_name_is_a_failure(self):
         result, _ = self.run_it(FakeLaw(), law=["최저임금법 시행령", "없는 법"])
         self.assertEqual(result["total"]["failed"], 1)

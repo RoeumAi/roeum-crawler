@@ -91,7 +91,8 @@ def test_synthetic_structures():
     assert result.deleted_items == 1
     assert result.unread == [("제2조제1항제3호", "이 호는 정의가 아닌 글이다.")]
     assert result.definitions[0].children == ("가. 첫째", "나. 둘째")
-    assert result.definitions[1].delegates_to == Reference("다른법", "제3조")
+    assert result.definitions[1].delegates_to is None   # "을" 과 다른 용어(병)를 가리키므로 위임 아님
+    assert result.definitions[1].references == (Reference("다른법", "제3조"),)
 
 
 def test_definition_inside_sub_item_when_item_is_a_heading():
@@ -211,3 +212,38 @@ def test_narrowed_or_joined_citations_are_not_delegation():
         assert _delegate(body, terms) is None, body
     assert _delegate("「근로기준법」 제2조제1항제1호에 따른 근로자를 말한다.", ("근로자",)) is not None
     assert _delegate("「X법」 제2조에 따른 갑 및 을을 말한다.", ("갑", "을")) is not None
+
+
+def _one(body, term="갑"):
+    return extract_definitions(f"제2조(정의)\n① 이 법에서 사용하는 용어의 뜻은 다음과 같다.\n1. \"{term}\"란 {body}").definitions[0]
+
+
+def test_delegation_requires_same_term_and_article():
+    """다른 용어(단시간근로자·피보험자)나 조 없는 인용은 위임이 아니다."""
+    from scripts.core.law_terms import _delegate
+    assert _delegate("「X법」 제2조에 따른 단시간근로자를 말한다.", ("근로자",)) is None
+    assert _delegate("「X법」 제2조에 따른 피보험자를 말한다.", ("근로자",)) is None
+    assert _delegate("「X법」에 따른 근로자를 말한다.", ("근로자",)) is None
+    assert _delegate("「X법」 제2조에 따른 근로 자를 말한다.", ("근로자",)) == Reference("X법", "제2조")
+    assert _one("「X법」에 따른 근로자를 말한다.", "근로자").delegates_to is None
+
+
+def test_reference_mok_marker_is_real_marker_only():
+    assert _one("「X법」 제2조 각 목의 어느 하나에 해당하는 자를 말한다.").references == (Reference("X법", "제2조"),)
+    assert _one("「X법」 제2조제1항제4호 각 목의 자를 말한다.").references == (Reference("X법", "제2조제1항제4호"),)
+    assert _one("「X법」 제2조제1항제4호가목에 따른 자를 말한다.").references == (Reference("X법", "제2조제1항제4호가목"),)
+
+
+def test_definition_item_with_definition_sub_items():
+    text = "\n".join(["제2조(정의)", "① 이 법에서 사용하는 용어의 뜻은 다음과 같다.",
+                      "1. \"소득\"이란 다음 각 목을 말한다.", "가. \"월급\"이란 달마다 받는 돈을 말한다.", "나. 그 밖의 돈"])
+    result = extract_definitions(text)
+    assert [(d.term, d.location) for d in result.definitions] == [("소득", "제2조제1항제1호"), ("월급", "제2조제1항제1호가목")]
+
+
+def test_amendment_note_lines_are_dropped():
+    text = "\n".join(["제2조(정의)", "① 이 법에서 사용하는 용어의 뜻은 다음과 같다.",
+                      "1. \"갑\"이란 가를 말한다.", "[시행일: 2027. 1. 1.]", "2. \"을\"이란 나를 말한다. [종전 제3호는 제4호로 이동 <2020.1.1>]"])
+    result = extract_definitions(text)
+    assert result.definitions[0].definition == "가를 말한다."
+    assert result.definitions[1].definition == "나를 말한다."

@@ -24,7 +24,7 @@ _ITEM_RE = re.compile(r"^(\d+(?:의\d+)?)\.\s*")
 _MOK_RE = re.compile(rf"^([{_MOK_ORDER}](?:의\d+)?)\.\s*")
 _SUBMOK_RE = re.compile(rf"^(?:\d+|[{_MOK_ORDER}])\)\s*")
 _AMEND_TAG_RE = re.compile(r"\s*<(?:개정|신설|삭제|전문개정|본조신설)[^<>]*>\s*")
-_BRACKET_TAG_RE = re.compile(r"\s*\[(?:본조신설|전문개정|제목개정)[^\]]*\]\s*")
+_BRACKET_TAG_RE = re.compile(r"\s*\[(?:본조신설|전문개정|제목개정|시행일|종전)[^\]]*\]\s*")
 _DELETED_RE = re.compile(r"^삭제\s*(?:<[^<>]*>)?\s*$")
 
 _Q = "\"“”"
@@ -34,10 +34,11 @@ _TERMS_RE = re.compile(
     r"(?:이란|란|이라\s*함은|라\s*함은|이라\s*할\s*때에는|이라고\s*함은)\s*(?P<body>.*)$", re.S)
 _TERM_ONE_RE = re.compile(_TERM)
 
+_MOK_REF = rf"(?:\s*[{_MOK_ORDER}]\s*목)?"   # 실제 목 표지만 — '각 목' 의 '각' 은 표지가 아니다
 _LAW_REF_RE = re.compile(r"「([^」]+)」\s*((?:제\s*\d+\s*조(?:의\s*\d+)?(?:\s*제\s*\d+\s*항)?(?:\s*제\s*\d+\s*호(?:의\s*\d+)?)?"
-                         r"(?:\s*[가-하]\s*목)?)?)")
+                         + _MOK_REF + r")?)")
 _DELEGATE_RE = re.compile(
-    r"^「(?P<law>[^」]+)」\s*(?P<art>제\s*\d+\s*조(?:의\s*\d+)?(?:\s*제\s*\d+\s*항)?(?:\s*제\s*\d+\s*호(?:의\s*\d+)?)?(?:\s*[가-하]\s*목)?)?"
+    r"^「(?P<law>[^」]+)」\s*(?P<art>제\s*\d+\s*조(?:의\s*\d+)?(?:\s*제\s*\d+\s*항)?(?:\s*제\s*\d+\s*호(?:의\s*\d+)?)?" + _MOK_REF + r")?"
     r"\s*(?:에\s*따른|에서\s*정의한|에서\s*정하는|에서\s*말하는)\s*(?P<what>.+?)(?:을|를)\s*(?:말한다|뜻한다)\.?$", re.S)
 _PARA_LIST_HEAD_RE = re.compile(r"용어|뜻은|정의는")
 
@@ -110,6 +111,8 @@ def _build_tree(content: str) -> Tuple[_Node, str, int]:
     rank = {"head": 0, "para": 1, "item": 2, "mok": 3, "sub": 4}
     first = True
     for line in lines:
+        if re.match(r"^\[(?:시행일|종전)", line) and line.endswith("]"):   # 줄 머리 주석 줄은 앞 글에 붙이지 않고 버린다
+            continue
         kind, label, text = None, "", line
         if (m := _PARA_RE.match(line)):
             kind, label, text = "para", m.group(1), line[m.end():]
@@ -150,16 +153,16 @@ def _delegate(body: str, terms: Tuple[str, ...] = ()) -> Optional[Reference]:
     m = _DELEGATE_RE.match(body.strip())
     if not m:
         return None
-    raw = m.group("what").strip()
-    what = re.sub(r"\s+", "", raw)
+    what = re.sub(r"\s+", "", m.group("what"))
     # 허용 목록: 인용한 조문의 용어를 **그대로** 가리킬 때만 위임이다 — 정의하는 용어 하나와 같거나(`"근로자"란 …에 따른 근로자`) 명사 하나이거나,
     # 같이 정의한 용어들을 그대로 나열한 꼴(`"근로자", "사용자" 및 "임금"란 …에 따른 근로자, 사용자 및 임금`). 괄호 제외·관형절·접속·
     # 둘째 인용처럼 뜻을 좁히거나 넓히는 꼴은 모두 위임이 아니다(references 만 남는다).
     normalized = tuple(re.sub(r"\s+", "", x) for x in terms)
     listed = [x for x in re.split(r",|및|또는", what) if x]
-    # 용어 하나이고 인용한 것이 띄어쓰기·괄호·인용 없는 명사 하나(`"을"이란 「다른법」 제3조에 따른 병`)면 그 법 용어와 같은 뜻이다.
-    single_noun = re.fullmatch(r"[가-힣A-Za-z0-9ㆍ·]+", raw) is not None
-    if not ((len(normalized) == 1 and (what == normalized[0] or single_noun))
+    # 조문 인용이 없으면(`「X법」에 따른 근로자`) 어느 조문의 뜻인지 알 수 없어 위임이 아니다.
+    if not m.group("art"):
+        return None
+    if not ((len(normalized) == 1 and what == normalized[0])
             or (len(normalized) > 1 and sorted(listed) == sorted(normalized))):
         return None
     return Reference(m.group("law").strip(), re.sub(r"\s+", "", m.group("art") or ""))
@@ -231,6 +234,9 @@ def extract_definitions(content: str, *, law_name: str = "", law_id: str = "", a
                 result.deleted_items += 1
                 continue
             if read(child, para, child, None):
+                for mok in child.children:      # 호가 정의여도 그 아래 목이 `"용어"란` 꼴이면 따로 읽는다
+                    if mok.kind == "mok":
+                        read(mok, para, child, mok)
                 continue
             # 호 자체가 정의가 아니면 그 아래 목에서 정의를 찾는다
             found = False

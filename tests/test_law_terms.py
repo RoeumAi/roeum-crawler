@@ -264,3 +264,16 @@ def test_law_present_without_article_2_is_a_warning_not_failure():
     stat = tool.report([("최저임금법 시행령", None, None), ("없는법", None, None)], out=lambda *_: None,
                        present={"최저임금법 시행령"})
     assert (stat["laws_without_article_2"], stat["laws_missing"]) == (1, 1)
+
+
+def test_rows_from_api_reports_found_law_without_article_2(monkeypatch):
+    import scripts.core.lawgokr_openapi as api
+    def fake(url, params):
+        if params.get("query"):
+            return {"LawSearch": {"law": [{"법령명한글": params["query"], "법령일련번호": "1", "법령ID": "9"}]}}
+        return {}
+    monkeypatch.setattr(api, "request_json", fake)
+    monkeypatch.setattr(tool, "parse_articles", lambda record: ([{"article_number": "1", "content": "x", "article_title": "제1조"}], None))
+    found = set()
+    assert tool.rows_from_api(["최저임금법 시행령"], sleep=lambda *_: None, found=found) == {}
+    assert found == {"최저임금법 시행령"}

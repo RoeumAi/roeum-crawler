@@ -57,7 +57,8 @@ def present_laws(db, names: Iterable[str]) -> set:
     return {wanted[k] for k in (normalize_name(strip_abbreviation(t or "")) for t in titles) if k in wanted}
 
 
-def rows_from_api(names: Iterable[str], sleep: Callable = time.sleep) -> Dict[str, dict]:
+def rows_from_api(names: Iterable[str], sleep: Callable = time.sleep, found: Optional[set] = None) -> Dict[str, dict]:
+    """`found` 를 주면 검색에서 찾은 법령 이름을 담는다(제2조만 없는 법령과 법령 없음을 가르는 데 쓴다)."""
     from scripts.core.lawgokr_openapi import SEARCH_URL, SERVICE_URL, request_json
     out: Dict[str, dict] = {}
     for name in names:
@@ -67,6 +68,8 @@ def rows_from_api(names: Iterable[str], sleep: Callable = time.sleep) -> Dict[st
         hit = next((i for i in items if i.get("법령명한글") == name), None)
         if not hit:
             continue
+        if found is not None:
+            found.add(name)
         record = request_json(SERVICE_URL, {"target": "law", "MST": hit["법령일련번호"]})
         articles, _ = parse_articles(record)
         second = next((a for a in articles if a["article_number"] == "2"), None)
@@ -135,9 +138,9 @@ def main(argv=None) -> int:
     parser.add_argument("--csv", default="law-term-definitions.csv", help="용어 목록 CSV 경로")
     args = parser.parse_args(argv)
     names = tuple(args.law) or CORE_LAW_NAMES
-    present = None
+    present: set = set()
     if args.source == "api":
-        rows = rows_from_api(names)
+        rows = rows_from_api(names, found=present)
     else:
         from scripts.core.database.mongo_client import get_mongo_db
         db = get_mongo_db()

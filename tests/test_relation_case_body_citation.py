@@ -96,3 +96,56 @@ def test_is_current_and_csv_rows():
 def test_field_citation_documents_are_unchanged_by_the_refactor():
     edges = case_citation.statute_edges("근로기준법 제30조", lambda n: "001872", "2010-01-01", _history(), lambda *_: True)
     assert [e["to"]["key"] for e in edges] == ["law:001872:30"]
+
+
+# ---- 1차 리뷰 반영 ----
+def _names(text, section="이유", known=None):
+    return [(r.get("name") or r.get("unparsed"), r.get("article"), bool(r.get("old_law"))) for r in
+            body_citation.extract_refs(text, section, known)]
+
+
+def test_names_with_spaces_unknown_and_known():
+    assert _names("근로자퇴직급여 보장법 제8조 제1항에 따라 판단한다.")[0][:2] == ("근로자퇴직급여 보장법", "8")
+    assert _names("기간제 및 단시간근로자 보호 등에 관한 법률 제4조를 본다.")[0][:2] == (
+        "기간제 및 단시간근로자 보호 등에 관한 법률", "4")
+    assert _names("이 사건 근로기준법 제23조를 본다.")[0][:2] == ("근로기준법", "23")
+    assert _names("그러므로 근로기준법 제23조를 본다.")[0][:2] == ("근로기준법", "23")
+    known = {"근로자퇴직급여보장법", "근로자퇴직급여보장법시행령"}
+    assert _names("원심은 근로자퇴직급여 보장법 시행령 제2조를 보았다.", known=known)[0][:2] == ("근로자퇴직급여 보장법 시행령", "2")
+    assert _names("노동조합 및 노동관계조정법 제81조, 근로기준법 제23조.")[1][:2] == ("근로기준법", "23")
+
+
+def test_alias_clause_only_for_iha_forms_and_none_safe():
+    got = _names("구 근로기준법(2007. 4. 11. 법률 제8372호로 전부 개정되기 전의 것, 이하 '법'(구법)이라 한다) 제30조를 본다.")
+    assert got == [("근로기준법", "30", True)]
+    assert _names("근로기준법(상시 4명 이하(5명 미만) 사업장) 제11조를 본다.") == [("근로기준법", "11", False)]
+    assert _names("근로기준법(이하 같다) 제11조를 본다. 법 제12조도 본다.")[0][:2] == ("근로기준법", "11")
+
+
+def test_speaker_court_first_for_rulings_and_lower_court_first():
+    court = "…근로기준법 제23조 제1항에 위반되어 무효이므로 이를 다투는 피고의 주장은 받아들일 수 없다."
+    assert body_citation.extract_refs(court)[0]["speaker"] == "court"
+    low = "원심은 피고의 주장을 배척하면서 근로기준법 제23조를 적용하였다."
+    assert body_citation.extract_refs(low)[0]["speaker"] == "lower_court"
+    assert body_citation.extract_refs("피고는 근로기준법 제23조를 위반하지 않았다고 주장한다.")[0]["speaker"] == "party"
+    assert body_citation.extract_refs("근로기준법 제23조에 따라야 한다는 피고의 주장은 이유 없다.")[0]["speaker"] == "court"
+
+
+def test_gu_prefix_only_with_space_and_alias_before_strip():
+    assert _names("구강보건법 제3조를 본다.") == [("구강보건법", "3", False)]
+    got = _names("구 근로기준법(이하 '구법'이라 한다) 제3조. 구법 제4조.")
+    assert [g[1:] for g in got] == [("3", True), ("4", True)]
+
+
+def test_same_law_uses_citation_text_rule():
+    got = _names("근로기준법 시행령 제2조, 같은 법 시행규칙 제3조를 본다.")
+    assert [g[:2] for g in got] == [("근로기준법 시행령", "2"), ("근로기준법 시행규칙", "3")]
+    got = _names("근로기준법 시행령 제2조, 같은 법 제3조를 본다.")
+    assert got[1][:2] == ("근로기준법", "3")
+
+
+def test_same_decree_follows_previous_law():
+    got = _names("근로기준법 제2조와 같은 영 제3조, 동 영 제4조를 본다.")
+    assert [g[:2] for g in got] == [("근로기준법", "2"), ("근로기준법 시행령", "3"), ("근로기준법 시행령", "4")]
+    got = body_citation.extract_refs("같은 영 제3조를 본다.")
+    assert got[0]["unparsed"] and "reason" in got[0]

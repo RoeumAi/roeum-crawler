@@ -21,7 +21,7 @@ from scripts.core.relations.sync_plan import HOLD_RATIO
 logger = logging.getLogger(__name__)
 
 KIND = "case_body_citation"
-BODY_PARSER_VERSION = 1  # 본문 조각을 찾는 규칙이 바뀌면 올린다
+BODY_PARSER_VERSION = 2  # 본문 조각을 찾는 규칙이 바뀌면 올린다
 # 인용 칸·당사자·주문은 본문 인용이 아니다. 나머지 섹션(판시사항·판결요지·이유·전문·상고이유 …)을 읽는다.
 EXCLUDED_SECTIONS = ("참조조문", "참조판례", "연관판결", "인정근거", "주문", "원고", "피고")
 ROW_FILTER = {"doc_type": {"$nin": list(EXCLUDED_SECTIONS)}, "metadata.is_active": {"$ne": False},
@@ -33,19 +33,25 @@ _BATCH = 200
 _MASS_DELETE = 10
 
 _WORD = r"[가-힣A-Za-z0-9ㆍ·]"
-_NAME = (r"(?<![가-힣A-Za-z0-9])(?:구\s*)?(?:「[^」\n]{2,40}」"
-         rf"|(?:(?!{_WORD}*(?:법|법률|령|규칙)\s+및){_WORD}+\s+및\s+)?{_WORD}*(?:법률|법)(?:\s*시행령|\s*시행규칙)?"
-         r"|(?:같은|동)\s*(?:법률|법|령)(?:\s*시행령|\s*시행규칙)?|시행령|시행규칙)")
+# 법 이름: 「…」 / (앞 낱말들 + 법·법률 낱말 [+ 시행령·시행규칙]) / 같은 영·동 영 / 시행령·시행규칙.
+# 앞 낱말들(`pre`)은 띄어쓰기 있는 이름("근로자퇴직급여 보장법")을 위해 넓게 잡고, 어디까지가 이름인지는 `_name_words` 가 정한다.
+_NAME = (r"(?<![가-힣A-Za-z0-9])(?:「[^」\n]{2,40}」"
+         rf"|(?P<pre>(?:(?!제\s*\d){_WORD}+[ \t]+){{0,10}})(?P<core>{_WORD}*(?:법률|법)(?:\s*시행령|\s*시행규칙)?)"
+         r"|(?:같은|동)\s*영|시행령|시행규칙)")
 _NOTES = r"(?:\s*\([^()]*(?:\([^()]*\))?[^()]*\))*"
 _ARTS = r"(?:\s*(?:[,ㆍ·]|및|또는|내지|부터)?\s*제\s*\d+\s*[조항호](?:\s*의\s*\d+)?)+"
 _REF = re.compile(rf"(?P<name>{_NAME})(?P<notes>{_NOTES})\s*(?=제\s*\d+\s*조)(?P<arts>{_ARTS})")
 _PAREN = re.compile(r"\(([^()]*(?:\([^()]*\))?[^()]*)\)")
-_AFTER_ALIAS = re.compile(r"\s*\(\s*이하[^()]*\)")
-_ALIAS_CLAUSE = re.compile(r"[,，]?\s*이하\s*[^()]*$")
+# 약칭절은 '이하 … 이라 한다'·'이하 같다' 꼴만. ("상시 4명 이하(5명 미만)" 같은 이하는 약칭이 아니다.)
+_ALIAS_CLAUSE = re.compile(r"[,，]?\s*이하\s+.*?(?:이?라고?\s*한다|같다)\s*$", re.S)
+_AFTER_ALIAS = re.compile(r"\s*\(\s*이하\s[^()]*(?:\([^()]*\))?[^()]*\)")
 _ALIAS_NAME = re.compile(r"[‘'\"“「]\s*([^’'\"”」]{1,20}?)\s*[’'\"”」]")
 _SENTENCE_END = re.compile(r"다\.(?=\s|$)|\n")
-_PARTY = re.compile(r"(?:원고|피고|상고인|피상고인|청구인|피청구인|신청인|피신청인|항소인|피항소인|참가인)[\s\S]{0,300}?(?:주장|다투|항변)")
-_LOWER = re.compile(r"원심[\s\S]{0,300}?(?:판단|판시|인정|보아|설시|기각|배척|채택|이유로)")
+_PARTY_WORD = r"(?:원고|피고인|피고|상고인|피상고인|청구인|피청구인|신청인|피신청인|항소인|피항소인|참가인|변호인)(?:들|측)?(?:은|는|이|가)(?![가-힣])"
+_PARTY_BEFORE = re.compile(_PARTY_WORD)
+_CLAIM_AFTER = re.compile(r"주장|항변|다투")
+_REJECTED = re.compile(r"받아들일 수 없|받아들이지|이유 없|이유가 없|배척|옳지|인정되지|인정할 수 없|판단하")
+_LOWER = re.compile(r"원심[\s\S]{0,300}?(?:판단|판시|인정|보아|설시|기각|배척|채택|이유로|적용|보았|하였)")
 _PARTY_SECTIONS = ("상고이유", "항소이유", "청구이유")
 # 법 이름처럼 보이지만 아닌 낱말(방법·위법 …). 이름이 이런 낱말이면 읽지 않는다.
 _NOT_LAW = {"방법", "위법", "불법", "합법", "적법", "탈법", "편법", "입법", "용법", "사법", "무법", "비법", "민사소송", "형법상"}
@@ -66,12 +72,63 @@ def speaker_of(text: str, bounds: List[Tuple[int, int]], start: int, end: int, s
     """인용이 든 문장의 말한 쪽. 당사자 주장 문장·상고이유 섹션은 party, 원심의 판단 문장은 lower_court."""
     left = max([cut_end for _, cut_end in bounds if cut_end <= start], default=0)
     right = min([cut_start for cut_start, _ in bounds if cut_start >= end], default=len(text))
-    sentence = text[left:right + 2]
-    if any(word in section for word in _PARTY_SECTIONS) or _PARTY.search(sentence):
-        return "party"
-    if _LOWER.search(sentence):
+    before, after = text[left:start], text[end:right + 2]
+    # 원심의 말이 먼저. 그다음 당사자: 주장 절 안(당사자 주어 → 인용 → 주장한다)일 때만. 애매하면 court.
+    if _LOWER.search(before + after) and "원심" in before:
         return "lower_court"
+    if any(word in section for word in _PARTY_SECTIONS):
+        return "party"
+    if _PARTY_BEFORE.search(before) and _CLAIM_AFTER.search(after) and not _REJECTED.search(after):
+        return "party"
     return "court"
+
+
+_KEEP_WORDS = ("및", "관한", "대한", "위한")
+_STOP_WORDS = {"이", "그", "위", "해당", "관련", "당시", "현행", "신", "사건", "사안", "본건", "이른바", "따라서", "그러나",
+               "또한", "다만", "같은", "동", "원심", "판결", "법원", "원고", "피고", "피고인", "상고인", "적용", "구체적"}
+_PARTICLE_END = re.compile(r"(?:은|는|이|가|을|를|의|와|과|도|만|고|며|인|한|면|서|하여|되어|니|다|로|으로|에서|에)$")
+_LAW_END = re.compile(r"(?:법|법률|령|규칙)$")
+
+
+def _acceptable(word: str, right: Optional[str]) -> bool:
+    if word in _KEEP_WORDS:
+        return True
+    if word in _STOP_WORDS or re.match(r"^(?:제?\d)", word) or _LAW_END.search(word):
+        return False
+    if word.endswith("에") and right in ("관한", "대한", "위한"):
+        return True  # "…등에 관한 법률"
+    return not _PARTICLE_END.search(word)
+
+
+def _name_words(match, known: Optional[set]) -> str:
+    """찾은 조각 → 법령 이름(앞에 '구 ' 붙을 수 있음). 정식 이름 목록에 가장 긴 일치가 있으면 그것, 없으면 조사·문장 경계에서 멈춘다."""
+    core = " ".join(match.group("core").split()) if match.group("core") else ""
+    if not core:
+        return " ".join(match.group("name").split())
+    pre = match.group("pre").split()
+    if re.match(r"^(?:법률|법|령)(?:\s|$)", core) and pre and pre[-1] in ("같은", "동"):
+        return f"{pre[-1]} {core}"
+    if known:
+        for index in range(len(pre) + 1):
+            words = pre[index:]
+            if "구" in words:
+                continue
+            if keys.normalize_name("".join(words) + core) in known:
+                old = "구 " if index and pre[index - 1] == "구" else ""
+                return old + " ".join([*words, core])
+    taken: List[str] = []
+    right: Optional[str] = core.split()[0] if core else None
+    for word in reversed(pre):
+        if word == "구":
+            taken.insert(0, word)
+            break
+        if not _acceptable(word, right):
+            break
+        taken.insert(0, word)
+        right = word
+    while taken and taken[0] in _KEEP_WORDS:
+        taken.pop(0)
+    return " ".join([*taken, core])
 
 
 class _Context:
@@ -87,9 +144,12 @@ class _Context:
 
     def resolve_token(self, token: str) -> Tuple[Optional[str], Optional[str]]:
         """이름 조각 → (법령 앞머리, 못 읽은 이유). 앞머리는 `parse_statute_refs` 가 읽을 수 있는 글."""
-        text = re.sub(r"[「」]", "", token).strip()
-        old = bool(re.match(r"구\s", text))
-        text = re.sub(r"^구\s*", "", text)
+        text = " ".join(re.sub(r"[「」]", "", token).split())
+        whole = self.aliases.get(_squeeze(text))  # '구법' 같은 약칭은 '구'를 떼기 전 낱말로 먼저
+        if whole is not None:
+            return whole, None
+        old = bool(re.match(r"구\s+", text))   # '구' 뒤에 공백이 있을 때만 구법 표시("구강보건법"은 그대로)
+        text = re.sub(r"^구\s+", "", text)
         squeezed = _squeeze(text)
         derived = ""
         for tail in ("시행령", "시행규칙"):
@@ -97,17 +157,15 @@ class _Context:
                 squeezed, derived = squeezed[:-len(tail)], f" {tail}"
         base = self.aliases.get(squeezed)
         if base is None:
-            same = re.match(r"^(?:같은|동)(?:법률|법|령)?$", squeezed)
-            if squeezed in ("시행령", "시행규칙"):
-                resolved = citation_text._resolve_same(squeezed, _plain(self.last)) if self.last else None
-                base = self._with(resolved) if resolved else None
-                if base is None:
+            same_text = re.sub(r"^(같은|동)\s*영$", r"\1 령", text)
+            if re.match(r"^(?:같은|동)\s*(?:법률|법|령|시행령|시행규칙|규칙)", same_text) or squeezed in ("시행령", "시행규칙"):
+                resolved = citation_text._resolve_same(same_text, _plain(self.last)) if self.last else None
+                if resolved is None:
                     return None, _UNKNOWN_ALIAS_REASONS[1]
-            elif same:
-                if not self.last:
-                    return None, _UNKNOWN_ALIAS_REASONS[1]
-                base = self.last
-            elif squeezed == "법":
+                # 이름을 더 말하지 않은 '같은 법'은 앞 법령(공포 주석 포함)을 그대로, 시행령·시행규칙은 이름만 새로 짠다.
+                base = self.last if resolved == _plain(self.last) else self._with(resolved)
+                return self._compose(base, "", old), None
+            if squeezed == "법":
                 return None, _UNKNOWN_ALIAS_REASONS[0]
         if base is not None:
             return self._compose(base, derived, old), None
@@ -130,7 +188,7 @@ def _plain(prefix: Optional[str]) -> Optional[str]:
     return re.sub(r"^구\s+", "", prefix.partition("(")[0]).strip() if prefix else None
 
 
-def extract_refs(text: str, section: str = "이유") -> List[dict]:
+def extract_refs(text: str, section: str = "이유", known: Optional[set] = None) -> List[dict]:
     """섹션 글 → `parse_statute_refs` 모양의 인용(+`speaker`, `section`)과 못 읽은 조각(`unparsed`, `reason`)."""
     text = str(text or "")
     bounds = _sentence_bounds(text)
@@ -144,9 +202,10 @@ def extract_refs(text: str, section: str = "이유") -> List[dict]:
         notes = _PAREN.findall(match.group("notes"))
         kept, aliases = [], []
         for note in notes:
-            if "이하" in note:
-                aliases += _ALIAS_NAME.findall(_ALIAS_CLAUSE.search(note).group(0))
-                note = _ALIAS_CLAUSE.sub("", note).strip()
+            clause = _ALIAS_CLAUSE.search(note)
+            if clause:
+                aliases += _ALIAS_NAME.findall(clause.group(0))
+                note = note[:clause.start()].strip()
             if note:
                 kept.append(note)
         late = _AFTER_ALIAS.match(text, end)
@@ -154,12 +213,13 @@ def extract_refs(text: str, section: str = "이유") -> List[dict]:
             aliases += _ALIAS_NAME.findall(late.group(0))
             end = late.end()
         position = end
-        who = speaker_of(text, bounds, match.start(), end, section)
-        prefix, reason = context.resolve_token(match.group("name"))
+        who = speaker_of(text, bounds, match.start("core") if match.group("core") else match.start(), end, section)
+        name_text = _name_words(match, known)
+        prefix, reason = context.resolve_token(name_text)
         if prefix is None and reason == _NOT_A_LAW:
             continue  # 법 이름이 아닌 낱말은 인용이 아니라 건너뛴다(unparsed 로도 남기지 않는다)
         if prefix is None:
-            found.append({"unparsed": " ".join(match.group(0).split())[:200], "reason": reason,
+            found.append({"unparsed": " ".join(f"{name_text}{match.group('notes')} {match.group('arts')}".split())[:200], "reason": reason,
                           "speaker": who, "section": section})
             continue
         # 앞머리에 이미 공포 주석이 있으면 이 자리의 괄호는 다시 붙이지 않는다.
@@ -197,10 +257,10 @@ def _ident(edge: dict) -> tuple:
             edge["speaker"], None if to else edge["text"])
 
 
-def body_edges(sections: Dict[str, str], resolve, decided_at, history, is_official) -> List[dict]:
+def body_edges(sections: Dict[str, str], resolve, decided_at, history, is_official, known: Optional[set] = None) -> List[dict]:
     found: Dict[tuple, dict] = {}
     for title, text in sections.items():
-        for ref in extract_refs(_clean(text), title):
+        for ref in extract_refs(_clean(text), title, known):
             meta = {"source": "body", "speaker": ref["speaker"]}
             if "unparsed" in ref:
                 edges = [{"type": "unparsed", "text": ref["unparsed"][:200], "reason": ref["reason"], **meta}]
@@ -216,7 +276,7 @@ def body_edges(sections: Dict[str, str], resolve, decided_at, history, is_offici
 
 
 def build_body_doc(collection: str, doc_id, rows: List[dict], resolve, history, is_official, resolver_version: str,
-                   now: Optional[str] = None) -> Optional[dict]:
+                   now: Optional[str] = None, known: Optional[set] = None) -> Optional[dict]:
     subtitle = next((r.get("sub_title") for r in rows if r.get("sub_title")), "")
     case_key, decided = citation_text.parse_subtitle(subtitle)
     decided_at = next((e for e in map(case_citation._effective, rows) if e), None) or decided
@@ -226,7 +286,7 @@ def build_body_doc(collection: str, doc_id, rows: List[dict], resolve, history, 
         consulted.add(law_id)
         return history(law_id)
 
-    edges = body_edges(section_texts(rows), resolve, decided_at, seen, is_official)
+    edges = body_edges(section_texts(rows), resolve, decided_at, seen, is_official, known)
     if not edges:
         return None
     owner = {"key": f"doc:{collection}:{doc_id}", "collection": collection, "doc_id": str(doc_id),
@@ -279,6 +339,7 @@ def run_body_sync(database, *, apply: bool, owner_ids: Optional[List[str]] = Non
     summary = CaseSummary()
     resolver = build_resolver(load_owners(database, "all"))
     version = resolver.version()
+    known = resolver.names()
     store = RelationStore(database)
     cache: Dict[str, Optional[LawHistory]] = {}
 
@@ -314,7 +375,8 @@ def run_body_sync(database, *, apply: bool, owner_ids: Optional[List[str]] = Non
                 if not force and is_current(existing, rows, version, history):
                     summary.counts["unchanged"] += 1
                     continue
-                new_doc = build_body_doc(name, doc_id, rows, resolver.resolve, history, is_official, version)
+                new_doc = build_body_doc(name, doc_id, rows, resolver.resolve, history, is_official, version,
+                                         known=known)
                 if new_doc is None:
                     summary.counts["no_edges"] += 1
                     if existing:

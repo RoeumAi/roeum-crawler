@@ -48,6 +48,10 @@ class NameResolver:
             return next(iter(ids))
         return None
 
+    def names(self) -> Set[str]:
+        """아는 이름(정규화한 정식 이름·약칭) 전부."""
+        return set(self._by_name)
+
     def name_of(self, law_id: str) -> Optional[str]:
         return self._canonical.get(str(law_id))
 

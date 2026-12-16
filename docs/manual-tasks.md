@@ -122,7 +122,7 @@ aws ecs run-task --cluster my-roum-cluster --task-definition roeum-crawler --lau
 
 #### 법령 과거 시행본 (`import:law-history`)
 
-핵심 법령 18건(근로기준법·최저임금법·퇴직급여법·남녀고용평등법·고용보험법·산업안전보건법과 각 시행령·시행규칙)의 2015년 이후 과거 시행본을 `law` 컬렉션에 **옛 판본 행**(`is_active=false`, `metadata.history=true`)으로 새로 넣는다. 기존 행은 바꾸지 않는다. 법제처 공식 Open API(`eflaw`)만 쓰며 추출 서버가 필요 없다. 규칙·서버 영향·되돌리기: `docs/law-history-backfill.md`.
+핵심 법령 18건(근로기준법·최저임금법·퇴직급여법·남녀고용평등법·고용보험법·산업안전보건법과 각 시행령·시행규칙)의 2015년 이후 과거 시행본을 `law` 컬렉션에 **옛 판본 행**(`is_active=false`, `metadata.history=true`)으로 새로 넣는다. 새 판본이 저장된 판본 앞에 붙으면 저장된 연혁 행의 사슬 칸 3개만 다시 매긴다(현행·보관 행·본문·해시는 불변, 이전 값은 백업에 남김). 법제처 공식 Open API(`eflaw`)만 쓰며 추출 서버가 필요 없다. 규칙·서버 영향·되돌리기: `docs/law-history-backfill.md`.
 
 - 미리 보기(기본)는 법령별 시행본 수·행 수·문서 크기(벡터 포함 추정)·겹침과 사슬 연결 표본을 출력한다. `--cache-dir` 에 상세 응답을 저장해 두면 저장 실행이 같은 응답을 쓴다. 법제처 호출은 시행본마다 1번(약 420번, 호출 사이 `--pause` 초)이라 수십 분 걸린다.
 - `--apply` 는 `--backup <새 파일>`(넣은 행의 `_id` 목록)이 필수이고, 계획에 실패(법령ID를 정하지 못한 이름, 연혁 목록이 0건인 법령(응답 이상), 시행일·일련번호를 못 읽은 목록 행, 넣을 행이 있거나 저장 행이 없는 시행본의 응답에서 읽지 못한 조문·별표)가 있으면 저장하지 않고, 미리 보기도 종료코드 1이다. 개정 이력이 없는 법령(목록에 이 법령 행은 있으나 넣을 연혁 시행본 0), 본체가 없는 시행본(`no_body`), 문서 단위 칸의 알 수 없는 모양·해석 예외는 다시 받아도 같아 실패가 아니다(건수만 보이고 `--apply` 를 막지 않는다. 서식 목록·조문 단위·링크를 못 읽은 시행본은 실패다. 분류는 `docs/failure-classification.md`). 다시 실행하면 빠진 행만 채운다.
@@ -132,6 +132,7 @@ python3 manual.py import:law-history --cache-dir /tmp/law-history-cache         
 python3 manual.py import:law-history --law "최저임금법 시행령" --limit-versions 2       # 한 법령만 시험
 python3 manual.py import:law-history --no-db --cache-dir /tmp/law-history-cache        # DB 없이 크기만
 python3 manual.py import:law-history --cache-dir /tmp/law-history-cache --apply --backup law-history-backup.jsonl
+python3 manual.py import:law-history --undo law-history-backup.jsonl                  # 백업으로 되돌리기 미리 보기(실행은 --apply)
 ```
 
 #### 고시 연혁 옮기기 (`move:adrule-history`, crawler#69 P1-2)

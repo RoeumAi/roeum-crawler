@@ -9,6 +9,7 @@ import sys
 from scripts.core.relations import doc
 from scripts.core.relations.case_citation import KIND, run_case_sync, stale_case_documents
 from scripts.core.relations.store import RelationStore
+from scripts.core.relations.decision_citation import run_decision_sync, stale_decision_documents
 from scripts.core.relations.sync import KIND_LABELS, load_owners, run_sync
 
 
@@ -21,6 +22,8 @@ def cmd_sync(args) -> int:
     kinds = [k for k in args.kind.split(",") if k] if args.kind else None
     if kinds == [KIND]:
         return cmd_sync_cases(args)
+    if kinds == ["decision_citation"]:
+        return cmd_sync_decisions(args)
     bad = [k for k in kinds or [] if k not in KIND_LABELS]
     if bad:
         print(f"이번 판에서 지원하지 않는 종류: {bad} (지원: {', '.join(KIND_LABELS)})", file=sys.stderr)
@@ -54,6 +57,38 @@ def cmd_sync_cases(args) -> int:
     return 1 if summary.failed_targets else 0
 
 
+def cmd_sync_decisions(args) -> int:
+    """행정해석·노동위 판정·재결이 인용한 판례(저장 종류는 case_citation). 일일 단계에는 없다."""
+    owner_ids = [o for o in args.owner.split(",") if o] if args.owner else None
+    collections = [c for c in args.collection.split(",") if c] or None
+    from scripts.core.relations.decision_citation import DECISION_COLLECTIONS
+    bad = [c for c in collections or [] if c not in DECISION_COLLECTIONS]
+    if bad:
+        print(f"지원하지 않는 컬렉션: {bad} (지원: {', '.join(DECISION_COLLECTIONS)}) — 아무것도 쓰지 않았습니다", file=sys.stderr)
+        return 2
+    summary = run_decision_sync(_db(), apply=args.apply, collections=collections, owner_ids=owner_ids, force=args.force)
+    mode = "저장" if args.apply else "미리 보기(쓰기 없음)"
+    print(f"[{mode}] {summary.as_dict()}")
+    edges = sum(d["counts"]["edges"] for d in summary.previews)
+    print(f"  새로 쓸 문서 {len(summary.previews)}개 · 간선 {edges}개 · JSON {summary.bytes / 1024 / 1024:.2f}MB")
+    for sample in random.Random(0).sample(summary.previews, min(args.sample, len(summary.previews))):
+        print(json.dumps(sample, ensure_ascii=False, indent=1))
+    return 1 if summary.failed_targets else 0
+
+
+def cmd_change_candidates(args) -> int:
+    """대법원 판례 변경 표시 후보(읽기 전용). 사람이 status 칸을 채운 CSV 만 이후 표시에 쓴다."""
+    from scripts.core.relations.change_candidates import collect, to_csv
+    text = to_csv(collect(_db()))
+    if args.out:
+        with open(args.out, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        print(f"{max(text.count(chr(10)) - 1, 0)}행을 {args.out} 에 썼습니다(저장 없음, DB 변경 없음).")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
 def cmd_init_indexes(args) -> int:
     store = RelationStore(_db())
     exists = doc.INDEX_NAME in store.existing_indexes()
@@ -71,7 +106,7 @@ def cmd_prune(args) -> int:
     db = _db()
     live = {o.key for o in load_owners(db, "all")}  # 범위(core)와 무관하게 현행 법령 전체가 주인 후보
     store = RelationStore(db)
-    stale = store.stale_owners(live) + stale_case_documents(db, store)
+    stale = store.stale_owners(live) + stale_case_documents(db, store) + stale_decision_documents(db, store)
     print(f"주인이 현행 범위에 없는 관계 문서 {len(stale)}개")
     for doc_id in stale[:50]:
         print(" ", doc_id)
@@ -104,8 +139,9 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sync = sub.add_parser("sync", help="위임·체계도·판례 인용 계산(기본 미리 보기)")
     sync.add_argument("--apply", action="store_true", help="운영 law_relation 에 쓴다")
-    sync.add_argument("--kind", default="", help="delegation,hierarchy 또는 case_citation(단독)")
+    sync.add_argument("--kind", default="", help="delegation,hierarchy 또는 case_citation·decision_citation(단독)")
     sync.add_argument("--owner", default="", help="법령ID(판례 인용은 판례 doc_id, 쉼표). 비우면 전체")
+    sync.add_argument("--collection", default="", help="decision_citation 대상 컬렉션(쉼표). 비우면 4개 모두")
     sync.add_argument("--sample", type=int, default=3, help="판례 인용 미리 보기에 보일 문서 수")
     sync.add_argument("--scope", choices=("core", "all"), default="core")
     sync.add_argument("--recheck", action="store_true", help="판본이 같아도 다시 계산한다(급감 막이는 유지)")
@@ -118,6 +154,9 @@ def main(argv=None) -> int:
     prune = sub.add_parser("prune", help="주인이 없어진 관계 문서 정리(기본 미리 보기)")
     prune.add_argument("--apply", action="store_true")
     prune.set_defaults(func=cmd_prune)
+    cand = sub.add_parser("change-candidates", help="대법원 판례 변경 표시 후보 목록(읽기 전용 CSV)")
+    cand.add_argument("--out", default="", help="CSV 파일 경로(비우면 표준출력)")
+    cand.set_defaults(func=cmd_change_candidates)
     sub.add_parser("report", help="검수용 CSV(해석 못 한 대상)").set_defaults(func=cmd_report)
     args = parser.parse_args(argv)
     return args.func(args)

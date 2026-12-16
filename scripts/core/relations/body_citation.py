@@ -35,7 +35,7 @@ _MASS_DELETE = 10
 _WORD = r"[가-힣A-Za-z0-9ㆍ·]"
 # 법 이름: 「…」 / (앞 낱말들 + 법·법률 낱말 [+ 시행령·시행규칙]) / 같은 영·동 영 / 시행령·시행규칙.
 # 앞 낱말들(`pre`)은 띄어쓰기 있는 이름("근로자퇴직급여 보장법")을 위해 넓게 잡고, 어디까지가 이름인지는 `_name_words` 가 정한다.
-_NAME = (r"(?<![가-힣A-Za-z0-9])(?:「[^」\n]{2,40}」"
+_NAME = (r"(?<![가-힣A-Za-z0-9])(?:(?:구\s+)?「[^」\n]{2,40}」"
          rf"|(?P<pre>(?:(?!제\s*\d){_WORD}+[ \t]+){{0,10}})(?P<core>{_WORD}*(?:법률|법)(?:\s*시행령|\s*시행규칙)?)"
          r"|(?:같은|동)\s*영|시행령|시행규칙)")
 _NOTES = r"(?:\s*\([^()]*(?:\([^()]*\))?[^()]*\))*"
@@ -43,8 +43,10 @@ _ARTS = r"(?:\s*(?:[,ㆍ·]|및|또는|내지|부터)?\s*제\s*\d+\s*[조항호]
 _REF = re.compile(rf"(?P<name>{_NAME})(?P<notes>{_NOTES})\s*(?=제\s*\d+\s*조)(?P<arts>{_ARTS})")
 _PAREN = re.compile(r"\(([^()]*(?:\([^()]*\))?[^()]*)\)")
 # 약칭절은 '이하 … 이라 한다'·'이하 같다' 꼴만. ("상시 4명 이하(5명 미만)" 같은 이하는 약칭이 아니다.)
-_ALIAS_CLAUSE = re.compile(r"[,，]?\s*이하\s+.*?(?:이?라고?\s*한다|같다)\s*$", re.S)
-_AFTER_ALIAS = re.compile(r"\s*\(\s*이하\s[^()]*(?:\([^()]*\))?[^()]*\)")
+_QUOTE_OPEN = "[‘'\"“「]"
+_ALIAS_HEAD = rf"이하\s*(?={_QUOTE_OPEN})"  # '이하' 바로 뒤 따옴표 이름이 있으면 약칭절(끝맺음은 무엇이든)
+_ALIAS_CLAUSE = re.compile(rf"[,，]?\s*{_ALIAS_HEAD}.*", re.S)
+_AFTER_ALIAS = re.compile(rf"\s*\(\s*{_ALIAS_HEAD}[^()]*(?:\([^()]*\))?[^()]*\)")
 _ALIAS_NAME = re.compile(r"[‘'\"“「]\s*([^’'\"”」]{1,20}?)\s*[’'\"”」]")
 _SENTENCE_END = re.compile(r"다\.(?=\s|$)|\n")
 _PARTY_WORD = r"(?:원고|피고인|피고|상고인|피상고인|청구인|피청구인|신청인|피신청인|항소인|피항소인|참가인|변호인)(?:들|측)?(?:은|는|이|가)(?![가-힣])"
@@ -74,10 +76,10 @@ def speaker_of(text: str, bounds: List[Tuple[int, int]], start: int, end: int, s
     right = min([cut_start for cut_start, _ in bounds if cut_start >= end], default=len(text))
     before, after = text[left:start], text[end:right + 2]
     # 원심의 말이 먼저. 그다음 당사자: 주장 절 안(당사자 주어 → 인용 → 주장한다)일 때만. 애매하면 court.
-    if _LOWER.search(before + after) and "원심" in before:
-        return "lower_court"
     if any(word in section for word in _PARTY_SECTIONS):
         return "party"
+    if _LOWER.search(before + after) and "원심" in before:
+        return "lower_court"
     if _PARTY_BEFORE.search(before) and _CLAIM_AFTER.search(after) and not _REJECTED.search(after):
         return "party"
     return "court"
@@ -108,6 +110,7 @@ def _name_words(match, known: Optional[set]) -> str:
     pre = match.group("pre").split()
     if re.match(r"^(?:법률|법|령)(?:\s|$)", core) and pre and pre[-1] in ("같은", "동"):
         return f"{pre[-1]} {core}"
+    bare = bool(re.match(r"^(?:법률|법|령)$", core)) and not (pre and pre[-1] in _KEEP_WORDS)  # "…에 관한 법률"은 이름의 일부
     if known:
         for index in range(len(pre) + 1):
             words = pre[index:]
@@ -116,6 +119,8 @@ def _name_words(match, known: Optional[set]) -> str:
             if keys.normalize_name("".join(words) + core) in known:
                 old = "구 " if index and pre[index - 1] == "구" else ""
                 return old + " ".join([*words, core])
+    if bare:  # 맨 '법'은 앞 낱말을 붙이지 않는다(정식 이름 목록에 있을 때만 위에서 예외)
+        return f"구 {core}" if pre and pre[-1] == "구" else core
     taken: List[str] = []
     right: Optional[str] = core.split()[0] if core else None
     for word in reversed(pre):
@@ -230,7 +235,11 @@ def extract_refs(text: str, section: str = "이유", known: Optional[set] = None
         if named:
             context.last = context.prefix_of(named)
             for alias in aliases:
-                context.aliases[_squeeze(alias)] = context.last
+                tail = _squeeze(alias)
+                if tail in ("시행령", "시행규칙"):  # '그 시행령은 "시행령"' — 앞 법의 시행령/시행규칙(_resolve_same 규칙)
+                    context.aliases[tail] = context._compose(context.last, f" {tail}", False)
+                else:
+                    context.aliases[tail] = context.last
         for ref in refs:
             found.append({**ref, "speaker": who, "section": section,
                           **({"reason": "읽지 못한 조각"} if "unparsed" in ref else {})})

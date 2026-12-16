@@ -149,3 +149,39 @@ def test_same_decree_follows_previous_law():
     assert [g[:2] for g in got] == [("근로기준법", "2"), ("근로기준법 시행령", "3"), ("근로기준법 시행령", "4")]
     got = body_citation.extract_refs("같은 영 제3조를 본다.")
     assert got[0]["unparsed"] and "reason" in got[0]
+
+
+# ---- 2차 리뷰 반영 ----
+def test_bare_beop_never_takes_preceding_words():
+    got = _names("근로기준법(이하 '법'이라 한다) 제30조. 한편 법 제31조. 즉 법 제32조. 그런데 법 제33조. 개정된 법 제34조.")
+    assert [g[:2] for g in got] == [("근로기준법", "30")] + [("근로기준법", str(n)) for n in (31, 32, 33, 34)]
+    got = _names("근로기준법(이하 '법'이라 한다) 제30조. 한편 법 제31조.")
+    assert got[1][:2] == ("근로기준법", "31")
+
+
+def test_gu_before_corner_bracket_name():
+    (got,) = [r for r in body_citation.extract_refs("구 「근로기준법」 제30조를 본다.")]
+    assert got["name"] == "근로기준법" and got["old_law"] == "구"
+
+
+def test_party_section_beats_lower_court_rule():
+    (got,) = body_citation.extract_refs("원심이 근로기준법 제23조를 잘못 적용하였다.", "상고이유")
+    assert got["speaker"] == "party"
+
+
+def test_alias_clause_any_ending_but_needs_quoted_name():
+    for tail in ("이라 한다", "이라 함", "이라고만 한다", "같다", ""):
+        got = _names(f"근로기준법(이하 '법'{tail}) 제30조를 본다. 법 제31조를 본다.")
+        assert [g[:2] for g in got] == [("근로기준법", "30"), ("근로기준법", "31")], tail
+    got = _names("근로기준법(상시 4명 이하 사업장) 제11조를 본다. 법 제12조.")
+    assert got[1][1] is None or got[1][0] != "근로기준법"  # 따옴표 이름 없으면 약칭 아님
+
+
+def test_two_aliases_in_one_parenthesis_map_decree():
+    got = _names("근로기준법(이하 '법'이라 하고, 그 시행령은 '시행령'이라 한다) 제30조를 본다. 법 제31조, 시행령 제2조.")
+    assert [g[:2] for g in got] == [("근로기준법", "30"), ("근로기준법", "31"), ("근로기준법 시행령", "2")]
+
+
+def test_alias_regexes_share_one_source():
+    assert body_citation._ALIAS_CLAUSE.pattern.count(body_citation._ALIAS_HEAD) == 1
+    assert body_citation._AFTER_ALIAS.pattern.count(body_citation._ALIAS_HEAD) == 1

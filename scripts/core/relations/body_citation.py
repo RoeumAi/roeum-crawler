@@ -22,7 +22,7 @@ from scripts.core.relations.sync_plan import HOLD_RATIO
 logger = logging.getLogger(__name__)
 
 KIND = "case_body_citation"
-BODY_PARSER_VERSION = 3  # 본문 조각을 찾는 규칙이 바뀌면 올린다
+BODY_PARSER_VERSION = 4  # 본문 조각을 찾는 규칙이 바뀌면 올린다
 # 인용 칸·당사자·주문은 본문 인용이 아니다. 나머지 섹션(판시사항·판결요지·이유·전문·상고이유 …)을 읽는다.
 EXCLUDED_SECTIONS = ("참조조문", "참조판례", "연관판결", "인정근거", "주문", "원고", "피고")
 ROW_FILTER = {"doc_type": {"$nin": list(EXCLUDED_SECTIONS)}, "metadata.is_active": {"$ne": False},
@@ -59,6 +59,11 @@ _PARTY_SECTIONS = ("상고이유", "항소이유", "청구이유")
 # 법 이름처럼 보이지만 아닌 낱말(방법·위법 …). 이름이 이런 낱말이면 읽지 않는다.
 _NOT_LAW = {"방법", "위법", "불법", "합법", "적법", "탈법", "편법", "입법", "용법", "사법", "무법", "비법", "민사소송", "형법상"}
 _NOT_A_LAW = "법령 이름이 아닌 낱말"
+# 법제처 약칭 칸에 없지만 판결문에서 흔히 쓰는 줄임말 → 정식 이름. 줄임말을 늘릴 곳은 여기 하나(해석은 `make_resolve`).
+COMMON_ALIASES = {"산재법": "산업재해보상보험법", "노조법": "노동조합 및 노동관계조정법",
+                  "보험료징수법": "고용보험 및 산업재해보상보험의 보험료징수 등에 관한 법률",
+                  "공노법": "공무원의 노동조합 설립 및 운영 등에 관한 법률", "진폐예방법": "진폐의 예방과 진폐근로자의 보호 등에 관한 법률"}
+_TAIL_SPLIT = re.compile(r"^(.*?)\s*(시행령|시행규칙)$")
 _UNKNOWN_ALIAS_REASONS = ("법·시행령 약칭이 앞에서 정해지지 않음", "같은 법이 가리키는 앞 법령 없음")
 
 
@@ -88,8 +93,13 @@ def speaker_of(text: str, bounds: List[Tuple[int, int]], start: int, end: int, s
 
 _KEEP_WORDS = ("및", "관한", "대한", "위한")
 _STOP_WORDS = {"이", "그", "위", "해당", "관련", "당시", "현행", "신", "사건", "사안", "본건", "이른바", "따라서", "그러나",
-               "또한", "다만", "같은", "동", "원심", "판결", "법원", "원고", "피고", "피고인", "상고인", "적용", "구체적"}
-_PARTICLE_END = re.compile(r"(?:은|는|이|가|을|를|의|와|과|도|만|고|며|인|한|면|서|하여|되어|니|다|로|으로|에서|에)$")
+               "또한", "다만", "같은", "동", "원심", "판결", "법원", "원고", "피고", "피고인", "상고인", "적용", "구체적",
+               # 접속·부사·수량·지시 낱말(2026-12-17 검수 표본: "각 형법"·"한편 헌법"·"우리 헌법" 처럼 이름에 붙던 것)
+               "각", "각각", "채", "우리", "한편", "따라", "따른", "그런데", "개정", "경우", "있어", "아니라", "법리", "비추어",
+               "모두", "이상", "결국", "또", "즉", "선택", "본", "아울러", "달리", "비록", "후", "먼저", "특히", "다음",
+               "이처럼", "의미", "요지", "오히려", "무릇", "살피건대", "살펴본", "있으나", "원칙", "규정", "계속", "보아",
+               "연", "뿐", "없어", "위헌", "위헌성", "전부개정", "신법", "중", "여부", "판단", "그리고", "그러므로", "이와", "위와"}
+_PARTICLE_END = re.compile(r"(?:은|는|이|가|을|를|의|와|과|도|만|고|며|인|한|면|서|하여|되어|니|다|로|으로|에서|에|에게|까지|부터|처럼|된|던|라는|라고)$")
 _LAW_END = re.compile(r"(?:법|법률|령|규칙)$")
 _TAILS = ("시행령", "시행규칙")
 _TAIL_ALIASES = {"시행령": "시행령", "시행규칙": "시행규칙", "영": "시행령"}  # 약칭 → 시행령/시행규칙
@@ -181,6 +191,8 @@ def classify(match, known: Optional[set]) -> _Name:
         right = word
     while taken and taken[0] in _KEEP_WORDS:
         taken.pop(0)
+    if len(head_key) == 2 and not any(word in _KEEP_WORDS for word in taken):  # 형법·헌법·상법·민법은 한 낱말로 끝나는 이름이다.
+        taken = [word for word in taken if word == "구"]  # 앞 명사("법리 형법"·"상상적 경합 형법")를 붙이지 않는다
     old = bool(taken and taken[0] == "구")
     words = taken[1:] if old else taken
     keys_ = _keys(old, [_squeeze("".join(words) + head), head_key], tail)
@@ -296,6 +308,22 @@ def extract_refs(text: str, section: str = "이유", known: Optional[set] = None
     return found
 
 
+def make_resolve(resolver) -> Callable[[str], Optional[str]]:
+    """이름 → 법령ID. 정식명·법제처 약칭은 `resolver` 그대로, 못 찾으면 흔한 줄임말(`COMMON_ALIASES`)과
+    "약칭 + 시행령/시행규칙"(법제처 약칭 칸은 모법만 담는다)을 모법 정식명으로 바꿔 한 번 더 찾는다."""
+    def resolve(name: str) -> Optional[str]:
+        found = resolver.resolve(name)
+        if found:
+            return found
+        match = _TAIL_SPLIT.match(" ".join(str(name).split()))
+        base, tail = match.groups() if match else (name, "")
+        parent = resolver.resolve(COMMON_ALIASES.get(_squeeze(base), base))
+        official = resolver.name_of(parent) if parent else None
+        if not official:
+            return None
+        return resolver.resolve(f"{official} {tail}") if tail else parent
+    return resolve
+
 def section_texts(rows: List[dict]) -> Dict[str, str]:
     """{섹션 제목: 이어 붙인 본문}. 같은 섹션의 청크는 chunk_seq 순서로."""
     grouped: Dict[str, list] = {}
@@ -399,6 +427,7 @@ def run_body_sync(database, *, apply: bool, owner_ids: Optional[List[str]] = Non
     resolver = build_resolver(load_owners(database, "all"))
     version = resolver.version()
     known = resolver.names()
+    resolve = make_resolve(resolver)
     store = RelationStore(database)
     cache: Dict[str, Optional[LawHistory]] = {}
 
@@ -434,7 +463,7 @@ def run_body_sync(database, *, apply: bool, owner_ids: Optional[List[str]] = Non
                 if not force and is_current(existing, rows, version, history):
                     summary.counts["unchanged"] += 1
                     continue
-                new_doc = build_body_doc(name, doc_id, rows, resolver.resolve, history, is_official, version,
+                new_doc = build_body_doc(name, doc_id, rows, resolve, history, is_official, version,
                                          known=known)
                 if new_doc is None:
                     summary.counts["no_edges"] += 1

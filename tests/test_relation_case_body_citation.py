@@ -232,6 +232,14 @@ NAME_TABLE = [
     ("근로기준법 제30조, 구 같은 법 시행령 제5조", [("근로기준법", "30", False), ("근로기준법 시행령", "5", True)]),
     ("근로기준법 시행령(이하 '영'이라 한다) 제2조. 영 제3조.", [("근로기준법 시행령", "2", False), ("근로기준법 시행령", "3", False)]),
     ("근로기준법 제2조. 운영 제3조. 영업 제4조.", [("근로기준법", "2", False)]),
+    # 5차(검수 표본): 접속·부사·수량 낱말과 앞 명사는 단일 낱말 이름에 붙이지 않는다
+    ("각 형법 제37조, 한편 헌법 제37조, 우리 헌법 제11조, 법리 형법 제30조, 채 형사소송법 제325조",
+     [("형법", "37", False), ("헌법", "37", False), ("헌법", "11", False), ("형법", "30", False), ("형사소송법", "325", False)]),
+    ("상상적 경합 형법 제40조, 노역장 유치 형법 제70조, 원고에게 산재법 제5조, 따라 산재보험법 시행령 제3조",
+     [("형법", "40", False), ("형법", "70", False), ("산재법", "5", False), ("산재보험법 시행령", "3", False)]),
+    ("그런데 집회 및 시위에 관한 법률 제10조, 각 특정범죄 가중처벌 등에 관한 법률 제5조, 개정된 도시 및 주거환경정비법 제2조",
+     [("집회 및 시위에 관한 법률", "10", False), ("특정범죄 가중처벌 등에 관한 법률", "5", False),
+      ("도시 및 주거환경정비법", "2", False)]),
 ]
 
 import pytest
@@ -242,8 +250,27 @@ def test_name_resolution_table(text, expected):
            for r in body_citation.extract_refs(text, "이유", KNOWN)]
     assert got == expected
 
-def test_parser_version_is_3():
-    assert body_citation.BODY_PARSER_VERSION == 3
+def test_parser_version_is_4():
+    assert body_citation.BODY_PARSER_VERSION == 4
+
+
+def _resolver():
+    from scripts.core.relations.name_resolver import NameResolver
+    resolver = NameResolver()
+    resolver.add_law("1", "산업재해보상보험법", ["산재보험법"])
+    resolver.add_law("2", "산업재해보상보험법 시행령")
+    resolver.add_law("3", "노동조합 및 노동관계조정법", ["노동조합법"])
+    resolver.add_law("4", "노동조합 및 노동관계조정법 시행규칙")
+    return resolver
+
+
+@pytest.mark.parametrize("name,law_id", [
+    ("산업재해보상보험법", "1"), ("산재보험법", "1"), ("산재법", "1"), ("산재법 시행령", "2"),
+    ("산재보험법 시행령", "2"), ("산재보험법시행령", "2"), ("산재보험법 시행규칙", None),
+    ("노조법", "3"), ("노조법 시행규칙", "4"), ("노동조합법 시행규칙", "4"), ("형법", None), ("법 시행령", None),
+])
+def test_make_resolve_alias_and_tail(name, law_id):
+    assert body_citation.make_resolve(_resolver())(name) == law_id
 
 def test_old_law_note_follows_alias():
     text = ("구 근로자퇴직급여 보장법(2011. 7. 25. 법률 제10967호로 전부 개정되기 전의 것, 이하 '퇴직급여법'이라 한다) 제8조. 퇴직급여법 제9조")

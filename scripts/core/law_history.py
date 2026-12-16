@@ -20,7 +20,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from scripts.core import provenance as prov
 from scripts.core.database.source_versioning import enrich_source_document
 from scripts.core.identifiers import article_chunk_id
-from scripts.core.law_meta import iso_day, law_document_meta, unreadable_meta_parts
+from scripts.core.failure_class import is_empty, outcome
+from scripts.core.law_meta import iso_day, law_document_meta, meta_findings
 from scripts.core.annex_units import raw_units, unreadable_items
 from scripts.core.lawgokr_annex import law_annexes, unreadable_annexes
 from scripts.core.relations.keys import normalize_name
@@ -124,7 +125,7 @@ def plan_versions(rows: Iterable[dict], law_id: str, since_year: int = DEFAULT_S
 # ---------------------------------------------------------------------------
 
 def _as_list(value: Any) -> list:
-    if value in (None, "", {}):
+    if is_empty(value):
         return []
     return value if isinstance(value, list) else [value]
 
@@ -174,7 +175,7 @@ def version_unreadable(record: Optional[dict]) -> Tuple[List[str], int]:
     원소 수는 행이 몇 개 빠질 수 있는지의 상한이다(저장된 행 수와 견주는 데 쓴다). 칸 하나를 통째로 못 읽으면 1로 센다."""
     law = (record or {}).get("법령")
     block = law.get("조문") if isinstance(law, dict) else None
-    if block not in (None, "", {}) and not isinstance(block, dict):
+    if not is_empty(block) and not isinstance(block, dict):
         return ["조문 칸을 읽을 수 없음"], 1
     units = _as_list((block or {}).get("조문단위"))
     count = sum(1 if not isinstance(u, dict) else _unreadable_nodes(u) for u in units)
@@ -290,15 +291,17 @@ def build_rows(record: dict, version: Version, *, now: Optional[datetime] = None
     source["license_note"] = LICENSE_NOTE
     meta_extra: Dict[str, Any] = {}
     if doc_meta:
+        # 메타 칸의 알 수 없는 모양·해석 예외는 다시 받아도 같다(C). 경고와 건수만 남기고 판본은 넣는다 — 서식 목록의 단위·링크(A)는
+        # 위 version_unreadable 이 이미 실패로 남긴다.
         try:
-            problems = unreadable_meta_parts(record)
             meta_extra = law_document_meta(record)
-            if problems:
-                logger.error("문서 단위 칸 일부를 읽지 못함: doc_id=%s: %s", version.doc_id, "; ".join(problems))
-                stats["doc_meta_failed"] = 1
-        except Exception:  # noqa: BLE001 - 부가 칸 해석 실패로 판본을 버리지 않는다(실행 보고에 실패로 센다)
-            logger.error("문서 단위 칸 해석 실패: doc_id=%s", version.doc_id, exc_info=True)
-            stats["doc_meta_failed"] = 1
+            shapes = [f.detail for f in meta_findings(record) if outcome(f.reason) == "warn"]
+            if shapes:
+                logger.warning("문서 단위 칸 모양 경고(meta_shape): doc_id=%s: %s", version.doc_id, "; ".join(shapes))
+                stats["doc_meta_warned"] = 1
+        except Exception:  # noqa: BLE001 - 부가 칸 해석 실패로 판본을 버리지 않는다
+            logger.warning("문서 단위 칸 해석 예외(meta_exception): doc_id=%s", version.doc_id, exc_info=True)
+            stats["doc_meta_warned"] = 1
 
     rows = []
     for idx, entry in enumerate(entries, 1):

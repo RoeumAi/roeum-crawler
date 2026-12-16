@@ -19,7 +19,8 @@ from scripts.core.identifiers import article_chunk_id
 from scripts.core.law_former_titles import (
     FETCH_FAILED, META_KEY as FORMER_TITLES, NO_LAW_ID, fetch_former_titles, stored_former_titles,
 )
-from scripts.core.law_meta import law_document_meta, unreadable_meta_parts
+from scripts.core.failure_class import Finding, details, outcome
+from scripts.core.law_meta import law_document_meta, meta_findings
 from scripts.core.law_subtitle import parse_subtitle_meta, strip_subtitle_noise
 from scripts.law.logic.version_doc_id import resolve_version_doc_id
 from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_articles_by_number 는 기존 import 경로 유지
@@ -28,7 +29,7 @@ from scripts.core.lawgokr_document_saver import (  # noqa: E402,F401 - split_art
 from scripts.core.lawgokr_page import dump_error_artifacts, load_rendered_page
 from scripts.core.lawgokr_annex import annex_metadata, collect_annex_articles, stored_unrestored_annexes
 from scripts.core.lawgokr_stable_id import fetch_record, stable_law_id as read_stable_law_id
-from scripts.core.run_report import LAWGOKR_API_ERROR, note_failed_document, note_former_unknown, note_reason
+from scripts.core.run_report import LAWGOKR_API_ERROR, note_annex, note_failed_document, note_former_unknown, note_reason
 
 logger = get_logger(__name__, scraper_type='law')
 
@@ -311,13 +312,19 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             logger.warning(f"법령ID API 조회 실패, title 기반 law_id로 대체: doc_id={base_doc_id}")
 
         # 1. 조별로 분리
-        # 이미 받은 응답을 쓴다(추가 호출 없음). 못 읽은 부분이 있어도 저장은 계속하되, 문서는 실패로 남겨 다음 실행이 다시 받는다.
+        # 이미 받은 응답을 쓴다(추가 호출 없음). 메타 칸을 못 읽는 것은 다시 받아도 같은 원자료 모양·해석 예외(C)라 문서를 실패로
+        # 두지 않고(날마다 재수집·PDF 재추출·PARTIAL 고착) 경고와 건수만 남긴다. 서식 목록의 단위·링크(A)만 실패로 남긴다.
         try:
-            meta_problems = unreadable_meta_parts(record)
+            meta_found = meta_findings(record)
             document_meta = law_document_meta(record)
         except Exception as e:  # noqa: BLE001
-            meta_problems = [f"{type(e).__name__}: {e}"]
+            meta_found = [Finding("meta_exception", f"{type(e).__name__}: {e}")]
             document_meta = {}
+        for finding in meta_found:
+            if outcome(finding.reason) == "warn":
+                note_annex(finding.reason)
+                logger.warning(f"문서 단위 정보 경고({finding.reason}): {finding.detail} (doc_id={base_doc_id})")
+        meta_problems = details(meta_found)
 
         articles = split_articles_by_number(unified_doc["content"])
 

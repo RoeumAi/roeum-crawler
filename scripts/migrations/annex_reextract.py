@@ -108,12 +108,13 @@ def run(db, args, *, fetch: Optional[Callable] = None, extract: Optional[Callabl
                 if interval:
                     time.sleep(interval)
             record = records[doc_id]
-            unreadable = unreadable_annexes(kind.collection, record)
+            body = document_body(collection, kind, row["doc_id"])
+            unreadable = unreadable_annexes(kind.collection, record, body=body)
             if unreadable:  # 번호가 겹치는 별표는 하나가 빠지면 순번이 밀려 다른 원본을 고를 수 있다
                 stat["errors"] += 1
                 out(f"    ! 상세 응답을 다 읽지 못함: {'; '.join(unreadable)}")
                 continue
-            annex = (pick_annex(kind.annexes(record, document_body(collection, kind, row["doc_id"])), number)
+            annex = (pick_annex(kind.annexes(record, body), number)
                      if record else None)
             if annex is None:
                 stat["errors"] += 1

@@ -318,7 +318,7 @@ def repair_document(repo, kind: Kind, document: StoredDocument, record: Optional
     if record is None:
         result.failures.append((LAWGOKR_API_ERROR, "별표 목록 조회 실패(상세 API)"))
         return result
-    unreadable = unreadable_annexes(kind.collection, record)
+    unreadable = unreadable_annexes(kind.collection, record, body=body, attachments=attachments)
     if unreadable:  # 단위가 하나라도 빠지면 같은 번호의 순번(-2, -3)이 밀려 다른 별표를 넣을 수 있다
         result.failures.extend((LAWGOKR_API_ERROR, detail) for detail in unreadable)
         return result
@@ -462,7 +462,7 @@ def find_gaps(kind: Kind, documents: list, upcoming_ids: set, listed: Optional[d
                 continue
         checked += 1
         # 이미 받은 상세에 읽지 못한 부분이 있으면 빠진 것이 안 보여도 채우기 단계로 넘겨 실패로 남긴다
-        if count or (record is not None and unreadable_annexes(kind.collection, record)):
+        if count or (record is not None and unreadable_annexes(kind.collection, record, body="", attachments=False)):
             numbering_only = record is None and sum(not is_unlisted_annex_number(n) for n in document.annex_numbers) >= sum(listed[seq].values())
             gaps.append(Gap(document, count, record, numbering_only))
     return gaps, checked, unreadable

@@ -150,7 +150,7 @@ class BuildRowsTest(unittest.TestCase):
              self.assertLogs(lh.logger, "WARNING"):
             rows, stats = lh.build_rows(record(), self.version, now=NOW)
         self.assertEqual(rows, expected)
-        self.assertEqual(stats["doc_meta_failed"], 1)
+        self.assertEqual(stats["doc_meta_warned"], 1)
 
 
 class LinkChainTest(unittest.TestCase):
@@ -329,56 +329,42 @@ class RunTest(unittest.TestCase):
             self.run_it(FakeLaw(), api, cache_dir=tmp)
         self.assertEqual(api.detail_calls, calls)
 
-    def test_doc_meta_failure_is_counted_in_report(self):
+    def test_doc_meta_exception_is_a_counted_warning_not_a_failure(self):
+        """메타 해석 예외는 다시 받아도 같다(C): 경고·건수만 남기고 시행본을 넣는다."""
         from unittest.mock import patch
         lines = []
         with patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), \
              self.assertLogs(lh.logger, "WARNING"):
             result = backfill.run(args(), FakeLaw(), out=lines.append, get=FakeApi())
         total = result["total"]
-        self.assertGreater(total["doc_meta_failed"], 0)
+        self.assertGreater(total["doc_meta_warned"], 0)
         self.assertEqual(total["failed"], 0)
-        self.assertTrue(any(f"문서 단위 칸 해석 실패 {total['doc_meta_failed']}" in line for line in lines))
+        self.assertTrue(any(f"문서 단위 칸 모양·해석 경고 {total['doc_meta_warned']}" in line for line in lines))
 
-    def test_doc_meta_failure_message_says_what_really_happens(self):
-        """해석에 실패한 시행본은 저장하지 않는다(--apply 막음). '없이 만든다'로 읽히는 문구를 쓰지 않는다."""
-        from unittest.mock import patch
-        lines = []
-        with patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), self.assertLogs(lh.logger, "ERROR"):
-            backfill.run(args(), FakeLaw(), out=lines.append, get=FakeApi())
-        text = "\n".join(lines)
-        self.assertIn("문서 단위 칸 해석 실패 — 저장하지 않는다", text)
-        self.assertNotIn("없이 만든다", text)
-
-    def test_doc_meta_failure_blocks_apply(self):
+    def test_doc_meta_exception_does_not_block_apply(self):
         from unittest.mock import patch
         law = FakeLaw()
         before = len(law.docs)
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), \
-             self.assertLogs(lh.logger, "ERROR"):
+             self.assertLogs(lh.logger, "WARNING"):
             backup = Path(tmp) / "backup.jsonl"
             result = backfill.run(args(apply=True, backup=str(backup)), law, out=lambda line: None, get=FakeApi())
-            self.assertFalse(backup.exists())
-        self.assertTrue(result["aborted"])
-        self.assertEqual(len(law.docs), before)
-
-    def test_doc_meta_failure_without_new_rows_does_not_block(self):
-        from unittest.mock import patch
-        law = FakeLaw()
-        with tempfile.TemporaryDirectory() as tmp:
-            self.run_it(law, apply=True, backup=str(Path(tmp) / "first.jsonl"))
-            with patch.object(lh, "law_document_meta", side_effect=ValueError("boom")), self.assertLogs(lh.logger, "ERROR"):
-                result, _ = self.run_it(law, apply=True, backup=str(Path(tmp) / "again.jsonl"))
-        self.assertEqual(result["total"]["doc_meta_failed"], 0)
         self.assertNotIn("aborted", result)
+        self.assertGreater(len(law.docs), before)
 
-    def test_preview_exits_1_on_doc_meta_failure(self):
+    def test_law_without_history_rows_is_counted_not_failed(self):
+        """개정 이력이 없는 법령(연혁 목록에 이 법령 행 0)은 B: 건수만 세고 --apply 를 막지 않는다."""
+        lines = []
+        api = FakeApi()
+        api.history = []
+        result = backfill.run(args(), FakeLaw(), out=lines.append, get=api)
+        self.assertEqual((result["total"]["failed"], result["total"]["no_history"]), (0, 1))
+
+    def test_preview_exit_code_ignores_meta_warnings(self):
         from unittest.mock import patch
-        total = {"failed": 0, "doc_meta_failed": 1}
+        total = {"failed": 0, "doc_meta_warned": 1}
         with patch.object(backfill, "run", return_value={"total": total}):
-            self.assertEqual(backfill.main(["--no-db"]), 1)
-            total["doc_meta_failed"] = 0
             self.assertEqual(backfill.main(["--no-db"]), 0)
 
     def test_unreadable_response_parts_block_apply(self):

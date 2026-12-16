@@ -22,10 +22,11 @@ import requests
 from scripts.core.annex_box_table import HELD, NOT_BROKEN, RESTORED, TableRestore, restore_broken_table
 from scripts.core.annex_wrapped_cells import rejoin
 from scripts.core.annex_units import (
-    FORM_ANNEX_PREFIX, LINK_KEYS, annex_number, attachment_kind, deleted_annex_slots, dict_units, file_url, has_fill_in,
-    has_text_beyond_title, is_annex_unit, is_attachment_annex_number, is_blank_form, is_data_form_unit, is_deleted_title,
-    is_form_annex_number, is_unlisted_annex_number, no_source_annexes, raw_units, table_has_values, unreadable_annex_parts,
+    LINK_KEYS, annex_findings, annex_number, deleted_annex_slots, dict_units, file_url, has_fill_in,
+    has_text_beyond_title, is_attachment_annex_number, is_blank_form,
+    is_form_annex_number, is_unlisted_annex_number, no_source_annexes, raw_units, select_units, table_has_values,
 )
+from scripts.core.failure_class import Finding, details, is_empty, outcome
 from scripts.core.run_report import (
     EXTRACT_SERVER_DOWN, LAWGOKR_API_ERROR, classify_failure, note_annex, note_failed_document, note_reason,
 )
@@ -67,15 +68,7 @@ def annexes_from_units(units, body: str = "", attachments: bool = False) -> list
     """body(행정규칙의 저장 본문)가 "별지와 같다"로 넘긴 자료 별지도 별표처럼 넣는다. 번호는 별지 번호를 살려
     "별표-별지N"(번호 없으면 "별표-별지")이다. attachments(행정규칙)면 `붙임`·`별첨` 단위도 "별표-붙임N"·"별표-별첨N"
     으로 넣는다."""
-    units = dict_units(units)  # 객체가 아닌 원소는 unreadable_annexes 가 세어 부르는 쪽이 실패로 남긴다
-    forms = sum(str(u.get("별표구분") or "").strip() == "별지" and not is_deleted_title(u.get("별표제목"))
-                for u in units if isinstance(u, dict))
-    # (단위, 제목 머리말, 저장 번호 머리). 그 밖의 서식은 빈 양식이라 넣지 않는다
-    selected = [(u, "별표", "별표") for u in units if is_annex_unit(u)]
-    selected += [(u, "별지", FORM_ANNEX_PREFIX) for u in units if is_data_form_unit(u, body, forms)]
-    if attachments:
-        selected += [(u, kind, f"별표-{kind}") for u in units
-                     if isinstance(u, dict) and (kind := attachment_kind(u))]
+    selected = select_units(units, body, attachments)  # 객체가 아닌 원소는 record_findings 가 세어 부르는 쪽이 실패로 남긴다
     annexes = []
     for unit, label, prefix in selected:
         number = annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", ""))
@@ -120,34 +113,47 @@ def _attachment_names(body: dict) -> tuple[list, list]:
     return _as_list(files.get("첨부파일링크")), _as_list(files.get("첨부파일명"))
 
 
-def unreadable_annexes(kind: str, record: Optional[dict], *, links: bool = True) -> list[str]:
-    """상세 응답에서 읽지 못해 별표가 빠질 수 있는 것의 설명(분류표 A: 다시 받으면 고쳐질 수 있다). 조회 실패(None)는
+def attachment_field_unreadable(record: Optional[dict]) -> bool:
+    """행정규칙 `첨부파일` 칸이 비어 있지 않은데 객체가 아니라 첨부 목록을 읽을 수 없는가."""
+    files = ((record or {}).get("AdmRulService") or {}).get("첨부파일")
+    return not is_empty(files) and not isinstance(files, dict)
+
+
+def record_findings(kind: str, record: Optional[dict], *, links: bool = True, body: str = "",
+                    attachments: Optional[bool] = None) -> list[Finding]:
+    """상세 응답에서 읽지 못한 것(Finding 목록). 실패·경고 여부는 `failure_class.outcome` 이 사유 코드로 가른다. 조회 실패(None)는
     부르는 쪽이 따로 다룬다. 빈 응답({})은 Open API 호출(request_json)이 이미 오류로 올려 여기 오지 않는다.
-    links=False 는 파일을 받지 않는 쪽(연혁)이 파일 링크 값 검사를 빼는 것이다."""
+
+    links=False 는 파일을 받지 않는 쪽(연혁)이 파일 링크 값 검사를 빼는 것이다. 링크 값은 실제 저장 대상(`select_units`)만
+    검사하므로 body(행정규칙 저장 본문)·attachments(기본: 행정규칙만 붙임·별첨 저장)를 저장 경로와 같게 준다."""
     if not record:
         return []
-    body = record.get(BODY_KEYS[kind])
-    if not isinstance(body, dict):
-        return [f"상세 응답에 {BODY_KEYS[kind]} 본체가 없음"]
-    problems = unreadable_annex_parts(body, links=links)
-    if kind == "adrule" and not dict_units(raw_units(body)):  # 첨부 파일로 대신하는 문서
-        if body.get("첨부파일") not in (None, "", {}) and not isinstance(body.get("첨부파일"), dict):
-            problems.append("첨부파일 칸을 읽을 수 없음")
-    return problems
+    service = record.get(BODY_KEYS[kind])
+    if not isinstance(service, dict):
+        return [Finding("no_body", f"상세 응답에 {BODY_KEYS[kind]} 본체가 없음")]
+    findings = annex_findings(service, links=links, body_text=body,
+                              attachments=(kind == "adrule") if attachments is None else attachments)
+    if kind == "adrule" and attachment_field_unreadable(record):  # 별표 단위 유무와 관계없이 첨부 목록을 못 읽는다
+        findings.append(Finding("attachment_field_shape", "첨부파일 칸을 읽을 수 없음"))
+    return findings
+
+
+def unreadable_annexes(kind: str, record: Optional[dict], **kwargs) -> list[str]:
+    """record_findings 중 실패(A: 다시 받으면 고쳐질 수 있다)로 남길 것의 설명. 비어 있지 않으면 그 문서의 별표는 쓰지 않는다."""
+    return details(record_findings(kind, record, **kwargs))
 
 
 def skipped_annexes(kind: str, record: Optional[dict]) -> dict[str, int]:
     """저장에서 빠지지만 다시 받아도 달라지지 않는 별표 건수(실패가 아니다).
 
-    정상 생략(B): deleted_slot=파일·본문 없는 삭제 자리, unsupported_format=추출하지 않는 형식의 첨부.
-    경고(C): no_source=삭제도 아닌데 파일·본문이 없는 별표, attachment_mismatch=첨부 링크 수와 이름 수가 다른 문서(1).
-    둘 다 법제처에 그렇게 올라간 자료라 실패로 두면 날마다 다시 받는다."""
+    키는 failure_class.REASONS 의 사유 코드다(B: deleted_slot·unsupported_format, C: no_source·attachment_mismatch).
+    모두 법제처에 그렇게 올라간 자료라 실패로 두면 날마다 다시 받는다."""
     body = (record or {}).get(BODY_KEYS[kind])
     if not isinstance(body, dict):
         return {}
     counts = {"deleted_slot": deleted_annex_slots(body), "no_source": no_source_annexes(body), "unsupported_format": 0,
               "attachment_mismatch": 0}
-    if kind == "adrule" and not dict_units(raw_units(body)):
+    if kind == "adrule" and not dict_units(raw_units(body)) and not attachment_field_unreadable(record):
         links, names = _attachment_names(body)
         if len(links) != len(names):
             counts["attachment_mismatch"] = 1
@@ -384,16 +390,24 @@ def collect_annex_articles(kind: str, record: Optional[dict], logger,
         logger.error("별표 목록 조회 실패(Open API) — 다음 실행에서 다시 시도")
         failed(LAWGOKR_API_ERROR, "별표 목록 조회 실패")
         return [], 1
-    unreadable = unreadable_annexes(kind, record)
+    findings = record_findings(kind, record, body=body)
+    for finding in findings:
+        if outcome(finding.reason) == "warn":  # 다시 받아도 같은 원자료 모양(C): 건수만 남기고 진행한다
+            note_annex(finding.reason)
+            logger.warning(f"별표 응답 모양 경고({finding.reason}): {finding.detail} doc_id={doc_id}")
+    unreadable = details(findings)
     for detail in unreadable:
         logger.error(f"별표 응답 읽기 실패: {detail}")
     for key, count in skipped_annexes(kind, record).items():
         note_annex(key, count)
-        # 삭제 자리·추출 안 하는 형식은 정상 생략(B), 원문이 비었거나 첨부 짝이 안 맞는 것은 경고(C)다
-        (logger.warning if key in ("no_source", "attachment_mismatch") else logger.info)(
-            f"별표 건너뜀({key}) {count}건 doc_id={doc_id}")
+        (logger.warning if outcome(key) == "warn" else logger.info)(f"별표 건너뜀({key}) {count}건 doc_id={doc_id}")
+    if unreadable:
+        # 못 읽은 원소가 하나라도 있으면 이 문서의 별표 행은 쓰지 않는다 — 읽은 것만 저장하면 같은 번호 별표의 -2·-3 접미가
+        # 밀려 다른 별표 내용이 그 번호로 저장된다(별표 대조·채우기·fix:annex 도 같은 규칙)
+        failed(LAWGOKR_API_ERROR, '; '.join(unreadable))
+        return [], 1
     annexes = (law_annexes if kind == "law" else adrule_annexes)(record, body)
-    if not annexes and not unreadable:
+    if not annexes:
         return [], 0
     articles, failures = [], []
     reference = record_reference_text(record)
@@ -413,7 +427,6 @@ def collect_annex_articles(kind: str, record: Optional[dict], logger,
         logger.warning(f"별표 fallback 저장 {len(partial)}건: {detail} — 사용 가능한 본문 저장, 품질 경고 별도 기록")
     note_annex("partial", len(partial))
     note_annex("extract_failed", len(failures))
-    failures = [(LAWGOKR_API_ERROR, detail) for detail in unreadable] + failures
     if failures:
         # One upper document failure, while every successful annex is retained.
         failed(failures[0][0], '; '.join(detail for _, detail in failures))

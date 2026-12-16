@@ -72,11 +72,11 @@ def plan_document(collection, kind, document, record: Optional[dict], only: str)
     if record is None:
         plan.error = "상세 API 조회 실패"
         return plan
-    unreadable = unreadable_annexes(kind.collection, record)
+    plan.body = document_body(collection, kind, document.doc_id)
+    unreadable = unreadable_annexes(kind.collection, record, body=plan.body)
     if unreadable:  # 번호가 밀릴 수 있어 넣기·표 복원을 모두 하지 않는다(fix:annex-reextract 와 같은 규칙)
         plan.error = "; ".join(unreadable)
         return plan
-    plan.body = document_body(collection, kind, document.doc_id)
     annexes = kind.annexes(record, plan.body)
     stored = document.annex_numbers
     if only in ("all", "missing"):

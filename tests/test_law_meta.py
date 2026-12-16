@@ -2,7 +2,7 @@
 import unittest
 
 from scripts.core.database.source_versioning import sha256_content
-from scripts.core.lawgokr_annex import annexes_from_units, law_annexes, skipped_annexes, unreadable_annexes
+from scripts.core.lawgokr_annex import annexes_from_units, law_annexes, record_findings, skipped_annexes, unreadable_annexes
 from scripts.core.run_report import start_run_report
 from scripts.core.law_meta import (
     unreadable_meta_parts,
@@ -128,7 +128,7 @@ class SaveIntegrationTest(unittest.TestCase):
         self.assertEqual(saved[0]["metadata"]["deleted_articles"], [{"article_number": "3", "deleted_on": "2001-02-03"}])
         self.assertNotIn("deleted_articles", saved[1]["metadata"])
 
-    def test_meta_parse_failure_saves_rows_but_fails_the_document(self):
+    def test_meta_parse_exception_saves_rows_and_only_warns(self):
         from unittest.mock import Mock, patch
         from scripts.law.logic import scraper as law_scraper
         repo = Mock()
@@ -144,10 +144,11 @@ class SaveIntegrationTest(unittest.TestCase):
              patch.object(law_scraper, "law_document_meta", side_effect=ValueError("boom")), \
              patch.object(law_scraper, "collect_annex_articles", return_value=([], 0)):
             report = start_run_report("law")
-            self.assertEqual(law_scraper.save_to_mongodb(doc), "")
+            self.assertNotEqual(law_scraper.save_to_mongodb(doc), "")
         repo.upsert_with_change_detection.assert_called_once()
-        repo.mark_save_complete.assert_called_once_with("https://example.invalid", complete=False)
-        self.assertIn("boom", report.document_details["law:doc:law-1"]["detail"])
+        # 해석 예외는 다시 받아도 같다(C): 문서를 실패로 두지 않고 건수만 남긴다
+        self.assertNotIn("law:doc:law-1", report.document_details)
+        self.assertEqual(report.annex_counts["meta_exception"], 1)
 
     def test_unreadable_form_unit_fails_the_document(self):
         from unittest.mock import Mock, patch
@@ -283,7 +284,8 @@ class FormsTest(unittest.TestCase):
         record = {"법령": {"부칙": {"부칙단위": ["깨짐"]}, "기본정보": {"연락부서": {"부서단위": [1]}}, "조문": "깨짐"}}
         self.assertEqual(len(unreadable_meta_parts(record)), 3)
         self.assertEqual(unreadable_meta_parts({"Law": {}}), [])  # 본체 없음은 부르는 쪽이 따로 센다
-        self.assertEqual(unreadable_annexes("adrule", {"Law": {}}), ["상세 응답에 AdmRulService 본체가 없음"])
+        self.assertEqual(unreadable_annexes("adrule", {"Law": {}}), [])  # 본체 없음은 다시 받아도 같다(C)
+        self.assertEqual([f.reason for f in record_findings("adrule", {"Law": {}})], ["no_body"])
         self.assertEqual(unreadable_annexes("law", None), [])
 
     def test_every_non_annex_kind_is_a_form_and_annexes_get_the_rest(self):
@@ -524,7 +526,7 @@ class BackfillTest(unittest.TestCase):
         self.fetch = lambda target, mst: "깨짐" if mst == "100" else RECORD if mst == "285279" else None
         with patch.object(tool, "law_document_meta", parse):
             stat = self.run_tool(apply=True)
-        self.assertEqual((stat["parse_failed"], stat["written"]), (1, 1))
+        self.assertEqual((stat["meta_exception"], stat["parse_failed"], stat["written"]), (1, 0, 1))
 
     def test_one_failed_write_does_not_stop_the_rest(self):
         self.db["law"].docs.append(law_row(7, "100", "1", 0))

@@ -12,6 +12,8 @@ import re
 import unicodedata
 from typing import Optional
 
+from scripts.core.failure_class import Finding, is_empty
+
 DOWNLOAD_BASE = "https://www.law.go.kr"
 LINK_KEYS = ("별표서식PDF파일링크", "별표서식파일링크")
 
@@ -45,7 +47,7 @@ def raw_units(body) -> list:
 
 
 def as_units(value) -> list:
-    if value in (None, "", {}):
+    if is_empty(value):
         return []
     return value if isinstance(value, list) else [value]
 
@@ -84,29 +86,52 @@ def no_source_annexes(body) -> int:
                if is_annex_unit(unit) and _has_no_source(unit) and not is_deleted_title(unit.get("별표제목")))
 
 
-def unreadable_annex_parts(body, *, forms: bool = False, links: bool = True) -> list:
-    """`별표` 에서 읽지 못해 건너뛰게 되는 것의 설명 목록(읽기 실패). 비어 있지 않으면 부르는 쪽이 실패로 남긴다.
+def select_units(units, body: str = "", attachments: bool = False) -> list:
+    """저장 대상으로 고르는 단위 [(단위, 제목 머리말, 저장 번호 머리)] — 별표 행을 만드는 유일한 선택(`annexes_from_units`).
 
-    파일 링크 값은 forms 에 맞는 단위(False=별표·붙임·별첨, True=서식 계열)만 본다. 읽지 못한 단위 원소와 `별표` 칸 자체는
+    별표는 항상, body(행정규칙 저장 본문)가 "별지와 같다"로 넘긴 자료 별지는 "별표-별지N" 으로, attachments(행정규칙)면 `붙임`·`별첨`
+    단위는 "별표-붙임N"·"별표-별첨N" 으로 넣는다. 그 밖의 서식은 빈 양식이라 넣지 않는다."""
+    units = dict_units(units)
+    forms = sum(str(u.get("별표구분") or "").strip() == "별지" and not is_deleted_title(u.get("별표제목")) for u in units)
+    selected = [(u, "별표", "별표") for u in units if is_annex_unit(u)]
+    selected += [(u, "별지", FORM_ANNEX_PREFIX) for u in units if is_data_form_unit(u, body, forms)]
+    if attachments:
+        selected += [(u, kind, f"별표-{kind}") for u in units if (kind := attachment_kind(u))]
+    return selected
+
+def form_list_units(units) -> list:
+    """서식 목록(`forms`)에 담는 단위 — 별표가 아닌 서식 계열."""
+    return [unit for unit in dict_units(units) if not is_annex_unit(unit)]
+
+def _link_findings(selected: list) -> list:
+    findings = []
+    for unit in selected:
+        for key in LINK_KEYS:
+            values = unit.get(key) if isinstance(unit.get(key), list) else [unit.get(key)]
+            if any(not is_empty(value) and not isinstance(value, str) for value in values):
+                findings.append(Finding("annex_link_unreadable",
+                                        f"{unit.get('별표구분') or '별표'} {unit.get('별표번호') or '?'} 의 {key} 값을 읽을 수 없음"))
+    return findings
+
+def annex_findings(body, *, forms: bool = False, links: bool = True, body_text: str = "", attachments: bool = False) -> list:
+    """`별표` 에서 읽지 못해 건너뛰게 되는 것(Finding 목록). 실패로 남길지는 `failure_class.outcome` 이 가른다.
+
+    파일 링크 값은 실제로 쓰는 단위만 본다 — forms=False 면 `select_units` 의 결과(별표 + body_text 가 넘긴 별지
+    + attachments 면 붙임·별첨), forms=True 면 서식 목록 단위(`form_list_units`). 읽지 못한 단위 원소와 `별표` 칸 자체는
     어느 쪽인지 알 수 없어 양쪽에서 센다. 파일·본문이 없는 별표는 법제처 자료 그대로라 여기서 세지 않는다(`no_source_annexes`).
     links=False 는 파일을 받지 않는 쪽(연혁의 별표)이 링크 값 검사를 빼는 것이다.
     """
     block = body.get("별표") if isinstance(body, dict) else None
-    if block not in (None, "", {}) and not isinstance(block, dict):
-        return ["별표 칸을 읽을 수 없음"]
+    if not is_empty(block) and not isinstance(block, dict):
+        return [Finding("annex_block_unreadable", "별표 칸을 읽을 수 없음")]
     units = raw_units(body)
-    problems = []
+    findings = []
     if unreadable_items(units):
-        problems.append(f"별표단위 중 읽을 수 없는 원소 {unreadable_items(units)}개")
-    for unit in dict_units(units):
-        if not (not is_annex_unit(unit) if forms else is_annex_unit(unit) or attachment_kind(unit)):
-            continue
-        for key in LINK_KEYS if links else ():
-            values = unit.get(key) if isinstance(unit.get(key), list) else [unit.get(key)]
-            if any(value not in (None, "", {}) and not isinstance(value, str) for value in values):
-                problems.append(f"{unit.get('별표구분') or '별표'} {unit.get('별표번호') or '?'} 의 {key} 값을 읽을 수 없음")
-    return problems
-
+        findings.append(Finding("unit_unreadable", f"별표단위 중 읽을 수 없는 원소 {unreadable_items(units)}개"))
+    if links:
+        picked = form_list_units(units) if forms else [unit for unit, _, _ in select_units(units, body_text, attachments)]
+        findings += _link_findings(picked)
+    return findings
 
 def is_annex_kind(value) -> bool:
     """구분 값(상세 `별표구분`, 목록 `별표종류`)이 별표(본문을 읽는 표)인가. 빈 값은 별표로 본다."""

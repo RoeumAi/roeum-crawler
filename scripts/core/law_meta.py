@@ -24,9 +24,10 @@ import re
 from typing import Any, Dict, List, Optional, Set
 
 from scripts.core.annex_units import (
-    LINK_KEYS, annex_number, dict_units, file_url, is_annex_unit, is_deleted_title, raw_units, unreadable_annex_parts,
-    unreadable_items,
+    LINK_KEYS, annex_findings, annex_number, dict_units, file_url, form_list_units, is_annex_unit, is_deleted_title,
+    raw_units, unreadable_items,
 )
+from scripts.core.failure_class import Finding, is_empty
 
 META_KEYS = ("addenda", "revision_reason", "abbreviation", "contact_departments",
              "article_effective_dates", "deleted_articles", "forms")
@@ -37,7 +38,7 @@ _EFFECTIVE_SPLIT = re.compile(r"(\d{8}):")
 
 
 def _as_list(value: Any) -> list:
-    if value in (None, "", {}):
+    if is_empty(value):
         return []
     return value if isinstance(value, list) else [value]
 
@@ -134,9 +135,7 @@ def parse_departments(value: Any) -> List[dict]:
 
 def parse_forms(units: Any) -> List[dict]:
     result = []
-    for unit in dict_units(units):
-        if is_annex_unit(unit):
-            continue
+    for unit in form_list_units(units):
         title = " ".join(html.unescape(str(unit.get("별표제목") or "")).split())
         item = {"number": annex_number(unit.get("별표번호", ""), unit.get("별표가지번호", "")), "title": title,
                 "pdf_url": file_url(unit.get(LINK_KEYS[0])), "hwp_url": file_url(unit.get(LINK_KEYS[1])),
@@ -147,8 +146,9 @@ def parse_forms(units: Any) -> List[dict]:
     return result
 
 
-def unreadable_meta_parts(record: Optional[dict]) -> List[str]:
-    """law_document_meta 가 읽지 못해 건너뛰는 것의 설명. 비어 있지 않으면 칸이 일부 빠진 것이라 부르는 쪽이 실패로 남긴다.
+def meta_findings(record: Optional[dict]) -> List[Finding]:
+    """law_document_meta 가 읽지 못해 건너뛰는 것(Finding 목록). 서식 목록의 단위·링크는 별표와 같은 규칙(A)이고,
+    메타 칸의 알 수 없는 모양은 다시 받아도 같아 `meta_shape`(C)다.
 
     법령 본체가 없는 응답은 부르는 쪽이 따로 다룬다(칸을 만들지 않는다).
     """
@@ -156,27 +156,33 @@ def unreadable_meta_parts(record: Optional[dict]) -> List[str]:
     if not isinstance(law, dict):
         return []
     basic = law.get("기본정보") if isinstance(law.get("기본정보"), dict) else {}
-    problems = unreadable_annex_parts(law, forms=True)
+    findings = annex_findings(law, forms=True)
+    shapes: List[str] = []
     # 객체여야 하는 칸이 다른 모양이면 그 아래 칸(약칭·담당부서·제개정이유 글)이 말없이 빠진다
     for label, value in (("기본정보", law.get("기본정보")), ("제개정이유", law.get("제개정이유"))):
-        if value not in (None, "", {}) and not isinstance(value, dict):
-            problems.append(f"{label} 칸을 읽을 수 없음")
+        if not is_empty(value) and not isinstance(value, dict):
+            shapes.append(f"{label} 칸을 읽을 수 없음")
     # 글자여야 하는 칸이 다른 모양이면 str() 로 깨진 글이 되거나 비어 버린다
     for label in ("법령명약칭", "조문시행일자문자열"):
-        if basic.get(label) not in (None, "", {}) and not isinstance(basic.get(label), str):
-            problems.append(f"{label} 값을 읽을 수 없음")
+        if not is_empty(basic.get(label)) and not isinstance(basic.get(label), str):
+            shapes.append(f"{label} 값을 읽을 수 없음")
     # 마지막 값: 칸이 목록으로 바로 와도 파서가 읽는가(parse_addenda 만 그렇다)
     for label, outer, list_ok in (("부칙단위", law.get("부칙"), True), ("부서단위", basic.get("연락부서"), False),
                                   ("조문단위", law.get("조문"), False)):
-        if outer in (None, "", {}):
+        if is_empty(outer):
             continue
         if isinstance(outer, dict):
             count = unreadable_items(outer.get(label))
         else:
             count = unreadable_items(outer) if list_ok and isinstance(outer, list) else 1
         if count:
-            problems.append(f"{label} 중 읽을 수 없는 원소 {count}개")
-    return problems
+            shapes.append(f"{label} 중 읽을 수 없는 원소 {count}개")
+    return findings + [Finding("meta_shape", detail) for detail in shapes]
+
+
+def unreadable_meta_parts(record: Optional[dict]) -> List[str]:
+    """meta_findings 의 설명 전부(실패·경고 구분 없이). 구분은 `failure_class.outcome(finding.reason)` 이 한다."""
+    return [finding.detail for finding in meta_findings(record)]
 
 
 def law_document_meta(record: Optional[dict]) -> Dict[str, Any]:
@@ -223,7 +229,7 @@ def removable_keys(record: Optional[dict]) -> Set[str]:
         return set()
     keys: Set[str] = set()
     # 약칭이 없는 법령도 칸은 빈 값으로 온다. 시행일 문자열은 해당이 없으면 칸째 없다(2026-12-08 145건 응답)
-    if "법령명약칭" in basic and not str(basic["법령명약칭"] or "").strip():
+    if "법령명약칭" in basic and is_empty(basic["법령명약칭"]):
         keys.add("abbreviation")
     if not str(basic.get("조문시행일자문자열") or "").strip():
         keys.add("article_effective_dates")

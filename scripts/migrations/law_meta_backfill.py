@@ -31,12 +31,14 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from scripts.core.law_meta import META_KEYS, law_document_meta, removable_keys, unreadable_meta_parts  # noqa: E402
+from scripts.core.failure_class import Finding, details, outcome  # noqa: E402
+from scripts.core.law_meta import META_KEYS, law_document_meta, meta_findings, removable_keys  # noqa: E402
 from scripts.core.lawgokr_stable_id import fetch_record  # noqa: E402
 
 REQUEST_INTERVAL_SECONDS = 1.2
-# 읽기·쓰기 실패. 하나라도 있으면 종료코드 1. 대표 행·MST 가 없는 문서는 다시 해도 같아 건수만 보인다
-FAILURE_KEYS = ("fetch_failed", "no_law_body", "parse_failed", "write_failed")
+# 실패(failure_class A): 하나라도 있으면 종료코드 1. 본체 없음·메타 칸 모양·해석 예외(C)와 대표 행·MST 없는 문서(B)는 다시 해도
+# 같아 건수만 보인다
+FAILURE_KEYS = ("fetch_failed", "parse_failed", "write_failed")
 UNSET_LINES = 20  # '지울 칸' 줄은 앞에서 이만큼만(전체 건수는 unset_keys)
 PROJECTION = {"doc_id": 1, "article_number": 1, "metadata.article_index": 1, "metadata.source_url": 1,
               "metadata.effective": 1, "metadata.is_upcoming": 1, **{f"metadata.{k}": 1 for k in META_KEYS}}
@@ -91,7 +93,7 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
     stat = {"documents": len(documents), "fetch_failed": 0, "no_law_body": 0, "unchanged": 0, "to_write": 0,
             "written": 0, "no_representative": 0, "no_mst": 0, "keys": {k: 0 for k in META_KEYS},
             "deleted_total": 0, "docs_with_deleted": 0, "docs_with_later_deleted": 0, "forms_total": 0, "max_meta_bytes": 0,
-            "total_meta_bytes": 0, "parse_failed": 0, "write_failed": 0, "unset_keys": {k: 0 for k in META_KEYS},
+            "total_meta_bytes": 0, "parse_failed": 0, "write_failed": 0, "meta_shape": 0, "meta_exception": 0, "unset_keys": {k: 0 for k in META_KEYS},
             "kept_keys": {k: 0 for k in META_KEYS}}
     shown = unset_lines = 0
     for number, (doc_id, rows) in enumerate(sorted(documents.items()), start=1):
@@ -112,13 +114,21 @@ def run(db, *, doc_ids: Optional[set] = None, apply: bool = False, samples: int 
             out(f"  조회 실패: {doc_id} (MST {mst})")
             continue
         try:
-            problems = unreadable_meta_parts(record)
-            if problems:  # 일부만 읽은 값으로 저장된 칸을 덮지 않는다
-                raise ValueError("; ".join(problems))
+            found = meta_findings(record)
             wanted = law_document_meta(record)
-        except Exception as exc:  # 한 문서의 이상한 응답 때문에 전체를 멈추지 않는다
-            stat["parse_failed"] += 1
-            out(f"  해석 실패: {doc_id} (MST {mst}): {type(exc).__name__}: {exc}")
+        except Exception as exc:  # 한 문서의 이상한 응답 때문에 전체를 멈추지 않는다(해석 예외는 다시 받아도 같다: C)
+            found, wanted = [Finding("meta_exception", f"{type(exc).__name__}: {exc}")], {}
+        failures = details(found)
+        warnings = details(found, "warn")
+        if failures or warnings:  # 일부만 읽은 값으로 저장된 칸을 덮지 않는다
+            for finding in found:
+                if outcome(finding.reason) == "fail":
+                    stat["parse_failed"] += 1
+                    break
+            else:
+                for reason in sorted({f.reason for f in found}):
+                    stat[reason] += 1
+            out(f"  해석 {'실패' if failures else '경고'}: {doc_id} (MST {mst}): {'; '.join(failures + warnings)}")
             continue
         if not wanted and not removable_keys(record):
             stat["no_law_body"] += 1

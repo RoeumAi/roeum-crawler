@@ -118,7 +118,8 @@ def annex_lines(scrapers: dict) -> list[str]:
             ("table_restored", "표 복원"), ("table_held", "표 복원 보류"),
             ("form_rejected", "빈 서식으로 뺀 별지"), ("form_empty", "내용 없이 뺀 별지"), ("form_kept", "기존 별지 유지"),
             ("deleted_slot", "삭제 자리"), ("unsupported_format", "추출 안 하는 형식 첨부"),
-            ("no_source", "파일·본문 없는 별표"), ("attachment_mismatch", "첨부 링크·이름 수 불일치 문서"),
+            ("no_source", "파일·본문 없는 별표"), ("no_body", "상세 응답 본체 없음"),
+            ("meta_shape", "메타 칸 모양 경고"), ("meta_exception", "메타 해석 예외 경고"), ("attachment_field_shape", "첨부파일 칸 모양 경고"), ("attachment_mismatch", "첨부 링크·이름 수 불일치 문서"),
             ("total_sync_failed", "total_articles 맞춤 실패 문서"),
             ("total_resynced", "total_articles 다시 맞춘 문서")) if _n(counts, count_key)]
         lines.append(f"📎 {name} 별표: {' · '.join(parts)}")

@@ -86,10 +86,11 @@ class UnreadableUnitTest(unittest.TestCase):
         self.assertEqual(detail["reason"], LAWGOKR_API_ERROR)
         self.assertIn("읽을 수 없는 원소 1개", detail["detail"])
 
-    def test_readable_annexes_are_kept_when_one_element_is_broken(self):
+    def test_no_annex_rows_are_written_when_one_element_is_broken(self):
+        """읽은 것만 저장하면 같은 번호 별표의 -2·-3 접미가 밀려 다른 별표 내용이 그 번호로 저장된다."""
         record = {"법령": {"별표": {"별표단위": ["깨짐", {"별표번호": "0001", "별표내용": "| 표 |"}]}}}
         rows, failed = annex.collect_annex_articles("law", record, Mock())
-        self.assertEqual(([r["article_number"] for r in rows], failed), (["별표1"], 1))
+        self.assertEqual((rows, failed), ([], 1))
 
     def test_adrule_falls_back_to_attachments_when_no_unit_is_readable(self):
         record = {"AdmRulService": {"별표": {"별표단위": ["깨짐"]},

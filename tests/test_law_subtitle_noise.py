@@ -248,6 +248,7 @@ class EntityTest(unittest.TestCase):
                                      {"_id": 2, "doc_id": "j2", "title": "깨끗한 제목", "sub_title": ""}]),
             decision=FakeCollection([{"_id": 3, "doc_id": "d1", "title": "A&amp;#8231;B", "sub_title": "", "content": "A&amp;#8231;B"}]),
             adrule=FakeCollection([{"_id": 4, "doc_id": "a1", "title": "고시&#8231;", "sub_title": ""}]),
+            mediation_case=FakeCollection([{"_id": 6, "doc_id": "m1", "title": "부당해고 &nbsp;구제 ", "sub_title": ""}]),
             admin_decc=FakeCollection([{"_id": 5, "doc_id": "x1", "title": "일&#8231;가정 재결", "sub_title": ""}]))
 
     def args(self, apply, name="b.jsonl"):
@@ -257,7 +258,7 @@ class EntityTest(unittest.TestCase):
     def test_dry_run_counts_and_writes_nothing(self):
         db = self.db()
         stat = tool.run(self.args(False), db, out=lambda *_: None)
-        self.assertEqual((stat["c_rows"], stat["c_count_only_rows"], stat["written"]), (1, 3, 0))
+        self.assertEqual((stat["c_rows"], stat["c_count_only_rows"], stat["written"]), (2, 3, 0))
         self.assertEqual(db["judgment"].rows[0]["title"], "일&#8231;가정 판정")
 
     def test_apply_decodes_title_only_and_leaves_content_and_count_only_collections(self):
@@ -270,7 +271,9 @@ class EntityTest(unittest.TestCase):
         self.assertEqual(db["adrule"].rows[0]["title"], "고시&#8231;")         # 세기만
         # 수집기가 제목을 풀지 않는 컬렉션은 고쳐도 다음 수집이 되돌리므로 세기만(리뷰 1차)
         self.assertEqual(db["admin_decc"].rows[0]["title"], "일&#8231;가정 재결")
-        self.assertEqual(stat["written"], 1)
+        # 수집기(nlrc_detail.clean_title)와 바이트까지 같게: 공백 합치기·양끝 정리(리뷰 3차)
+        self.assertEqual(db["mediation_case"].rows[0]["title"], "부당해고 구제")
+        self.assertEqual(stat["written"], 2)
         self.assertIn("일&#8231;가정 판정", open(args.backup, encoding="utf-8").read())
         self.assertEqual(tool.run(self.args(True, "again.jsonl"), db, out=lambda *_: None)["written"], 0)  # 멱등
 

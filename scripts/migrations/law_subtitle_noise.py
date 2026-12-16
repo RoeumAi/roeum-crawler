@@ -7,14 +7,17 @@
 - (a) 부제 끝에 잡음이 붙은 판본(운영 실측 23개): `sub_title` 에서 잡음을 뗀다. 정리하면 빈 문자열이 되는 행은 건너뛰고 따로 센다.
 - (b) 부제가 있는데 `promulgation_date` 가 없거나 null·빈 값인 `law` 행 전부(연혁·판본 가리지 않음): 정리한 부제를
   `<번호>, YYYY. M. D., <구분>` 으로 읽어, 비어 있는 칸(없음·null·빈 값)만 채운다. 못 읽는 부제는 건드리지 않고 센다.
-- (c) 제목·부제에 해제 안 된 HTML 엔티티(`&#8231;` 등)가 남은 행: 수집기가 제목을 푸는 판정·조정(ENTITY_COLLECTIONS)만 `title`·`sub_title` 을
-  푼다(scripts/core/entities). 나머지(ENTITY_COUNT_ONLY)는 미리 보기에서 세기만 한다 — 심의결정례는 일일 수집이 새 버전으로 고치고,
-  행정규칙은 해시에 제목이 들어가며, 그 밖은 수집기가 원문 제목을 다시 보내 고쳐도 되돌아간다.
+- (c) 제목·부제에 해제 안 된 HTML 엔티티(`&#8231;` 등)가 남은 행: 수집기가 제목을 끝까지 푸는 판정·조정(ENTITY_COLLECTIONS)만
+  수집기와 같은 함수(`nlrc_detail.clean_title`)로 `title`·`sub_title` 을 다시 쓴다(바이트까지 같아 다음 수집이 변경으로 보지 않는다).
+  나머지(ENTITY_COUNT_ONLY)는 미리 보기에서 세기만 한다. 일일 수집(update)은 이미 저장된 doc_id 를 다시 찾지 않으므로 이 행들은 저절로
+  고쳐지지 않는다 — 심의결정례는 본문이 제목과 같아 해시·임베딩까지 바뀌고, 행정규칙은 해시에 제목이 들어가며, 그 밖은 수집기가 원문
+  제목을 보내 다시 수집되면 되돌아간다. 건수가 있으면 그 수집기를 고친 뒤 해당 doc_id 를 강제 재수집한다(별도 승인).
 - 건드리지 않는 것: 본문·`content_hash`·`source_version_id`·`updated_at`·버전·임베딩 칸.
 - 순서: 칸 채우기를 먼저, `sub_title` 정리를 나중에 한다(중간에 멈춰도 다시 실행하면 이어진다. 칸 채우기는 정리 전 부제로 찾는다).
 - 기본은 미리 보기(읽기만). `--apply --backup <새 파일>` 일 때만 쓴다(쓰기 전 이전 값을 줄마다 JSON 으로 남긴다. 되돌리기: `before` 의 칸을 `_id` 로 `$set`). 미리 보기 건수는 쓰기 조건과 같은 판정으로 센다.
 - `--report PATH` 에 미리 보기 결과(두 집합의 건수·법령별 전후 부제)를 마크다운으로 쓴다.
-- 배포 순서와 상관없이 새 판본은 생기지 않는다(수집 비교가 저장된 부제의 잡음을 떼고 견준다). 그래도 `--apply` 를 먼저 하는 편이 낫다.
+- (a)·(b)는 배포 순서와 상관없이 새 판본이 생기지 않는다(수집 비교가 저장된 부제의 잡음을 떼고 견준다). (c)는 **이 변경이 운영에 배포된 뒤에만**
+  `--apply` 한다 — 먼저 고치면 배포 전 수집기(한 번만 푸는 clean_text)가 PDF 재시도 등으로 다시 수집할 때 원문 제목으로 되돌린다.
 
     python3 manual.py fix:law-subtitle-noise --report out.md   # 미리 보기
     python3 manual.py fix:law-subtitle-noise --apply --backup <새 파일>   # 운영 DB 에 쓴다
@@ -29,6 +32,7 @@ from bson import json_util
 
 from scripts.core.entities import ENTITY_PATTERN, decode_entities
 from scripts.core.law_subtitle import parse_subtitle_meta, strip_subtitle_noise
+from scripts.utils.nlrc_detail import clean_title
 
 KEYS = ("promulgation_date", "revision_kind", "promulgation_number")
 # (c) 엔티티 정리 대상. 본문이 제목과 같거나 해시가 제목을 포함하는 컬렉션은 쓰지 않고 센다.
@@ -36,7 +40,8 @@ KEYS = ("promulgation_date", "revision_kind", "promulgation_number")
 # 수집기가 원문 제목을 그대로 보내는 컬렉션을 여기서 고치면 다음 수집이 변경으로 보고 새 판을 만들거나 덮어쓴다(리뷰 1차).
 # 법령(`law`)도 세기만 하므로 (a) 부제 잡음 정리와 같은 행을 두 번 쓰지 않는다.
 ENTITY_COLLECTIONS = ("judgment", "mediation_case")
-# 세기만: decision(본문=제목, 일일 수집이 새 판으로 고침)·adrule(해시에 제목)·수집기가 아직 풀지 않는 컬렉션(건수가 있으면 그 수집기부터 고친다)
+# 세기만: decision(본문=제목)·adrule(해시에 제목)·수집기가 아직 풀지 않는 컬렉션. 일일 수집은 저장된 doc_id 를 다시 찾지 않으므로
+# 저절로 고쳐지지 않는다 — 건수가 있으면 수집기를 고친 뒤 그 doc_id 를 강제 재수집한다(리뷰 3차)
 ENTITY_COUNT_ONLY = ("decision", "adrule", "law", "case", "interpretation", "nlrc_decision", "committee_decision",
                      "nhrck_decision", "ppc_decision", "constitutional_decc", "admin_decc", "legislation_expc")
 ENTITY_FILTER = {"$or": [{"title": {"$regex": ENTITY_PATTERN.pattern}}, {"sub_title": {"$regex": ENTITY_PATTERN.pattern}}]}
@@ -125,7 +130,7 @@ def render_report(result: dict, applied: bool, entities: dict | None = None) -> 
                   "| 컬렉션 | 행 | 처리 |", "|---|---|---|"]
         for name, changes in entities.items():
             if changes:
-                note = "세기만(일일 수집이 새 버전으로 고침)" if name in ENTITY_COUNT_ONLY else "해제"
+                note = "세기만(저절로 안 고쳐짐 — 수집기 수정 뒤 강제 재수집)" if name in ENTITY_COUNT_ONLY else "해제"
                 lines.append(f"| {name} | {len(changes)} | {note} |")
         for name, changes in entities.items():
             for change in changes[:20]:
@@ -139,7 +144,8 @@ def plan_entities(db) -> dict:
     for name in ENTITY_COLLECTIONS + ENTITY_COUNT_ONLY:
         changes = []
         for row in db[name].find(ENTITY_FILTER, ENTITY_PROJECTION):
-            fixed = {key: decode_entities(row.get(key)) for key in ("title", "sub_title") if row.get(key)}
+            fix = clean_title if name in ENTITY_COLLECTIONS else decode_entities  # 쓰는 컬렉션은 수집기와 같은 함수
+            fixed = {key: fix(row.get(key)) for key in ("title", "sub_title") if row.get(key)}
             fixed = {key: value for key, value in fixed.items() if value != row.get(key)}
             if fixed:
                 changes.append({"_id": row.get("_id"), "doc_id": str(row.get("doc_id")), "before": {k: row.get(k) for k in fixed},

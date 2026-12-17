@@ -81,24 +81,31 @@ def _promulgation_key(row: dict) -> Tuple[str, int, int]:
 def plan_versions(rows: Iterable[dict], law_id: str, since_year: int = DEFAULT_SINCE_YEAR) -> Tuple[List[Version], dict]:
     """연혁 목록(`nw=1`) → 넣을 시행본(시행일 오름차순)과 센 값.
 
-    - since_year 이전 시행본은 뺀다.
+    - 기준일(since_year 의 1월 1일) 이전 시행본은 뺀다. 다만 기준일에 시행 중이던 판본(기준일 이전 중 가장 늦은 시행일 하나)은
+      남긴다. 기준일 당일에 시행되는 판본이 있거나 현행·시행예정 행이 기준일 이전·당일에 시행되면 기준일 시행본은 이미 정해졌으므로
+      기준일 이전 연혁 행은 모두 뺀다. 못 읽는 기준일 이전 행이 기준일 시행본 후보가 될 수 있으면 `unreadable_rows` 로 센다(계획 실패).
     - 같은 (법령ID, 시행일)에 공포본이 둘 이상이면 나중에 공포된 것 하나만 둔다. 먼저 공포된 것은 그 시행일에 이미 개정된 글이라
       시행된 적이 없다(AI 시점 조회 키 `(law_id, 조번호, 시행일)` 이 겹치지 않게 하는 규칙이기도 하다).
     - 같은 MST 가 시행일을 나눠 가지면 시행일마다 한 시행본이다(조항별 분할 시행).
     """
     stats = {"listed": 0, "before_since": 0, "same_day_superseded": 0, "not_history": 0, "unreadable_rows": 0}
     best: Dict[str, dict] = {}
+    since_ymd = f"{since_year:04d}0101"
+    current_covers = False          # 현행·시행예정 행이 기준일 이전·당일에 시행돼 기준일 시행본이 연혁 밖에 있다
+    pre_unreadable: List[int] = []  # 기준일 이전 연도인데 시행일·일련번호를 못 읽은 행의 연도
     for row in rows:
         if str(row.get("법령ID") or "") != str(law_id):
             continue
         stats["listed"] += 1
-        if row.get("현행연혁코드") not in (None, "", "연혁"):
-            stats["not_history"] += 1   # 현행·시행예정은 일일 수집이 맡는다
-            continue
         ef = str(row.get("시행일자") or "")
         mst = str(row.get("법령일련번호") or "")
-        if ef[:4].isdigit() and int(ef[:4]) < since_year:
-            stats["before_since"] += 1
+        if row.get("현행연혁코드") not in (None, "", "연혁"):
+            stats["not_history"] += 1   # 현행·시행예정은 일일 수집이 맡는다
+            if re.fullmatch(r"\d{8}", ef) and ef <= since_ymd:
+                current_covers = True
+            continue
+        if ef[:4].isdigit() and int(ef[:4]) < since_year and not (re.fullmatch(r"\d{8}", ef) and mst):
+            pre_unreadable.append(int(ef[:4]))   # 기준일 시행본 후보인지는 아래에서 정한다
             continue
         # 어차피 빠질 행(현행·시행예정·기준 연도 이전)은 위에서 거른 뒤에 센다. 남은 연혁 행을 못 읽으면 그 시행본이 빠진다
         if not re.fullmatch(r"\d{8}", ef) or not mst:
@@ -112,6 +119,20 @@ def plan_versions(rows: Iterable[dict], law_id: str, since_year: int = DEFAULT_S
             stats["same_day_superseded"] += 1
         else:
             stats["same_day_superseded"] += 1
+    before = sorted(ef for ef in best if ef < since_ymd)
+    covered = current_covers or since_ymd in best   # 기준일 시행본이 이미 정해져 앞 판본은 모두 뺀다
+    keep_in_force = before[-1] if before and not covered else None
+    for ef in before:
+        if ef != keep_in_force:
+            del best[ef]
+            stats["before_since"] += 1
+    threshold = int(before[-1][:4]) if before else None
+    for year in pre_unreadable:
+        # 못 읽은 행이 기준일 시행본(기준일 이전 중 가장 늦은 시행일)일 수 있으면 계획을 실패시킨다
+        if covered or (threshold is not None and year < threshold):
+            stats["before_since"] += 1
+        else:
+            stats["unreadable_rows"] += 1
     versions = [Version(law_id=str(law_id), name=str(r.get("법령명한글") or "").strip(), mst=str(r["법령일련번호"]),
                         ef_ymd=ef, promulgation_date=iso_day(r.get("공포일자")),
                         promulgation_number=str(r.get("공포번호") or "").lstrip("0") or None,

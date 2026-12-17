@@ -43,6 +43,56 @@ class PlanVersionsTest(unittest.TestCase):
         self.assertEqual(stats["before_since"], 1)
         self.assertEqual(stats["not_history"], 2)
 
+    def test_keeps_latest_version_before_since_date_as_in_force_on_base_day(self):
+        rows = [row("1", "20120701"), row("2", "20140701"), row("3", "20180320")]
+        versions, stats = lh.plan_versions(rows, "005247", 2015)
+        self.assertEqual([(v.mst, v.ef_ymd) for v in versions], [("2", "20140701"), ("3", "20180320")])
+        self.assertEqual(stats["before_since"], 1)
+
+    def test_version_effective_on_base_day_replaces_earlier_one(self):
+        versions, _ = lh.plan_versions([row("1", "20140701"), row("2", "20150101")], "005247", 2015)
+        self.assertEqual([v.mst for v in versions], ["2"])
+
+    def test_no_version_before_base_day(self):
+        versions, stats = lh.plan_versions([row("3", "20180320")], "005247", 2015)
+        self.assertEqual([v.mst for v in versions], ["3"])
+        self.assertEqual(stats["before_since"], 0)
+
+    def test_same_day_before_base_day_uses_latest_promulgation(self):
+        rows = [row("1", "20140701", promulgated="20140101", number="1"), row("2", "20140701", promulgated="20140301", number="2")]
+        versions, _ = lh.plan_versions(rows, "005247", 2015)
+        self.assertEqual([v.mst for v in versions], ["2"])
+
+    def test_current_row_in_force_on_base_day_drops_earlier_history(self):
+        rows = [row("1", "20140701"), row("2", "20100101", status="현행")]
+        versions, stats = lh.plan_versions(rows, "005247", 2015)
+        self.assertEqual(versions, [])
+        self.assertEqual(stats["before_since"], 1)
+        rows = [row("1", "20140701"), row("2", "20150101", status="현행"), row("3", "20180101")]
+        versions, _ = lh.plan_versions(rows, "005247", 2015)
+        self.assertEqual([v.mst for v in versions], ["3"])
+
+    def test_current_row_after_base_day_keeps_in_force_history(self):
+        versions, _ = lh.plan_versions([row("1", "20140701"), row("2", "20200101", status="현행")], "005247", 2015)
+        self.assertEqual([v.mst for v in versions], ["1"])
+
+    def test_unreadable_row_that_could_be_in_force_on_base_day_is_unreadable(self):
+        rows = [row("1", "20120701"), row("2", "20140701"), row("", "20141001")]   # 일련번호 없음, 기준일 직전 해
+        versions, stats = lh.plan_versions(rows, "005247", 2015)
+        self.assertEqual(stats["unreadable_rows"], 1)
+        rows = [row("2", "20140701"), row("3", "2014")]   # 시행일 형식 깨짐
+        self.assertEqual(lh.plan_versions(rows, "005247", 2015)[1]["unreadable_rows"], 1)
+        rows = [row("3", "2014")]   # 읽을 수 있는 기준일 전 행이 없을 때도 후보
+        self.assertEqual(lh.plan_versions(rows, "005247", 2015)[1]["unreadable_rows"], 1)
+
+    def test_unreadable_row_older_than_kept_version_or_covered_is_before_since(self):
+        stats = lh.plan_versions([row("2", "20140701"), row("3", "2010")], "005247", 2015)[1]
+        self.assertEqual(stats["unreadable_rows"], 0)
+        stats = lh.plan_versions([row("2", "20150101"), row("3", "2014")], "005247", 2015)[1]
+        self.assertEqual(stats["unreadable_rows"], 0)
+        stats = lh.plan_versions([row("2", "20100101", status="현행"), row("3", "2014")], "005247", 2015)[1]
+        self.assertEqual(stats["unreadable_rows"], 0)
+
     def test_same_mst_with_several_effective_dates_is_one_version_each(self):
         versions, _ = lh.plan_versions([row("10", "20210101"), row("10", "20220101")], "005247", 2015)
         self.assertEqual([v.doc_id for v in versions], ["10-20210101", "10-20220101"])
@@ -194,6 +244,8 @@ def _match(filter_, doc):
                     return False
                 if op == "$gt" and not (value is not None and value > arg):
                     return False
+                if op == "$in" and value not in arg:
+                    return False
         elif value != cond:
             return False
     return True
@@ -205,6 +257,8 @@ class FakeLaw:
         self.inserted = 0
 
     def find(self, filter_, projection=None):
+        if "metadata.previous_version_id" in filter_:   # 색인 없는 칸 조회 횟수(_id 조회는 세지 않음)
+            self.find_calls = getattr(self, "find_calls", 0) + 1
         return [d for d in self.docs if _match(filter_, d)]
 
     def find_one(self, filter_, projection=None, sort=None):
@@ -216,6 +270,29 @@ class FakeLaw:
     def insert_many(self, docs, ordered=True):
         self.docs.extend(docs)
         self.inserted += len(docs)
+
+    def update_one(self, filter_, update):
+        self.updates = getattr(self, "updates", [])
+        self.updates.append((filter_, update))
+        for d in self.docs:
+            if _match(filter_, d):
+                for path, value in update["$set"].items():
+                    cur = d
+                    *head, last = path.split(".")
+                    for part in head:
+                        cur = cur[part]
+                    cur[last] = value
+                return Namespace(matched_count=1)
+        return Namespace(matched_count=0)
+
+    def delete_one(self, filter_):
+        self.deleted = getattr(self, "deleted", [])
+        for d in self.docs:
+            if _match(filter_, d):
+                self.docs.remove(d)
+                self.deleted.append(d["_id"])
+                return Namespace(deleted_count=1)
+        return Namespace(deleted_count=0)
 
 
 class FakeResponse:
@@ -305,6 +382,320 @@ class RunTest(unittest.TestCase):
             self.assertEqual(len(law.docs), 2)
             self.assertEqual({d["chunk_id"]: d["_id"] for d in law.docs if d["chunk_id"] in kept_ids}, kept_ids)
             self.assertEqual(law.docs[-1]["chunk_id"], lost["chunk_id"])
+
+    def _front_attach_setup(self, tmp):
+        """저장: 2018 판본만. 그 뒤 앞 판본(2016)이 새로 생긴 상황."""
+        law = FakeLaw()
+        api = FakeApi()
+        later = row("102", "20180320", promulgated="20180320", number="2")
+        api.history = [later]
+        self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b.jsonl"))
+        api.history = [row("101", "20160101", promulgated="20151201", number="1"), later]
+        return law, api
+
+    def test_new_version_before_stored_version_is_planned_as_front_attach_relink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            result, lines = self.run_it(law, api)
+        self.assertEqual(result["total"]["failed"], 0, lines)
+        self.assertEqual(result["total"]["relink_rows"], 1)
+        self.assertEqual(result["total"]["relink_laws"], 1)
+        self.assertEqual(law.inserted, 1)
+        self.assertTrue(any("사슬 다시 이을 저장 행 1(법령 1개)" in line for line in lines))
+        (stored_after, before), = result["plans"][0]["relink"]
+        self.assertEqual((before["version"], before["previous_version_id"]), (1, None))
+        self.assertEqual(stored_after["metadata"]["version"], 2)
+
+    def test_front_attach_apply_inserts_then_relinks_only_three_chain_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            old = copy.deepcopy(next(d for d in law.docs if d["doc_id"] == "102-20180320"))
+            backup = Path(tmp) / "b2.jsonl"
+            result, _ = self.run_it(law, api, apply=True, backup=str(backup))
+            lines = [json.loads(line) for line in backup.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(result["done"]["relinked"], 1)
+        new = next(d for d in law.docs if d["doc_id"] == "101-20160101")
+        stored = next(d for d in law.docs if d["doc_id"] == "102-20180320")
+        self.assertEqual((new["metadata"]["version"], new["metadata"]["previous_version_id"]), (1, None))
+        self.assertEqual((stored["metadata"]["version"], stored["metadata"]["current_version"]), (2, 2))
+        self.assertEqual(stored["metadata"]["previous_version_id"], new["_id"])
+        self.assertEqual(set(law.updates[0][1]["$set"]), {"metadata.version", "metadata.current_version", "metadata.previous_version_id"})
+        changed = {k for k in old if old[k] != stored[k]} | {k for k in old["metadata"] if old["metadata"][k] != stored["metadata"][k]}
+        self.assertTrue(changed <= {"metadata", "version", "current_version", "previous_version_id"}, changed)
+        self.assertEqual(old["content_hash"] if "content_hash" in old else None, stored.get("content_hash"))
+        self.assertEqual(old["metadata"]["updated_at"], stored["metadata"]["updated_at"])
+        relink_lines = [line for line in lines if line.get("relink")]
+        self.assertEqual(len(relink_lines), 1)
+        self.assertEqual(relink_lines[0]["before"]["version"], 1)
+        self.assertEqual(relink_lines[0]["after"]["version"], 2)
+        self.assertIn("relink", lines[0]["note"])
+
+    def test_front_attach_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
+            result, _ = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b3.jsonl"))
+        self.assertEqual((result["total"]["new_rows"], result["total"]["relink_rows"]), (0, 0))
+        self.assertEqual(len(law.updates), 1)
+
+    def test_insert_failure_skips_relink_of_that_law(self):
+        class FailInsert(FakeLaw):
+            def insert_many(self, docs, ordered=True):
+                if docs[0]["doc_id"] == "101-20160101":
+                    raise RuntimeError("write failed")
+                super().insert_many(docs, ordered)
+        with tempfile.TemporaryDirectory() as tmp:
+            base, api = self._front_attach_setup(tmp)
+            law = FailInsert(base.docs)
+            result, _ = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
+        self.assertEqual(len(result["done"]["failed_versions"]), 1)
+        self.assertFalse(getattr(law, "updates", []))
+
+    def test_resume_after_insert_without_relink_fixes_chain(self):
+        """새 행만 들어가고 끊긴 상태(v1 둘): 다시 실행하면 새 행 0, 사슬만 고친다."""
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            law.docs.append(self._run_front_insert_only(api))
+            result, _ = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
+        self.assertEqual((result["total"]["new_rows"], result["done"]["inserted"], result["done"]["relinked"]), (0, 0, 1))
+
+    def _run_front_insert_only(self, api):
+        built, _ = lh.build_rows(record(), lh.plan_versions(api.history, "005247", 2015)[0][0], run_id="run-0")
+        lh.link_chain(built, {})
+        return built[0]
+
+    def test_relink_conflict_is_counted_and_others_still_fixed(self):
+        class Racy(FakeLaw):
+            def update_one(self, filter_, update):
+                if not getattr(self, "raced", False):
+                    self.raced = True
+                    for d in self.docs:
+                        if d["doc_id"] == "102-20180320":
+                            d["metadata"]["version"] = 9   # 그사이 다른 실행이 바꿈
+                return super().update_one(filter_, update)
+        with tempfile.TemporaryDirectory() as tmp:
+            base, api = self._front_attach_setup(tmp)
+            law = Racy(base.docs)
+            result, _ = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
+        self.assertEqual((result["done"]["relinked"], result["done"]["conflicts"]), (0, 1))
+
+    def test_stored_rows_changed_between_plan_and_relink_are_conflicts(self):
+        """미리 보기(계획) 뒤 적용 전에 저장 연혁 행이 바뀌면, 다시 읽은 사슬로 조용히 고치지 않고 경합으로 멈춘다(리뷰 3차)."""
+        class Moved(FakeLaw):
+            def insert_many(self, docs, ordered=True):
+                for d in self.docs:
+                    if d["doc_id"] == "102-20180320":
+                        d["metadata"]["version"] = 5   # 계획과 적용 사이에 다른 실행이 바꿈
+                super().insert_many(docs, ordered)
+        with tempfile.TemporaryDirectory() as tmp:
+            base, api = self._front_attach_setup(tmp)
+            law = Moved(base.docs)
+            result, _ = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
+        self.assertEqual((result["done"]["relinked"], result["done"]["conflicts"]), (0, 1))
+        self.assertFalse(getattr(law, "updates", []))
+
+    def test_stored_rows_changed_before_insert_skip_the_whole_law(self):
+        """계획 뒤 넣기 전에 저장 연혁 행이 바뀌었으면 새 행도 넣지 않는다 — 넣고 나서 사슬을 못 고쳐 끊긴 채 남지 않게(리뷰 4차)."""
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            result, _ = self.run_it(law, api)   # 미리 보기 = 계획
+            before_count = len(law.docs)
+            next(d for d in law.docs if d["doc_id"] == "102-20180320")["metadata"]["version"] = 5
+            done = backfill.insert_plan(result["plans"], law, io.StringIO(), out=lambda line: None)
+        self.assertEqual((done["inserted"], len(law.docs)), (0, before_count))
+        self.assertGreater(done["conflicts"], 0)
+
+    def test_stored_row_added_before_insert_skips_the_law(self):
+        """계획 뒤 그 법령에 저장 연혁 행이 새로 생겨도(다시 이을 행 칸은 그대로) 넣지 않는다(리뷰 5차)."""
+        import copy
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            result, _ = self.run_it(law, api)
+            extra = copy.deepcopy(next(d for d in law.docs if d["doc_id"] == "102-20180320"))
+            extra["_id"] = "extra-row"
+            extra["doc_id"] = "103-20170101"
+            law.docs.append(extra)
+            before_count = len(law.docs)
+            done = backfill.insert_plan(result["plans"], law, io.StringIO(), out=lambda line: None)
+        self.assertEqual((done["inserted"], len(law.docs)), (0, before_count))
+
+    def test_backup_write_failure_skips_update_of_that_row(self):
+        class BadBackup:
+            def __init__(self):
+                self.lines = []
+
+            def write(self, text):
+                if '"relink"' in text:
+                    raise OSError("disk full")
+                self.lines.append(text)
+
+            def flush(self):
+                pass
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            plans = backfill.run(args(), law, out=lambda line: None, get=api)["plans"]
+            done = backfill.insert_plan(plans, law, BadBackup(), out=lambda line: None)
+        self.assertFalse(getattr(law, "updates", []))
+        self.assertEqual(done["relink_failed"], 1)
+
+    def test_new_version_between_stored_versions_fails_plan(self):
+        law = FakeLaw()
+        api = FakeApi()
+        api.history = [row("101", "20160101", promulgated="20151201", number="1"),
+                       row("103", "20200101", promulgated="20191201", number="3")]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b.jsonl"))
+            api.history = [api.history[0], row("102", "20180320", promulgated="20180320", number="2"), api.history[1]]
+            result, lines = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
+        self.assertTrue(result.get("aborted"))
+        self.assertEqual(law.inserted, 2)
+        self.assertTrue(any("I5" in line and "끼우" in line for line in lines), lines)
+
+    def test_chain_mismatch_with_link_chain_fails_plan(self):
+        from unittest.mock import patch
+        from scripts.core import law_history_chain as chain
+        real = chain.link
+
+        def broken(rows):
+            out = real(rows)
+            return [{**r, "metadata": {**r["metadata"], "version": r["metadata"]["version"] + 5}} for r in out]
+        with patch.object(chain, "link", broken):
+            result, lines = self.run_it(FakeLaw())
+        self.assertGreater(result["total"]["failed"], 0)
+
+    def test_history_less_rows_are_never_relinked(self):
+        """현행·보관 행(history 없음)은 사슬 입력에 들지 않는다."""
+        archived = {"_id": "arch", "doc_id": "050-20100101", "chunk_id": "x", "article_number": "1",
+                    "metadata": {"law_id": "005247", "effective": "2010-01-01", "is_active": False, "version": 1}}
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            law.docs.append(archived)
+            self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
+        self.assertEqual(archived["metadata"]["version"], 1)
+        self.assertNotIn("previous_version_id", archived["metadata"])
+
+    def test_undo_restores_chain_then_deletes_inserted_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            before = copy.deepcopy([d for d in law.docs])
+            backup = Path(tmp) / "b2.jsonl"
+            self.run_it(law, api, apply=True, backup=str(backup))
+            n = len(law.docs)
+            preview = backfill.run_undo(Namespace(undo=str(backup), apply=False), law, out=lambda line: None)
+            self.assertEqual((preview["relink"], preview["skipped"], preview["inserted"]), (1, 0, 1))
+            self.assertEqual(len(law.docs), n)
+            self.assertEqual(len(law.updates), 1)
+            done = backfill.run_undo(Namespace(undo=str(backup), apply=True), law, out=lambda line: None)
+        self.assertEqual((done["relinked"], done["deleted"]), (1, 1))
+        self.assertEqual(law.docs, before)
+
+    def test_undo_skips_rows_changed_since_and_other_run_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            backup = Path(tmp) / "b2.jsonl"
+            self.run_it(law, api, apply=True, backup=str(backup))
+            next(d for d in law.docs if d["doc_id"] == "102-20180320")["metadata"]["version"] = 7
+            next(d for d in law.docs if d["doc_id"] == "101-20160101")["metadata"]["history_run_id"] = "other-run"
+            done = backfill.run_undo(Namespace(undo=str(backup), apply=True), law, out=lambda line: None)
+        self.assertEqual((done["relinked"], done["skipped"], done["deleted"]), (0, 1, 0))
+
+    def test_undo_keeps_inserted_rows_still_pointed_at_by_skipped_relink(self):
+        """사슬 되돌리기를 건너뛴 저장 행이 넣은 행을 가리키면 그 행은 지우지 않는다(끊어진 previous_version_id 방지)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            backup = Path(tmp) / "b2.jsonl"
+            self.run_it(law, api, apply=True, backup=str(backup))
+            stored = next(d for d in law.docs if d["doc_id"] == "102-20180320")
+            stored["metadata"]["version"] = 7   # 지금 값이 after 와 달라 되돌리기를 건너뜀(previous_version_id 는 넣은 행)
+            lines = []
+            done = backfill.run_undo(Namespace(undo=str(backup), apply=True), law, out=lines.append)
+            ids = {d["_id"] for d in law.docs}
+        self.assertEqual((done["skipped"], done["deleted"], done["kept"]), (1, 0, 1), lines)
+        self.assertIn(stored["metadata"]["previous_version_id"], ids)
+
+    def test_undo_finds_referrers_in_batches_not_per_inserted_row(self):
+        """넣은 행마다 색인 없는 조회를 하지 않는다 — 가리키는 행은 묶음($in)으로 한 번에 읽는다(리뷰 2차)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            backup = Path(tmp) / "b2.jsonl"
+            self.run_it(law, api, apply=True, backup=str(backup))
+            law.find_calls = 0
+            backfill.run_undo(Namespace(undo=str(backup), apply=True), law, out=lambda line: None)
+        self.assertLessEqual(law.find_calls, 1)
+
+    def test_undo_exit_code_is_nonzero_when_anything_is_left_undone(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            backup = Path(tmp) / "b2.jsonl"
+            self.run_it(law, api, apply=True, backup=str(backup))
+            with patch("scripts.core.database.mongo_client.get_mongo_db", return_value={"law": law}):
+                clean = backfill.main(["--undo", str(backup), "--apply"])
+        self.assertEqual(clean, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            backup = Path(tmp) / "b2.jsonl"
+            self.run_it(law, api, apply=True, backup=str(backup))
+            next(d for d in law.docs if d["doc_id"] == "102-20180320")["metadata"]["version"] = 7
+            with patch("scripts.core.database.mongo_client.get_mongo_db", return_value={"law": law}):
+                self.assertEqual(backfill.main(["--undo", str(backup), "--apply"]), 1)
+
+    def test_undo_update_matching_nothing_is_counted_as_failed(self):
+        class Racy(FakeLaw):
+            def update_one(self, filter_, update):
+                return Namespace(matched_count=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            law, api = self._front_attach_setup(tmp)
+            backup = Path(tmp) / "b2.jsonl"
+            self.run_it(law, api, apply=True, backup=str(backup))
+            racy = Racy(law.docs)
+            done = backfill.run_undo(Namespace(undo=str(backup), apply=True), racy, out=lambda line: None)
+        self.assertEqual(done["relink_failed"], 1)
+        self.assertEqual(backfill.undo_failed(done), True)
+
+    def test_front_attach_with_stored_no_body_version_and_new_later_version_keeps_i6(self):
+        """앞 붙이기(V1 새로)·저장된 V2 가 본체 없이 옴·V3 새로: V3 는 재연결될 V2(version 2)에 이어져 사슬 검사(I6)를 통과한다."""
+        class Api(FakeApi):
+            def __init__(self, full):
+                super().__init__()
+                self.full = full
+                self.history = [row("102", "20180320", promulgated="20180320", number="2")]
+                if full:
+                    self.history = [row("101", "20160101", promulgated="20151201", number="1"), self.history[0],
+                                    row("104", "20190101", promulgated="20181201", number="3")]
+
+            def __call__(self, url, params=None, timeout=None):
+                response = super().__call__(url, params, timeout)
+                if self.full and params["target"] == "eflaw" and params.get("MST") == "102":
+                    response.payload = {"Law": {"x": 1}}
+                return response
+        law = FakeLaw()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            result, lines = self.run_it(law, Api(True), apply=True, backup=str(Path(tmp) / "again.jsonl"))
+            self.assertEqual(result["total"]["failed"], 0, lines)
+        by = {d["doc_id"]: d for d in law.docs if d["article_number"] == "1"}
+        v1, v2, v3 = by["101-20160101"], by["102-20180320"], by["104-20190101"]
+        self.assertEqual([x["metadata"]["version"] for x in (v1, v2, v3)], [1, 2, 3])
+        self.assertEqual(v3["metadata"]["previous_version_id"], v2["_id"])
+
+    def test_undo_cannot_combine_with_other_options(self):
+        for extra in (["--law", "x"], ["--backup", "y"]):
+            with self.assertRaises(SystemExit):
+                backfill.parse_args(["--undo", "z", *extra])
+
+    def test_new_versions_after_stored_ones_are_still_added(self):
+        law = FakeLaw()
+        api = FakeApi()
+        api.history = [row("101", "20160101", promulgated="20151201", number="1")]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b.jsonl"))
+            api.history = FakeApi().history[:2]
+            result, _ = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
+        self.assertEqual((result["total"]["failed"], law.inserted), (0, 2))
+        self.assertEqual(law.docs[1]["metadata"]["version"], 2)
 
     def test_overlap_with_other_doc_is_skipped_not_written(self):
         existing = {"doc_id": "102", "chunk_id": "law:102:article:1",

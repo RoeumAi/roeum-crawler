@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 
 from scripts.core.config import load_datagokr_config
-from scripts.datagokr import client, daily, moleg, records, state, store, supersede, sync
+from scripts.datagokr import client, daily, moleg, records, store, supersede, sync
 from tests.fakes import FakeDB
 
 
@@ -75,7 +75,7 @@ def test_fetch_retries_then_succeeds(monkeypatch):
     monkeypatch.setenv(client.KEY_ENV, "secret%3D%3D")
     replies = [Response(b"", 500), Response(xml([{"accnum": "1"}]))]
     seen, waits = [], []
-    total, _ = client.fetch_page("rulings", 1, get=lambda url, params, timeout, **_: seen.append(params) or replies.pop(0),
+    total, _ = client.fetch_page("rulings", 1, get=lambda url, params, timeout: seen.append(params) or replies.pop(0),
                                  sleep=waits.append)
     assert total == 1 and waits == [5] and seen[0]["serviceKey"] == "secret=="
 
@@ -83,7 +83,7 @@ def test_fetch_retries_then_succeeds(monkeypatch):
 def test_fetch_failure_never_contains_key_and_quota_is_not_retried(monkeypatch):
     monkeypatch.setenv(client.KEY_ENV, "SECRETKEY")
 
-    def boom(url, params, timeout, **_):
+    def boom(url, params, timeout):
         raise OSError(f"{url}?serviceKey={params['serviceKey']}")
 
     with pytest.raises(client.DataGoKrError) as caught:
@@ -348,54 +348,9 @@ def test_daily_failure_is_reported_and_others_continue(db, config):
             raise client.DataGoKrError("HTTP 500")
         return 1, []
 
-    result = daily.run(db, config_with(6000), fetch=fetch)
+    result = daily.run(db, config, fetch=fetch)
     assert result["failed_targets"] == ["datagokr:review"]
     assert result["datasets"]["disease"]["status"] == "unchanged"
-
-
-def test_pages_stop_before_fetch_when_time_is_short_and_not_a_failure(db, config):
-    sync.sync_simple(db, "review", config, apply=True, fetch=pages(review()))
-    calls = []
-
-    def fetch(dataset, page, rows):
-        calls.append(page)
-        return 1, [review()]
-
-    result = sync.sync_simple(db, "review", config, apply=True, fetch=fetch, deadline=client.PAGE_WORST_SECONDS - 1,
-                              clock=lambda: 0)
-    assert not calls and result["paused"] and not result["failed"] and not result["complete"]
-    assert store.previous_total(db["comwel_review_decision"]) == 1  # 기준(source_total)은 그대로
-
-
-def test_rulings_paused_before_first_page_returns_early(db, config):
-    result = rulings(db, config, ruling(), apply=True, deadline=1, clock=lambda: 0)
-    assert result["paused"] and not result["failed"] and not db["case"].docs
-
-
-def test_daily_run_with_short_budget_pauses_without_failure(db, config):
-    for name in ("comwel_review_decision", "comwel_disease_verdict"):
-        db[name].insert_one({"doc_id": "1", "metadata": {"source_total": 1}})
-    result = daily.run(db, config, fetch=lambda *a: pytest.fail("받음"), budget=60)
-    assert result["failed"] == 0 and not result["failed_targets"]
-    assert result["datasets"]["review"]["status"] == "skipped_share"  # 몫이 최소 몫보다 작아 이번엔 건너뜀
-
-
-def test_effective_budget():
-    assert daily.effective_budget(config_with(900), 400) == 370
-    assert daily.effective_budget(config_with(900), 5000) == 900
-    assert daily.effective_budget(config_with(900), None) == 900
-    assert daily.effective_budget(config_with(900), 10) == 0
-
-
-def config_with(seconds):
-    from dataclasses import replace
-    return replace(load_datagokr_config(), daily_time_budget_seconds=seconds)
-
-
-def test_daily_summary_shows_paused_reason():
-    from scripts.notify.daily_summary import datagokr_line
-    text, warn = datagokr_line({"failed": 0, "datasets": {"rulings": {"status": "synced", "saved": 2, "paused": True}}})
-    assert "시간 부족" in text and not warn
 
 
 # ── 법제처 경로 ──
@@ -627,463 +582,47 @@ def test_hidden_then_released_when_body_grows(db):
                           and "body_missing" not in d["metadata"] for d in active)
 
 
-# ── 이어받기·시간 배분(work#82 2차) ──
-
-def ticking(step=100):
-    """쪽 하나를 받을 때마다 step 초가 흐르는 가짜 시계와 받은 쪽 기록."""
-    tick, fetched = [0], []
-
-    def wrap(inner):
-        def fetch(dataset, page, rows):
-            fetched.append(page)
-            tick[0] += step
-            return inner(dataset, page, rows)
-        return fetch
-    return (lambda: tick[0]), fetched, wrap
-
-
-def allow_pages(n, step=100):
-    return client.PAGE_WORST_SECONDS + step * (n - 1)
-
-
-def mark_loaded(db, name, total, **meta):
-    db[name].insert_one({"doc_id": "seed", "metadata": {"source_total": total, **meta}})
-
-
-def test_review_resume_finishes_37_style_cycle_over_two_runs(db, config, monkeypatch):
-    monkeypatch.setattr(client, "PAGE_ROWS", 2)
-    items = tuple(review(f"2017000600{n}") for n in range(1, 6))  # 3쪽
-    mark_loaded(db, "comwel_review_decision", 3)
-    clock, fetched, wrap = ticking()
-    fetch = wrap(pages(*items))
-    first = sync.sync_simple(db, "review", config, apply=True, fetch=fetch, clock=clock,
-                             deadline=allow_pages(2), resume=True)
-    assert fetched == [1, 2] and first["paused"] and not first["failed"] and not first["complete"]
-    assert state.load(db, "review")["cursor_page"] == 3 and state.load(db, "review")["cycle_started_at"]
-    assert store.previous_total(db["comwel_review_decision"]) == 3  # 한 바퀴가 끝나기 전엔 기준을 안 바꾼다
-    fetched.clear()
-    second = sync.sync_simple(db, "review", config, apply=True, fetch=fetch, clock=lambda: 0,
-                              deadline=1e12, resume=True)
-    assert fetched == [3] and second["complete"] and not second["failed"]
-    assert store.previous_total(db["comwel_review_decision"]) == 5
-    assert state.load(db, "review") == {"cursor_page": 1, "cycle_started_at": None, "cycle_seen": [],
-                                        "cycle_total": None, "cycle_received": 0, "restart_pending": False}
-    assert len([d for d in db["comwel_review_decision"].docs if d["doc_id"] != "seed"]) >= 5
-
-
-def test_review_page_with_deferred_save_keeps_cursor(db, config, monkeypatch):
-    monkeypatch.setattr(client, "PAGE_ROWS", 2)
-    items = tuple(review(f"2017000600{n}") for n in range(1, 5))
-    mark_loaded(db, "comwel_review_decision", 3)
-    result = sync.sync_simple(db, "review", config, apply=True, limit=1, fetch=pages(*items), resume=True)
-    assert result["deferred"] and not result["complete"]
-    assert state.load(db, "review")["cursor_page"] == 1
-
-
-def gid(number, court="서울고등법원"):
-    return records.ruling_doc_id(records.court_base(court), records.primary_number(records.case_numbers(number)))
-
-
-def test_rulings_missing_mark_only_after_cycle_started_at_page_one_completes(db, config, monkeypatch):
-    monkeypatch.setattr(client, "PAGE_ROWS", 2)
-    keep = [ruling(f"2018누{n}", body=LONG + str(n)) for n in (1, 2, 3)]
-    ghost = ruling("2018누9999", body=LONG + "ghost")
-    rulings(db, config, *keep, ghost, apply=True)
-    db["case"].update_many({}, {"$set": {"metadata.source_total": 3}})
-    clock, fetched, wrap = ticking()
-    fetch = wrap(pages(*keep))
-    first = sync.sync_rulings(db, config, apply=True, fetch=fetch, clock=clock, deadline=allow_pages(1),
-                              rejected=no_rejected, resume=True)
-    assert fetched == [1] and first["paused"] and not first["complete"]
-    assert state.load(db, "rulings")["cursor_page"] == 2 and len(state.load(db, "rulings")["cycle_seen"]) == 2
-    assert not any("missing_since" in d["metadata"] for d in db["case"].docs)
-    second = sync.sync_rulings(db, config, apply=True, fetch=fetch, clock=lambda: 0, deadline=1e12,
-                               rejected=no_rejected, resume=True)
-    assert fetched == [1, 2] and second["complete"]
-    assert {d["doc_id"] for d in db["case"].docs if "missing_since" in d["metadata"]} == {gid("2018누9999")}
-    assert state.load(db, "rulings")["cursor_page"] == 1 and store.previous_total(db["case"], {
-        "metadata.source_id": store.SOURCE_ID["rulings"]}) == 3
-
-
-def test_rulings_without_processing_time_defers_saves_and_keeps_cursor(db, config, monkeypatch):
-    monkeypatch.setattr(client, "PAGE_ROWS", 2)
-    mark_loaded(db, "case", 3, source_id=store.SOURCE_ID["rulings"])
-    db["case"].docs[0]["metadata"]["source_id"] = store.SOURCE_ID["rulings"]
-    clock, fetched, wrap = ticking(step=200)
-    result = sync.sync_rulings(db, config, apply=True, fetch=wrap(pages(ruling(body=LONG + "1"), ruling("2018누2", body=LONG + "2"),
-                                                ruling("2018누3", body=LONG + "3"))),
-                               clock=clock, deadline=client.PAGE_WORST_SECONDS + 10,  # 받은 직후 기한이 지난다
-                               rejected=no_rejected, resume=True)
-    assert result["deferred"] and not result["failed"] and not result["saved"]
-    assert state.load(db, "rulings")["cursor_page"] == 1  # 받은 쪽을 버리지 않지만 저장 못 했으니 커서는 그대로
-
-
-def test_rulings_dedupe_is_scoped_to_one_batch_of_pages(db, config, monkeypatch):
-    monkeypatch.setattr(client, "PAGE_ROWS", 1)
-    first, second = ruling("2018누1"), ruling("2019누2", court="서울행정법원")  # 본문이 같은 두 사건
-    mark_loaded(db, "case", 2, source_id=store.SOURCE_ID["rulings"])
-    db["case"].docs[0]["metadata"]["source_id"] = store.SOURCE_ID["rulings"]
-    clock, fetched, wrap = ticking()
-    fetch = wrap(pages(first, second))
-    sync.sync_rulings(db, config, apply=True, fetch=fetch, clock=clock, deadline=allow_pages(1),
-                      rejected=no_rejected, resume=True)
-    sync.sync_rulings(db, config, apply=True, fetch=fetch, clock=lambda: 0, deadline=1e12,
-                      rejected=no_rejected, resume=True)
-    stored = {d["doc_id"] for d in db["case"].docs if d["doc_id"] != "seed"}
-    assert {gid("2018누1"), gid("2019누2", "서울행정법원")} <= stored  # 날을 넘으면 같은 본문도 각자 저장된다(삭제·덮어쓰기 없음)
-    one_batch = FakeDB()
-    with patch("scripts.core.database.mongo_client.get_mongo_db", lambda: one_batch):
-        together = rulings(one_batch, config, first, second, apply=True)
-    assert together["skipped"]["dup_body"] == 1  # 한 묶음 안에서는 하나만
-
-
-def test_rotation_changes_with_date_and_shares_split_between_datasets(db, config):
-    from datetime import datetime
-    order = ["review", "rulings", "disease"]
-    assert daily.rotated(order, datetime(2026, 12, 20)) != daily.rotated(order, datetime(2026, 12, 21))
-    assert sorted(daily.rotated(order, datetime(2026, 12, 22))) == sorted(order)
-    for name, meta in (("comwel_review_decision", {}), ("comwel_disease_verdict", {}),
-                       ("case", {"source_id": store.SOURCE_ID["rulings"]})):
-        mark_loaded(db, name, 1, **meta)
-    shares = []
-
-    def fake_run_dataset(db_, dataset, config_, deadline, **kw):
-        shares.append((dataset, deadline - daily.time.monotonic()))
-        return {"status": "unchanged"}
-
-    with patch.object(daily, "run_dataset", fake_run_dataset), patch.object(state, "now", lambda: datetime(2026, 12, 20)):
-        daily.run(db, config_with(3000))
-        assert [d for d, _ in shares] == daily.rotated(order, datetime(2026, 12, 20))
-        first, second, third = (share for _, share in shares)  # 3000 초를 셋이 나누고, 안 쓴 몫은 다음 자료로 넘어간다
-        assert 990 < first < 1010 and 1490 < second < 1510 and 2990 < third < 3010
-        shares.clear()
-        daily.run(db, config_with(900))  # 기본 예산: 세 자료가 모두 최소 몫 이상을 받는다
-        assert len(shares) == 3 and all(share >= daily.MIN_SLICE_SECONDS for _, share in shares)
-
-
-def test_stall_alarm_after_three_days_only(db, config):
-    from datetime import datetime
-    mark_loaded(db, "comwel_review_decision", 1)
-    config = config_with(900)
-    from dataclasses import replace
-    config = replace(config, rulings=False, disease=False)
-    now = datetime(2026, 12, 20, tzinfo=state.KST)
-    with patch.object(daily, "run_dataset", lambda *a, **k: {"status": "unchanged"}), patch.object(state, "now", lambda: now):
-        db[state.COLLECTION].insert_one({"dataset": "review", "cursor_page": 4, "cycle_started_at": "2026-12-18T00:00:00+09:00"})
-        assert daily.run(db, config)["warnings"] == 0
-        db[state.COLLECTION].docs.clear()
-        db[state.COLLECTION].insert_one({"dataset": "review", "cursor_page": 4, "cycle_started_at": "2026-12-16T23:00:00+09:00"})
-        out = daily.run(db, config)
-    assert out["warnings"] == 1 and out["datasets"]["review"]["stalled"] and not out["failed"]
-    from scripts.notify.daily_summary import datagokr_line
-    text, warn = datagokr_line(out)
-    assert warn and "3일" in text
-
-
-import threading
-import time as _time
-
-
-class Hanging:
-    """조각은 오지만 끝나지 않는 응답. close() 가 오면 읽기가 끝난다."""
-    status_code = 200
-
-    def __init__(self, tiny=False):
-        self.closed, self.release = False, threading.Event()
-
-    def iter_content(self, size):
-        while not self.release.is_set():
-            yield b"x"  # 조각이 아무리 작아도 전체 시간은 타이머가 끊는다
-            _time.sleep(0.01)
-
-    def close(self):
-        self.closed = True
-        self.release.set()
-
-
-def test_watchdog_closes_a_slow_response_regardless_of_chunk_size(monkeypatch):
-    monkeypatch.setenv(client.KEY_ENV, "KEY")
-    slow = Hanging()
-    replies = [slow, Response(xml([{"accnum": "1"}]))]
-    total, _ = client.fetch_page("review", 1, get=lambda *a, **k: replies.pop(0), sleep=lambda s: None, wall=0.1)
-    assert slow.closed and total == 1 and not replies
-
-
-def test_watchdog_gives_up_when_every_attempt_is_too_slow(monkeypatch):
-    monkeypatch.setenv(client.KEY_ENV, "KEY")
-    with pytest.raises(client.DataGoKrError):
-        client.fetch_page("review", 1, get=lambda *a, **k: Hanging(), sleep=lambda s: None, wall=0.05)
-
-
-def test_page_worst_is_one_request_wall_plus_margin_and_min_slice_follows():
-    assert client.PAGE_WORST_SECONDS == client.REQUEST_WALL_SECONDS + 10 == 160
-    assert daily.MIN_SLICE_SECONDS == client.PAGE_WORST_SECONDS + sync.PROCESS_MARGIN_SECONDS == 280
-
-
-# ── 이어받기 보강(work#82 3차) ──
-
-def test_1_cycle_started_after_page_one_save_failure_resumes_even_if_total_same(db, config, monkeypatch):
-    mark_loaded(db, "comwel_review_decision", 2)
-    db[state.COLLECTION].insert_one({"dataset": "review", "cursor_page": 1, "cycle_started_at": "2026-12-19T00:00:00+09:00"})
-    called = []
-
-    def fake_sync(db_, dataset, config_, **kw):
-        called.append(dataset)
-        return {"saved": 0, "failed": 0}
-
-    with patch.object(sync, "sync_simple", fake_sync):
-        result = daily.run_dataset(db, "review", config, time_deadline(), fetch=pages(review(), review("20170006002")))
-    assert called == ["review"] and result["status"] == "synced"
-    db[state.COLLECTION].docs.clear()
-    with patch.object(sync, "sync_simple", fake_sync):
-        assert daily.run_dataset(db, "review", config, time_deadline(),
-                                 fetch=pages(review(), review("20170006002")))["status"] == "unchanged"
-
-
-def time_deadline():
-    return daily.time.monotonic() + 100000
-
-
-def test_2_empty_last_page_with_reached_end_completes_cycle(db, config, monkeypatch):
-    monkeypatch.setattr(client, "PAGE_ROWS", 2)
-    items = tuple(review(f"2017000600{n}") for n in range(1, 5))  # 정확히 2쪽
-    mark_loaded(db, "comwel_review_decision", 4)
-    db[state.COLLECTION].insert_one({"dataset": "review", "cursor_page": 3, "cycle_started_at": "2026-12-19T00:00:00+09:00",
-                                     "cycle_total": 4, "cycle_received": 4, "cycle_seen": []})
-    result = sync.sync_simple(db, "review", config, apply=True, fetch=pages(*items), resume=True)
-    assert result["complete"] and not result["failed"]
-    assert state.load(db, "review")["cursor_page"] == 1 and state.load(db, "review")["cycle_started_at"] is None
-
-
-def test_3_seen_cleared_per_page_only_when_resuming(db, config, monkeypatch):
-    monkeypatch.setattr(client, "PAGE_ROWS", 1)
-    same = (review("20170006001"), review("20170006001"))  # 쪽을 넘는 같은 열쇠
-    mark_loaded(db, "comwel_review_decision", 2)
-    full = sync.sync_simple(db, "review", config, apply=False, fetch=pages(*same))
-    assert full["skipped"]["dup_key"] == 1  # 수동 전체 적재: 실행 전체에서 정리
-    part = sync.sync_simple(db, "review", config, apply=False, fetch=pages(*same), resume=True)
-    assert part["skipped"]["dup_key"] == 0
-
-
-def test_4_min_stage_seconds_comes_from_constants(capsys):
-    assert daily.MIN_STAGE_SECONDS == (client.PAGE_WORST_SECONDS + sync.PROCESS_MARGIN_SECONDS
-                                       + daily.FINISH_MARGIN_SECONDS)
-    daily.main(["--min-seconds"])
-    assert capsys.readouterr().out.strip() == str(daily.MIN_STAGE_SECONDS)
-    script = open("run_daily.sh", encoding="utf-8").read()
-    assert "-ge 600" not in script and "--min-seconds" in script
-
-
-def test_5_no_total_probe_without_time_to_process(db, config):
-    mark_loaded(db, "comwel_review_decision", 2)
-    calls = []
-    now = daily.time.monotonic()
-    result = daily.run_dataset(db, "review", config, now + client.PAGE_WORST_SECONDS + 1,
-                               fetch=lambda *a: calls.append(a) or (2, []))
-    assert result["paused"] and not calls  # 받을 시간은 있어도 처리 여유(120초)가 없다
-
-
-def test_7_missing_not_marked_when_total_changed_during_cycle(db, config, monkeypatch):
-    monkeypatch.setattr(client, "PAGE_ROWS", 2)
-    keep = [ruling(f"2018누{n}", body=LONG + str(n)) for n in (1, 2, 3)]
-    ghost = ruling("2018누9999", body=LONG + "ghost")
-    rulings(db, config, *keep, ghost, apply=True)
-    db["case"].update_many({}, {"$set": {"metadata.source_total": 3}})
-    clock, fetched, wrap = ticking()
-    fetch = wrap(pages(*keep))
-    sync.sync_rulings(db, config, apply=True, fetch=fetch, clock=clock, deadline=allow_pages(1),
-                      rejected=no_rejected, resume=True)
-    assert state.load(db, "rulings")["cycle_total"] == 3
-    # 바퀴 도중 원본 목록이 늘었다(끝 totalCount 4, 쪽 안 받은 행 합이 맞아야 완료)
-    grown = keep + [ruling("2018누4", body=LONG + "4")]
-    state_row = db[state.COLLECTION].docs[0]
-    state_row["cycle_received"] = 2
-    second = sync.sync_rulings(db, config, apply=True, fetch=pages(*grown), clock=lambda: 0, deadline=1e12,
-                               rejected=no_rejected, resume=True)
-    assert second["complete"] and second["total"] == 4  # 받은 행 합은 맞지만 시작 때 totalCount(3)와 달라
-    assert not any("missing_since" in d["metadata"] for d in db["case"].docs)
-
-
-def test_8_received_total_mismatch_restarts_cycle_without_source_total_or_missing(db, config, monkeypatch):
-    monkeypatch.setattr(client, "PAGE_ROWS", 2)
-    items = tuple(review(f"2017000600{n}") for n in range(1, 5))
-    mark_loaded(db, "comwel_review_decision", 3)
-    db[state.COLLECTION].insert_one({"dataset": "review", "cursor_page": 2, "cycle_started_at": "2026-12-19T00:00:00+09:00",
-                                     "cycle_total": 4, "cycle_received": 1, "cycle_seen": []})  # 앞 쪽 받은 행이 모자란 상태
-    result = sync.sync_simple(db, "review", config, apply=True, fetch=pages(*items), resume=True)
-    assert result["cycle_mismatch"] and not result["complete"]
-    assert store.previous_total(db["comwel_review_decision"]) == 3  # source_total 안 바꿈
-    assert state.load(db, "review")["cursor_page"] == 1 and state.load(db, "review")["cycle_started_at"] is None
-    config_ = config_with(900)
-    from dataclasses import replace
-    config_ = replace(config_, rulings=False, disease=False)
-    with patch.object(daily, "run_dataset", lambda *a, **k: {"status": "synced", "cycle_mismatch": True}):
-        assert daily.run(db, config_)["warnings"] == 1
-
-
-# ── 보강 3(work#82 4차) ──
-
-def three_loaded(db):
-    for name, meta in (("comwel_review_decision", {}), ("comwel_disease_verdict", {}),
-                       ("case", {"source_id": store.SOURCE_ID["rulings"]})):
-        mark_loaded(db, name, 1, **meta)
-    db["case"].docs[0]["metadata"]["source_id"] = store.SOURCE_ID["rulings"]
-
-
-def test_default_config_every_dataset_gets_at_least_one_page(db, config):
-    """실제 기본 설정(예산 900)·run_daily.sh 가 넘기는 예산으로 세 자료 모두 한 쪽 이상 받는다."""
-    three_loaded(db)
-    assert config.daily_time_budget_seconds == 900
-    for budget in (None, 1200):
-        calls = []
-
-        def fetch(dataset, page, rows):
-            calls.append(dataset)
-            return 1, [ruling()] if dataset == "rulings" else [review()]
-
-        out = daily.run(db, config, fetch=fetch, budget=budget)
-        assert {d for d in calls if d != "x"} >= {"review", "disease", "rulings"}, (budget, out)
-        assert not any(r.get("status") in ("paused", "skipped_share") for r in out["datasets"].values())
-
-
-def test_min_slice_and_stage_minimum_share_constants(capsys):
-    assert daily.MIN_STAGE_SECONDS == daily.MIN_SLICE_SECONDS + daily.FINISH_MARGIN_SECONDS
-    daily.main(["--min-seconds"])
-    assert capsys.readouterr().out.strip() == str(daily.MIN_STAGE_SECONDS)
-
-
-def test_share_below_min_slice_is_skipped_share_not_paused_nor_warning(db, config):
-    three_loaded(db)
-    out = daily.run(db, config, fetch=lambda *a: pytest.fail("받음"), budget=daily.MIN_STAGE_SECONDS)
-    statuses = [r["status"] for r in out["datasets"].values()]
-    assert "skipped_share" in statuses and "paused" not in statuses
-    from scripts.notify.daily_summary import datagokr_line
-    text, warn = datagokr_line({"failed": 0, "warnings": 0, "datasets": {"review": {"status": "skipped_share"}}})
-    assert "몫" in text and not warn and out["warnings"] == 0
-
-
-def test_timer_starts_before_connect_and_closes_response_at_wall(monkeypatch):
-    monkeypatch.setenv(client.KEY_ENV, "KEY")
-    slow = Hanging()
-
-    def slow_get(*a, **k):
-        _time.sleep(0.15)  # 연결·첫 응답에 시간을 먹는다
-        return slow
-
-    with pytest.raises(client.DataGoKrError):
-        client.fetch_page("review", 1, get=slow_get, sleep=lambda s: None, wall=0.1, attempts=1)
-    assert slow.closed  # 연결 단계에서 이미 시간이 지나 응답이 오자마자 닫혔다
-
-
-def test_retry_is_refused_when_remaining_time_is_short(monkeypatch):
-    monkeypatch.setenv(client.KEY_ENV, "KEY")
-    calls = []
-
-    def bad(*a, **k):
-        calls.append(1)
-        return Response(b"x", status=500) if False else Hanging()
-
-    slept = []
-    with pytest.raises(client.OutOfTime):
-        client.fetch_page("review", 1, get=bad, sleep=slept.append, wall=0.01, give_up_at=100, clock=lambda: 0,
-                          retry_margin=sync.PROCESS_MARGIN_SECONDS)  # 0+5+160+120 > 100
-    assert len(calls) == 1 and not slept
-    calls.clear()
-    replies = [Hanging(), Response(xml([{"accnum": "1"}]))]
-    total, _ = client.fetch_page("review", 1, get=lambda *a, **k: replies.pop(0), sleep=lambda s: None, wall=0.01,
-                                 give_up_at=1000, clock=lambda: 0, retry_margin=120)
-    assert total == 1
-
-
-def test_out_of_time_on_retry_pauses_dataset_without_failure(db, config):
-    mark_loaded(db, "comwel_review_decision", 1)
-
-    def fetch(dataset, page, rows):
-        raise client.OutOfTime("x")
-
-    out = daily.run_dataset(db, "review", config, time_deadline(), fetch=fetch)
-    assert out["status"] == "paused" and not out.get("failed")
-
-
-def rulings_setup(db):
-    mark_loaded(db, "case", 3, source_id=store.SOURCE_ID["rulings"])
-    db["case"].docs[0]["metadata"]["source_id"] = store.SOURCE_ID["rulings"]
-
-
-def test_rulings_batch_page_limit_from_remaining_time(db, config, monkeypatch):
-    monkeypatch.setattr(client, "PAGE_ROWS", 1)
-    rulings_setup(db)
-    per = client.PAGE_WORST_SECONDS + sync.PAGE_PROCESS_SECONDS
-    assert sync.batch_pages(per * 3 + 5, lambda: 0) == 3 and sync.batch_pages(10, lambda: 0) == 1
-    items = [ruling(f"2018누{n}", body=LONG + str(n)) for n in range(1, 7)]
-    fetched = []
-
-    def fetch(dataset, page, rows):
-        fetched.append(page)
-        return pages(*items)(dataset, page, rows)
-
-    result = sync.sync_rulings(db, config, apply=True, fetch=fetch, clock=lambda: 0, deadline=per * 2 + 1,
-                               rejected=no_rejected, resume=True, margin=0)
-    assert fetched == [1, 2] and result["paused"] and not result["failed"]
-    assert state.load(db, "rulings")["cursor_page"] == 3  # 쪽 단위로 올림
-
-
-def test_rulings_cursor_stops_before_first_unsaved_page(db, config, monkeypatch):
-    monkeypatch.setattr(client, "PAGE_ROWS", 1)
-    rulings_setup(db)
-    items = [ruling(f"2018누{n}", body=LONG + str(n)) for n in range(1, 4)]
-    bad = gid("2018누2")
-
-    def save(dataset, document):
-        return document["doc_id"] != bad
-
-    result = sync.sync_rulings(db, config, apply=True, fetch=pages(*items), save=save, rejected=no_rejected,
-                               resume=True)
-    assert result["failed"] == 1 and not result["complete"]
-    row = state.load(db, "rulings")
-    assert row["cursor_page"] == 2 and row["cycle_received"] == 1 and len(row["cycle_seen"]) == 1  # 1쪽만 깨끗
-
-
-def test_rulings_mid_batch_fetch_failure_keeps_received_pages_then_reports(db, config, monkeypatch):
-    monkeypatch.setattr(client, "PAGE_ROWS", 1)
-    rulings_setup(db)
-    items = [ruling(f"2018누{n}", body=LONG + str(n)) for n in range(1, 4)]
-    inner = pages(*items)
-
-    def fetch(dataset, page, rows):
-        if page == 3:
-            raise client.DataGoKrError("HTTP 500")
-        return inner(dataset, page, rows)
-
-    with pytest.raises(client.DataGoKrError) as caught:
-        sync.sync_rulings(db, config, apply=True, fetch=fetch, rejected=no_rejected, resume=True)
-    stored = {d["doc_id"] for d in db["case"].docs if d["doc_id"] != "seed"}
-    assert stored == {gid("2018누1"), gid("2018누2")} and caught.value.partial["saved"] == 2
-    assert state.load(db, "rulings")["cursor_page"] == 3
-    out = {}
-    with patch.object(sync, "sync_rulings", side_effect=caught.value):
-        out = daily.run_dataset.__wrapped__ if False else None
-    # daily.run 은 부분 저장 건수를 실패 결과에 싣는다
-    three = FakeDB()
-    with patch.object(daily, "run_dataset", side_effect=caught.value):
-        mark_loaded(three, "case", 1, source_id=store.SOURCE_ID["rulings"])
-        from dataclasses import replace
-        run = daily.run(three, replace(config, review=False, disease=False))
-    assert run["datasets"]["rulings"]["saved"] == 2 and run["failed"] == 1
-
-
-def test_mismatch_reset_sets_restart_pending_and_next_run_does_not_end_unchanged(db, config, monkeypatch):
-    monkeypatch.setattr(client, "PAGE_ROWS", 2)
-    items = tuple(review(f"2017000600{n}") for n in range(1, 5))
-    mark_loaded(db, "comwel_review_decision", 4)
-    db[state.COLLECTION].insert_one({"dataset": "review", "cursor_page": 2, "cycle_started_at": "2026-12-19T00:00:00+09:00",
-                                     "cycle_total": 4, "cycle_received": 1, "cycle_seen": []})
-    result = sync.sync_simple(db, "review", config, apply=True, fetch=pages(*items), resume=True)
-    assert result["cycle_mismatch"] and state.load(db, "review")["restart_pending"]
-    called = []
-    with patch.object(sync, "sync_simple", lambda *a, **k: called.append(1) or {"saved": 0, "failed": 0}):
-        out = daily.run_dataset(db, "review", config, time_deadline(), fetch=pages(*items))  # total(4) == previous(4)
-    assert called and out["status"] == "synced"
-    # 새 바퀴가 시작되면 표시가 지워진다
-    done = sync.sync_simple(db, "review", config, apply=True, fetch=pages(*items), resume=True)
-    assert done["complete"] and not state.load(db, "review")["restart_pending"]
+def test_short_time_pauses_without_touching_source_total(db, config):
+    items = (review(), review("20170006002"))
+    sync.sync_simple(db, "review", config, apply=True, fetch=pages(*items))
+    before = store.previous_total(db["comwel_review_decision"])
+    grown = (*items, review("20170006003"))
+    # 남은 시간이 한 쪽 최악 시간보다 적다 → 쪽을 받지 않고 멈춘다
+    result = sync.sync_simple(db, "review", config, apply=True, deadline=100, clock=lambda: 100 - 1,
+                              fetch=lambda *a: pytest.fail("받음"))
+    assert result["paused"] and not result["complete"] and not result["failed"] and result["received"] == 0
+    assert store.previous_total(db["comwel_review_decision"]) == before
+    # 판결문도 같다: 비교·저장·사라짐 표시를 하지 않는다
+    rulings(db, config, ruling(), apply=True)
+    paused = sync.sync_rulings(db, config, apply=True, deadline=100, clock=lambda: 99,
+                               fetch=lambda *a: pytest.fail("받음"), rejected=no_rejected)
+    assert paused["paused"] and not paused["saved"]
+    assert not any(d["metadata"].get("missing_since") for d in db["case"].docs)
+    # 시간이 넉넉하면 한 바퀴 끝까지 받고 source_total 을 갱신한다
+    done = sync.sync_simple(db, "review", config, apply=True, deadline=1e12, fetch=pages(*grown))
+    assert done["complete"] and not done.get("paused")
+    assert store.previous_total(db["comwel_review_decision"]) == 3
+
+
+def test_daily_budget_and_pause_status_and_warn(db, config):
+    assert daily.effective_budget(config) == config.daily_time_budget_seconds
+    assert daily.effective_budget(config, 100) == 70 and daily.effective_budget(config, 10) == 0
+    assert daily.effective_budget(config, 99999) == config.daily_time_budget_seconds
+    sync.sync_simple(db, "review", config, apply=True, fetch=pages(review()))
+    out = daily.run(db, config, fetch=lambda *a: pytest.fail("받음"), budget=0)
+    assert out["datasets"]["review"]["status"] == "paused" and out["failed"] == 0
+    from scripts.notify.daily_summary import build_message
+    embed = build_message({}, duration_min=1, attempts=1, date_str="d", datagokr=out)["embeds"][0]
+    assert "시간 부족으로 멈춤" in embed["description"] and "WARN" in embed["footer"]["text"]
+
+
+def test_request_timeout_is_connect_10_read_60():
+    seen = {}
+
+    def get(url, params, timeout):
+        seen["timeout"] = timeout
+        return Response(xml((), total=0))
+
+    with patch.dict("os.environ", {client.KEY_ENV: "k"}):
+        client.fetch_page("review", 1, get=get)
+    assert seen["timeout"] == (10, 60)

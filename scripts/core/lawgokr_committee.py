@@ -14,6 +14,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Callable, List, Optional
 
 import requests
@@ -23,7 +24,7 @@ from scripts.core import committee_scope as scope
 from scripts.core import provenance as prov
 from scripts.core.config import LAWGO_OC
 from scripts.core.database.section_chunks import save_section_chunks
-from scripts.core.lawgokr_openapi import MANUAL_IN, MANUAL_OUT, SERVICE_URL, OpenApiError, ScopeCheckStore, request_json, search
+from scripts.core.lawgokr_openapi import KST, MANUAL_IN, MANUAL_OUT, SERVICE_URL, OpenApiError, ScopeCheckStore, request_json, search
 from scripts.core.run_report import note_queue_wait, record_failure, retry_detail_fetch, strip_oc
 
 logger = logging.getLogger(__name__)
@@ -198,7 +199,7 @@ def doc_id_for(target: str, seq) -> str:
 
 class EmptyJudgingFields(OpenApiError):
     """범위 판정에 쓰는 칸이 모두 빈 상세 응답(점검·장애이거나 원래 빈 결정). 그 문서의 실패로 보고하고 다음 날 다시 받는다
-    (영구 기록 없음 — 일일 요약의 원인별 건수에 '판정 칸 빈 응답'으로 보이고, 계속 비는 문서는 실패 목록에 남는다)."""
+    1·2회째 연속 빈 응답은 이 예외로 실패 보고하고, 3회째부터는 verdict='empty_source' 로 기록해 건너뛴다(committee_scope 의 EMPTY_* 규칙)."""
 
 
 def skip_reason(target: str, body: dict) -> Optional[str]:
@@ -464,11 +465,23 @@ def collect_items(targets: tuple, *, max_pages: Optional[int] = None, get: Optio
                 logger.error("%s 범위 판정 기록 읽기 실패 — 이번 실행은 상세 수집을 건너뜀: %s", targets, type(exc).__name__)
                 record_failure(f"scope-load:{targets[0]}", exc)
                 return []
+            now = datetime.now(KST)
             skipped = {doc_id for doc_id, rec in records.items() if not rec["in_scope"]}
+            # 원본 빈 문서는 마지막 확인 뒤 7일이 지나야 다시 받는다(건너뛰는 동안은 실패로 세지 않음).
+            due = {doc_id for doc_id in skipped
+                   if records[doc_id]["verdict"] == scope.RECORD_EMPTY_SOURCE and not records[doc_id]["manual"]
+                   and not scope.empty_source_skipped(records[doc_id]["verdict"], records[doc_id]["empty_at"], now)}
+            empty_skipped = sum(1 for d in skipped - due if records[d]["verdict"] == scope.RECORD_EMPTY_SOURCE)
+            if empty_skipped:
+                logger.info("%s 원본 빈 문서 %d건(건너뜀, 7일마다 다시 확인)", targets, empty_skipped)
+            skipped -= due
             for doc_id, rec in records.items():
                 items[doc_id]["manual"] = rec["manual"]
+                items[doc_id]["empty"] = {"verdict": rec["verdict"], "empty_count": rec["empty_count"],
+                                          "empty_at": rec["empty_at"]}
             for doc_id in items:
                 items[doc_id].setdefault("manual", None)
+                items[doc_id].setdefault("empty", {"verdict": None, "empty_count": None, "empty_at": None})
             try:
                 waiting = store.count_by_verdict(scope.RECORD_REVIEW)
                 logger.info("%s 검토 대기 %d건(검토 목록은 주 1회 `committee_review --list` 로 확인)", targets, waiting)
@@ -571,7 +584,7 @@ def is_stored(collection: str, doc_id: str) -> bool:
     return stored_scope_reason(collection, doc_id) is not None
 
 
-def _scoped_outcome(target: str, seq: str, doc_id: str, body: dict, skips, save_to_db: bool, manual=None):
+def _scoped_outcome(target: str, seq: str, doc_id: str, body: dict, skips, save_to_db: bool, manual=None, empty=None):
     """인권위·개인정보위 상세 하나의 판정 처리. 판정 칸이 빈 응답은 EmptyJudgingFields 로 실패시킨다. 저장할 문서면 (칸, 판정)을, 끝난 결과가 있으면 결과 dict 를 돌려준다."""
     field = scoped_fields(target, body)
     if manual == MANUAL_IN:
@@ -580,8 +593,24 @@ def _scoped_outcome(target: str, seq: str, doc_id: str, body: dict, skips, save_
     if kept_reason is not None:
         # 이미 저장된 문서의 재수집(save_incomplete)은 판정 없이 채우기만 한다 — 저장된 문서는 다시 판정하지 않고, 기존 scope_reason 도 유지한다.
         return field, scope.Verdict(scope.KEEP, kept_reason)
+    empty = empty or {}
     if judging_fields_empty(target, field):
-        raise EmptyJudgingFields(f"law.go.kr Open API 상세에 범위 판정에 쓰는 칸이 모두 비어 있음({target})")
+        # 연속 3회째면 원본 빈 문서로 기록해 건너뛴다(재확인에서 여전히 비면 시각만 갱신). 1·2회째는 기존처럼 실패로 둔다.
+        count = scope.next_empty_count(empty.get("empty_count"), empty.get("empty_at"), datetime.now(KST))
+        confirmed = scope.empty_source_confirmed(count)
+        if save_to_db:
+            try:
+                skips.save_empty(doc_id, scope.RECORD_EMPTY_SOURCE if confirmed else scope.RECORD_EMPTY_PENDING, count)
+            except Exception as exc:  # noqa: BLE001 - 횟수를 못 남기면 이번엔 실패로 두고 다음 실행에서 다시 센다
+                logger.warning("%s 빈 응답 기록 실패: %s", doc_id, type(exc).__name__)
+                confirmed = False
+        if confirmed:
+            logger.info("%s 원본 빈 문서(연속 %d회 빈 응답) — 건너뜀", doc_id, count)
+            return {"doc_id": doc_id, "status": "success", "action": "no_change", "empty_source": True,
+                    "empty_new": empty.get("verdict") != scope.RECORD_EMPTY_SOURCE}
+        raise EmptyJudgingFields(f"law.go.kr Open API 상세에 범위 판정에 쓰는 칸이 모두 비어 있음({target}, 연속 {count}회)")
+    if save_to_db and empty.get("verdict") in (scope.RECORD_EMPTY_PENDING, scope.RECORD_EMPTY_SOURCE):
+        skips.clear_empty(doc_id)   # 채워진 응답 — 연속 횟수 초기화
     verdict = scope_verdict(target, field)
     if verdict.verdict == scope.EXCLUDE:
         logger.info("%s 저장하지 않음: 범위 밖", doc_id)
@@ -613,7 +642,8 @@ def scrape_one(item: dict, *, save_to_db: bool = True, get: Optional[Callable] =
         body = fetch_detail(target, seq, get)
         field = verdict = None
         if spec.scoped:
-            outcome = _scoped_outcome(target, seq, doc_id, body, skips, save_to_db, manual=manual)
+            empty = item["empty"] if "empty" in item else (skips.empty_state(doc_id) if save_to_db else None)
+            outcome = _scoped_outcome(target, seq, doc_id, body, skips, save_to_db, manual=manual, empty=empty)
             if isinstance(outcome, dict):
                 return outcome
             field, verdict = outcome

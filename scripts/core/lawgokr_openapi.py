@@ -218,7 +218,8 @@ class ScopeCheckStore:
                                                   {"manual_verdict": {"$exists": True}}]}):
                 manual = doc.get("manual_verdict")
                 found[doc["doc_id"]] = {"in_scope": manual == MANUAL_IN if manual else bool(doc["in_scope"]),
-                                        "manual": manual}
+                                        "manual": manual, "verdict": doc.get("verdict"),
+                                        "empty_count": doc.get("empty_count"), "empty_at": doc.get("empty_at")}
         return found
 
     def load(self, ids: Iterable[str]) -> Dict[str, bool]:
@@ -243,7 +244,30 @@ class ScopeCheckStore:
         self._coll().update_one(
             {"collection": self.collection_name, "doc_id": doc_id},
             {"$set": {"in_scope": False, "verdict": verdict, "fingerprint": self.fingerprint,
-                      "checked_at": datetime.now(KST).isoformat(), **info}}, upsert=True)
+                      "checked_at": datetime.now(KST).isoformat(), **info},
+             "$unset": {"empty_count": "", "empty_at": ""}}, upsert=True)
+
+    def empty_state(self, doc_id: str) -> dict:
+        """빈 응답 연속 기록 {"verdict","empty_count","empty_at"}(현재 판 번호 기록만, 없으면 값이 None). 읽지 못하면 예외."""
+        rec = self.record(doc_id)
+        if rec.get("fingerprint") != self.fingerprint:
+            return {"verdict": None, "empty_count": None, "empty_at": None}
+        return {"verdict": rec.get("verdict"), "empty_count": rec.get("empty_count"), "empty_at": rec.get("empty_at")}
+
+    def save_empty(self, doc_id: str, verdict: str, count: int) -> None:
+        """빈 응답 연속 횟수 기록(verdict: 'empty_pending' 아직 저장 대상 · 'empty_source' 원본 빈 문서로 건너뜀). 쓰지 못하면 예외."""
+        now = datetime.now(KST).isoformat()
+        self._coll().update_one(
+            {"collection": self.collection_name, "doc_id": doc_id},
+            {"$set": {"in_scope": verdict == "empty_pending", "verdict": verdict, "empty_count": count,
+                      "empty_at": now, "fingerprint": self.fingerprint, "checked_at": now}}, upsert=True)
+
+    def clear_empty(self, doc_id: str) -> None:
+        """성공 응답이 와서 빈 응답 기록을 지운다(저장 대상으로 되돌림, 판정은 이어서 다시 기록). 쓰지 못하면 예외."""
+        self._coll().update_one(
+            {"collection": self.collection_name, "doc_id": doc_id},
+            {"$set": {"in_scope": True, "checked_at": datetime.now(KST).isoformat()},
+             "$unset": {"verdict": "", "empty_count": "", "empty_at": ""}})
 
     def save_manual(self, doc_id: str, manual: str, **info) -> None:
         """사람 결정('in' 저장 · 'out' 제외)을 판 번호와 무관한 manual_verdict 에 남긴다. 판 번호를 올려도 유지된다. 쓰지 못하면 예외."""

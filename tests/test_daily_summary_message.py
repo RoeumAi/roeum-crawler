@@ -250,3 +250,19 @@ class DocumentRejectionMessageTest(unittest.TestCase):
         self.assertIn(EXTRACT_PROCESS_KILLED,text)
         self.assertNotIn('추출 서버가 실행 중 멈췄습니다',text)
         self.assertNotIn('추출 서버 연결 또는 응답 오류',text)
+
+
+class EmptySourceLineTest(unittest.TestCase):
+    def test_line_shows_empty_source_count(self):
+        result = dict(ok(no_change=2, skipped=5), empty_source=3, empty_source_new=1)
+        embed = message({"ppc_decision": result})
+        text = json.dumps(embed, ensure_ascii=False)
+        self.assertIn("원본 빈 문서 3건(건너뜀)", text)
+        self.assertNotIn("파싱 깨짐", text)
+
+    def test_five_new_empty_sources_raise_warning(self):
+        result = dict(ok(no_change=5, skipped=5), empty_source=5, empty_source_new=5, empty_source_burst=True)
+        embed = message({"ppc_decision": result})
+        text = json.dumps(embed, ensure_ascii=False)
+        self.assertIn("원본 빈 문서 5건이 새로 생김", text)
+        self.assertIn("원본 빈 문서 다수", text)

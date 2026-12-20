@@ -35,7 +35,7 @@ DESCRIPTION_LIMIT = 4000  # Discord embed description 4096자 제한 여유
 OTHER_REASON = "기타 저장 실패"
 
 # 줄 정렬 순서: 실패 → 수집원 오류 → 업데이트 → 변경 없음 → 미실행
-_ORDER = {"partial": 0, "listing": 1, "stalled": 2, "updated": 3, "unchanged": 4, "missing": 5}
+_ORDER = {"partial": 0, "listing": 1, "empty_burst": 2, "stalled": 3, "updated": 4, "unchanged": 5, "missing": 6}
 
 
 def _n(result: dict, key: str) -> int:
@@ -69,8 +69,14 @@ def describe_scraper(name: str, result: dict | None, under_maintenance: bool = F
     skipped, failed = _n(result, "skipped"), _n(result, "total_failed")
     deferred = _n(result, "deferred")
     later = f" · 다음 실행 {deferred:,}" if deferred else ""
+    empty = _n(result, "empty_source")
+    if empty:
+        later += f" · 원본 빈 문서 {empty:,}건(건너뜀)"
     if failed:
         return f"❌ {name}: 실패 {failed:,}건 (업데이트 {success:,} · 변경없음 {no_change:,}{later})", "partial"
+    if result.get("empty_source_burst"):
+        return (f"⚠️ {name}: 원본 빈 문서 {_n(result, 'empty_source_new'):,}건이 새로 생김 — 법제처 칸 이름 변경·파싱 깨짐 확인 필요"
+                f" (업데이트 {success:,} · 변경없음 {no_change:,}{later})"), "empty_burst"
     if success:
         return f"✅ {name}: {success:,}건 업데이트 (변경없음 {no_change:,} · 건너뜀 {skipped:,}{later})", "updated"
     if no_change:
@@ -290,6 +296,8 @@ def build_message(
     elif listing:
         severity, icon = "WARN", "⚠️"
         status = "법제처 점검" if listing_maintenance else "수집원 일시 오류"
+    elif any(state == "empty_burst" for *_, state, _name in rows):
+        severity, status, icon = "WARN", "원본 빈 문서 다수", "⚠️"
     elif stalled:
         severity, status, icon = "WARN", "처리 못 한 자료 있음", "⚠️"
     elif annex_unchecked:

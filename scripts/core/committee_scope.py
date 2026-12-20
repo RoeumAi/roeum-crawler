@@ -15,6 +15,8 @@
 """
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Optional
 
 SCOPE_RULE_VERSION = "nhrck-ppc-scope-v7"
 
@@ -22,6 +24,37 @@ KEEP, REVIEW, EXCLUDE = "keep", "review", "exclude"
 REASON_MANUAL = "검토 후 추가"   # 사람이 저장하기로 한 건(저장 칸 scope_reason)
 # lawgokr_scope_checks 에 남기는 verdict 값: in(저장·검토 뒤 추가)·review(검토 대기)·out(제외). 판례 scope_review 공용 도구(#105)와 같은 이름
 RECORD_REVIEW, RECORD_EXCLUDED = "review", "out"
+
+# --- 원본이 빈 껍데기인 문서(판정 칸이 계속 빈 응답) ---------------------------------------------------
+# 빈 응답이 연속 EMPTY_CONFIRM_COUNT 번째면 원본 문제로 보고 verdict='empty_source' 로 남겨 일일 수집에서 건너뛴다(실패로 세지 않음).
+# 1·2번째는 점검·장애일 수 있어 기존처럼 실패로 두고, 횟수만 verdict='empty_pending'(저장 대상 유지, in_scope=True)에 센다.
+# empty_source 는 마지막 확인 뒤 EMPTY_RECHECK_DAYS 일이 지나면 한 번 다시 받아 본다. 성공 응답이 오면 횟수·시각을 지운다.
+RECORD_EMPTY_PENDING, RECORD_EMPTY_SOURCE = "empty_pending", "empty_source"
+EMPTY_CONFIRM_COUNT = 3
+EMPTY_RECHECK_DAYS = 7
+
+
+def next_empty_count(previous) -> int:
+    """이번 빈 응답까지 포함한 연속 횟수. 기록이 없거나 값이 없으면 1."""
+    return (int(previous) if previous else 0) + 1
+
+
+def empty_source_confirmed(count: int) -> bool:
+    """연속 빈 응답이 확정 횟수에 이르렀는가(원본 빈 문서로 기록할 때)."""
+    return count >= EMPTY_CONFIRM_COUNT
+
+
+def empty_source_skipped(verdict: Optional[str], empty_at: Optional[str], now: datetime) -> bool:
+    """일일 수집에서 건너뛸 원본 빈 문서인가: empty_source 이고 마지막 확인 뒤 7일이 안 지났다(시각이 없거나 읽지 못하면 다시 받는다)."""
+    if verdict != RECORD_EMPTY_SOURCE:
+        return False
+    try:
+        last = datetime.fromisoformat(empty_at)
+    except (TypeError, ValueError):
+        return False
+    if last.tzinfo is None and now.tzinfo is not None:
+        last = last.replace(tzinfo=now.tzinfo)
+    return now - last < timedelta(days=EMPTY_RECHECK_DAYS)
 
 # --- 국가인권위원회 --------------------------------------------------------
 

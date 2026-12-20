@@ -2,11 +2,13 @@
 tests/fixtures/committee/ 의 nhrck_*·ppc_* 는 2026-12-10 실제 Open API 응답 표본(긴 본문은 줄임)."""
 import json
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 from scripts.core import committee_scope as scope
 from scripts.core import lawgokr_committee as com
+from scripts.core.lawgokr_openapi import ScopeCheckStore
 from tests.fakes import FakeDB
 
 FIXTURES = Path(__file__).parent / "fixtures" / "committee"
@@ -149,6 +151,7 @@ class Store:
         self.saved = {}
         self.verdicts = {}
         self.manual = {}
+        self.empty = {}
         self.fail_writes = False
 
     def save_verdict(self, doc_id, verdict, **info):
@@ -158,6 +161,15 @@ class Store:
 
     def manual_verdict(self, doc_id):
         return self.manual.get(doc_id)
+
+    def empty_state(self, doc_id):
+        return self.empty.get(doc_id) or {"verdict": None, "empty_count": None, "empty_at": None}
+
+    def save_empty(self, doc_id, verdict, count):
+        self.empty[doc_id] = {"verdict": verdict, "empty_count": count, "empty_at": "t"}
+
+    def clear_empty(self, doc_id):
+        self.empty.pop(doc_id, None)
 
     def load(self, ids):
         return {}
@@ -694,3 +706,80 @@ class ReviewToolTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EmptySourceRuleTest(unittest.TestCase):
+    NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone(timedelta(hours=9)))
+
+    def test_count_and_confirm(self):
+        self.assertEqual([scope.next_empty_count(p) for p in (None, 0, 1, 2)], [1, 1, 2, 3])
+        self.assertEqual([scope.empty_source_confirmed(c) for c in (0, 1, 2, 3, 4)], [False, False, False, True, True])
+
+    def test_skip_within_seven_days_then_recheck(self):
+        def at(days):
+            return (self.NOW - timedelta(days=days)).isoformat()
+        skipped = lambda verdict, when: scope.empty_source_skipped(verdict, when, self.NOW)
+        self.assertTrue(skipped("empty_source", at(0)))
+        self.assertTrue(skipped("empty_source", at(6.9)))
+        self.assertFalse(skipped("empty_source", at(7)))
+        self.assertFalse(skipped("empty_source", at(30)))
+        self.assertFalse(skipped("empty_source", None))
+        self.assertFalse(skipped("empty_source", "깨진 값"))
+        self.assertFalse(skipped("out", at(0)))
+
+
+class EmptySourceFlowTest(unittest.TestCase):
+    def setUp(self):
+        patcher = patch("scripts.core.database.mongo_client.get_mongo_db", return_value=FakeDB())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_once(self, store, body, item=None):
+        item = item or {"target": "ppc", "seq": "11117", "doc_id": "ppc_11117"}
+
+        def get(url, params=None, timeout=None, **_):
+            return Response({"PpcService": {"의결서": body}})
+        with patch("scripts.core.run_report.time.sleep"):
+            return com.scrape_one(item, get=get, store=store)
+
+    def test_third_consecutive_empty_becomes_empty_source_and_succeeds(self):
+        store = Store()
+        for n in (1, 2):
+            result = self.run_once(store, {"안건명": ""})
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(store.empty["ppc_11117"]["verdict"], "empty_pending")
+            self.assertEqual(store.empty["ppc_11117"]["empty_count"], n)
+        result = self.run_once(store, {"안건명": ""})
+        self.assertEqual((result["status"], result.get("empty_source")), ("success", True))
+        self.assertEqual(store.empty["ppc_11117"]["verdict"], "empty_source")
+        # 7일 뒤 재확인에서도 비면 계속 성공(건너뜀), 횟수는 이어서 센다
+        result = self.run_once(store, {"안건명": ""})
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(store.empty["ppc_11117"]["empty_count"], 4)
+
+    def test_filled_response_resets_count(self):
+        store = Store()
+        self.run_once(store, {"안건명": ""})
+        self.assertIn("ppc_11117", store.empty)
+        item = {"target": "ppc", "seq": "11117", "doc_id": "ppc_11117"}
+        with patch.object(com, "judging_fields_empty", return_value=False), \
+                patch.object(com, "scoped_fields", return_value={}), \
+                patch.object(com, "scope_verdict", return_value=scope.OUT):
+            self.run_once(store, {"안건명": "x"}, item)
+        self.assertNotIn("ppc_11117", store.empty)
+        self.assertEqual(store.verdicts["ppc_11117"][0], "out")
+
+    def test_collect_items_skip_and_recheck_due(self):
+        coll = FakeScopeColl()
+        store = ScopeCheckStore("ppc_decision", scope.SCOPE_RULE_VERSION, db={"lawgokr_scope_checks": coll})
+        now = datetime.now(com.KST)
+        for doc_id, days in (("ppc_1", 1), ("ppc_2", 8)):
+            coll.docs[doc_id] = {"doc_id": doc_id, "in_scope": False, "verdict": "empty_source", "empty_count": 3,
+                                 "fingerprint": scope.SCOPE_RULE_VERSION, "empty_at": (now - timedelta(days=days)).isoformat()}
+        rows = [{"ppc": {"의결일": "2026.12.01", "id": str(i)}} for i in (1, 2, 3)]
+        with patch.object(com, "search", return_value=[{"결정문일련번호": str(i), "의결일": "20261201"} for i in (1, 2, 3)]), \
+                patch.object(com, "parse_list_row", side_effect=lambda t, r: {
+                    "doc_id": f"ppc_{r['결정문일련번호']}", "target": "ppc", "seq": r["결정문일련번호"], "date": "2026-12-01"}):
+            items = com.collect_items(("ppc",), store=store)
+        self.assertEqual(sorted(i["doc_id"] for i in items), ["ppc_2", "ppc_3"])
+        self.assertEqual({i["doc_id"]: i["empty"]["verdict"] for i in items}["ppc_2"], "empty_source")

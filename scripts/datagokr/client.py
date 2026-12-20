@@ -20,10 +20,14 @@ SERVICES = {
     "review": ("simsaPstateInfoService", "getSimsaResultNaeyongPstate"),
 }
 PAGE_ROWS = 1000
-REQUEST_TIMEOUT = 180
+CONNECT_TIMEOUT = 10
+READ_TIMEOUT = 60  # 소켓 읽기 한 번의 상한. 한 쪽 전체 시간은 REQUEST_WALL_SECONDS 로 따로 끊는다
+REQUEST_TIMEOUT = (CONNECT_TIMEOUT, READ_TIMEOUT)
+REQUEST_WALL_SECONDS = 150  # 시도 하나가 쓸 수 있는 벽시계 시간(응답을 다 받기까지)
 FETCH_ATTEMPTS = 3
-# 쪽 하나를 받는 최악 시간: 시도마다 timeout 을 다 쓰고 시도 사이 5·10초를 쉰다.
-PAGE_WORST_SECONDS = REQUEST_TIMEOUT * FETCH_ATTEMPTS + 5 + 10
+ATTEMPT_WORST_SECONDS = REQUEST_WALL_SECONDS + READ_TIMEOUT  # 상한을 넘긴 뒤 마지막 읽기 한 번까지
+# 쪽 하나를 받는 최악 시간: 시도마다 위 시간을 다 쓰고 시도 사이 5·10초를 쉰다.
+PAGE_WORST_SECONDS = ATTEMPT_WORST_SECONDS * FETCH_ATTEMPTS + 5 + 10
 DAILY_LIMIT_CODE = "22"  # 일일 호출 한도 초과 — 다시 불러도 같다
 
 
@@ -59,8 +63,24 @@ def parse_response(body: bytes) -> tuple[int, list[dict]]:
     return int(total), [{c.tag: (c.text or "") for c in item} for item in root.iter("item")]
 
 
+def read_body(response, started: float, *, wall: float = REQUEST_WALL_SECONDS, clock=time.monotonic) -> bytes:
+    """응답 본문을 조각으로 받으며 시작 뒤 wall 초를 넘으면 끊는다(소켓 timeout 은 읽기 단위라 전체 상한이 못 된다)."""
+    if not hasattr(response, "iter_content"):
+        return response.content
+    chunks = []
+    try:
+        for chunk in response.iter_content(65536):
+            chunks.append(chunk)
+            if clock() - started > wall:
+                raise TimeoutError("요청 전체 시간 초과")
+    finally:
+        close = getattr(response, "close", None)
+        if close:
+            close()
+    return b"".join(chunks)
+
 def fetch_page(dataset: str, page: int, rows: int = PAGE_ROWS, *, get=None, sleep=time.sleep,
-               attempts: int = FETCH_ATTEMPTS) -> tuple[int, list[dict]]:
+               attempts: int = FETCH_ATTEMPTS, clock=time.monotonic) -> tuple[int, list[dict]]:
     key = service_key()
     if not key:
         raise DataGoKrError(f"{KEY_ENV} 없음")
@@ -68,14 +88,17 @@ def fetch_page(dataset: str, page: int, rows: int = PAGE_ROWS, *, get=None, slee
     get = get or requests.get
     for attempt in range(1, attempts + 1):
         try:
+            started = clock()
             response = get(f"{BASE_URL}/{service}/{operation}",
-                           params={"serviceKey": key, "pageNo": page, "numOfRows": rows}, timeout=REQUEST_TIMEOUT)
+                           params={"serviceKey": key, "pageNo": page, "numOfRows": rows},
+                           timeout=REQUEST_TIMEOUT, stream=True)
+            body = read_body(response, started, clock=clock)
             if response.status_code != 200:
                 # 게이트웨이는 한도 초과를 200 이 아닌 상태로 주기도 한다. 본문 코드를 먼저 본다.
-                if b"<returnReasonCode>22<" in response.content:
+                if b"<returnReasonCode>22<" in body:
                     raise QuotaExceeded("일일 호출 한도 초과")
                 raise DataGoKrError(f"HTTP {response.status_code}")
-            return parse_response(response.content)
+            return parse_response(body)
         except QuotaExceeded:
             raise
         except Exception as exc:  # noqa: BLE001

@@ -111,6 +111,12 @@ class FakeCollection:
     def _apply(self, doc, update, inserting):
         for key, value in update.get("$set", {}).items():
             _set(doc, key, value)
+        for key, spec in update.get("$addToSet", {}).items():
+            current = _get(doc, key) or []
+            for value in spec["$each"] if isinstance(spec, dict) else [spec]:
+                if value not in current:
+                    current.append(value)
+            _set(doc, key, current)
         for key in update.get("$unset", {}):
             _unset(doc, key)
         if inserting:

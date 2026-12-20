@@ -236,8 +236,12 @@ def datagokr_line(datagokr: dict | None) -> tuple[str | None, bool]:
                 text += f"·다음 실행 {_n(result, 'deferred'):,}"
             if _n(result, "failed"):
                 text += f"·실패 {_n(result, 'failed'):,}"
+        if result.get("stalled"):
+            text = f"{text or ''}·한 바퀴 3일 넘게 못 끝냄"
+        if result.get("seen_large"):
+            text = f"{text or ''}·진행 기록 커짐"
         parts.append(f"{DATAGOKR_NAMES.get(key, key)} {text}")
-    return f"🏥 산재 자료: {', '.join(parts) or '실행 실패'}", bool(datagokr.get("failed"))
+    return f"🏥 산재 자료: {', '.join(parts) or '실행 실패'}", bool(datagokr.get("failed") or datagokr.get("warnings"))
 
 def build_message(
     scrapers: dict,

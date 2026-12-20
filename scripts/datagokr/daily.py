@@ -11,12 +11,14 @@ import time
 from dotenv import load_dotenv
 
 from scripts.core.config import load_datagokr_config
-from scripts.datagokr import client, store, sync
+from scripts.datagokr import client, state, store, sync
 
 logger = logging.getLogger(__name__)
 
 FINISH_MARGIN_SECONDS = 30  # 정리·결과 쓰기 몫
-CRASHED = {"saved": 0, "failed": 1, "failed_targets": ["datagokr:run"], "datasets": {}}
+MIN_SLICE_SECONDS = client.PAGE_WORST_SECONDS + sync.PROCESS_MARGIN_SECONDS  # 이보다 적은 몫은 쓸모가 없다
+DATASETS = ("review", "rulings", "disease")
+CRASHED = {"saved": 0, "failed": 1, "warnings": 0, "failed_targets": ["datagokr:run"], "datasets": {}}
 
 
 def run_dataset(db, dataset: str, config, deadline: float, *, fetch=client.fetch_page,
@@ -28,12 +30,13 @@ def run_dataset(db, dataset: str, config, deadline: float, *, fetch=client.fetch
         return {"status": "not_loaded"}
     if sync.time_short(deadline, time.monotonic):
         return {"status": "paused", "paused": True}
-    options = dict(apply=True, limit=config.daily_max_new, deadline=deadline, fetch=fetch, save=save)
+    options = dict(apply=True, limit=config.daily_max_new, deadline=deadline, fetch=fetch, save=save,
+                   resume=True, margin=sync.PROCESS_MARGIN_SECONDS)
     if dataset == "rulings":
         return {"status": "synced", **sync.sync_rulings(db, config, **options)}
     total, _ = fetch(dataset, 1, 1)
     sync.check_total(total, previous)
-    if total == previous:
+    if total == previous and state.load(db, dataset)["cursor_page"] <= 1:  # 이어받는 바퀴가 있으면 계속
         return {"status": "unchanged", "total": total}
     return {"status": "synced", **sync.sync_simple(db, dataset, config, **options)}
 
@@ -44,14 +47,38 @@ def effective_budget(config, budget=None) -> int:
         return config.daily_time_budget_seconds
     return max(0, min(int(budget) - FINISH_MARGIN_SECONDS, config.daily_time_budget_seconds))
 
+def rotated(active: list, moment=None) -> list:
+    """날짜(KST)로 시작 자료를 돌려 매일 다른 자료가 먼저 기한을 쓴다."""
+    if not active:
+        return active
+    shift = (moment or state.now()).toordinal() % len(active)
+    return active[shift:] + active[:shift]
+
 def run(db, config, *, fetch=client.fetch_page, save=store.save_document, budget=None) -> dict:
-    deadline = time.monotonic() + effective_budget(config, budget)
-    out = {"saved": 0, "failed": 0, "failed_targets": [], "datasets": {}}
-    for dataset in ("review", "rulings", "disease"):
+    start = time.monotonic()
+    end = start + effective_budget(config, budget)
+    out = {"saved": 0, "failed": 0, "warnings": 0, "failed_targets": [], "datasets": {}}
+    active = []
+    for dataset in DATASETS:
         if not getattr(config, dataset):
             continue
+        query = {"metadata.source_id": store.SOURCE_ID[dataset]} if dataset == "rulings" else {}
         try:
-            result = run_dataset(db, dataset, config, deadline, fetch=fetch, save=save)
+            loaded = bool(store.previous_total(db[store.COLLECTION[dataset]], query))
+        except Exception:  # noqa: BLE001 - 아래 run_dataset 이 같은 실패를 보고한다
+            loaded = True
+        if loaded:
+            active.append(dataset)
+        else:
+            out["datasets"][dataset] = {"status": "not_loaded"}
+    order = rotated(active)
+    for index, dataset in enumerate(order):
+        remaining = end - time.monotonic()
+        share = remaining / (len(order) - index)  # 남은 몫은 다음 자료가 이어받는다
+        if share < MIN_SLICE_SECONDS:
+            share = remaining  # 몫이 한 쪽도 못 받을 만큼 작으면 이번엔 이 자료가 다 쓴다(순서는 날마다 돈다)
+        try:
+            result = run_dataset(db, dataset, config, time.monotonic() + max(share, 0), fetch=fetch, save=save)
         except Exception as exc:  # noqa: BLE001 - 자료 하나의 실패는 남기고 다음으로
             logger.warning("%s 증분 실패: %s", dataset, exc)
             result = {"status": "failed", "failed": 1}
@@ -60,8 +87,14 @@ def run(db, config, *, fetch=client.fetch_page, save=store.save_document, budget
         if result.get("failed"):
             out["failed"] += result["failed"]
             out["failed_targets"].append(f"datagokr:{dataset}")
+        try:
+            if state.stalled(state.load(db, dataset)):
+                result["stalled"] = True
+                logger.warning("%s: 한 바퀴가 %d일 넘게 끝나지 않음", dataset, state.STALL_DAYS)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("%s 상태 확인 실패: %s", dataset, type(exc).__name__)
+        out["warnings"] += bool(result.get("stalled")) + bool(result.get("seen_large"))
     return out
-
 
 def _write(path: str, result: dict) -> None:
     if path:

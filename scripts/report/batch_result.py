@@ -141,6 +141,8 @@ def build_batch_result(
         detail.append("시행 버전 재계산 실패")
     if datagokr and datagokr.get("failed"):
         detail.append(f"산재 자료 {datagokr['failed']}")
+    if datagokr and datagokr.get("warnings"):
+        detail.append(f"산재 자료 경고 {datagokr['warnings']}")
     summary = " · ".join(parts)
     if detail:
         summary += f" ({', '.join(detail)})"

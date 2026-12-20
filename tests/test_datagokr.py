@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 
 from scripts.core.config import load_datagokr_config
-from scripts.datagokr import client, daily, moleg, records, store, supersede, sync
+from scripts.datagokr import client, daily, moleg, records, state, store, supersede, sync
 from tests.fakes import FakeDB
 
 
@@ -75,7 +75,7 @@ def test_fetch_retries_then_succeeds(monkeypatch):
     monkeypatch.setenv(client.KEY_ENV, "secret%3D%3D")
     replies = [Response(b"", 500), Response(xml([{"accnum": "1"}]))]
     seen, waits = [], []
-    total, _ = client.fetch_page("rulings", 1, get=lambda url, params, timeout: seen.append(params) or replies.pop(0),
+    total, _ = client.fetch_page("rulings", 1, get=lambda url, params, timeout, **_: seen.append(params) or replies.pop(0),
                                  sleep=waits.append)
     assert total == 1 and waits == [5] and seen[0]["serviceKey"] == "secret=="
 
@@ -83,7 +83,7 @@ def test_fetch_retries_then_succeeds(monkeypatch):
 def test_fetch_failure_never_contains_key_and_quota_is_not_retried(monkeypatch):
     monkeypatch.setenv(client.KEY_ENV, "SECRETKEY")
 
-    def boom(url, params, timeout):
+    def boom(url, params, timeout, **_):
         raise OSError(f"{url}?serviceKey={params['serviceKey']}")
 
     with pytest.raises(client.DataGoKrError) as caught:
@@ -625,3 +625,191 @@ def test_hidden_then_released_when_body_grows(db):
     active = [d for d in db["case"].docs if d["metadata"]["is_active"]]
     assert active and all(d["metadata"]["public_hidden"] is False and "is_searchable" not in d["metadata"]
                           and "body_missing" not in d["metadata"] for d in active)
+
+
+# ── 이어받기·시간 배분(work#82 2차) ──
+
+def ticking(step=400):
+    """쪽 하나를 받을 때마다 step 초가 흐르는 가짜 시계와 받은 쪽 기록."""
+    tick, fetched = [0], []
+
+    def wrap(inner):
+        def fetch(dataset, page, rows):
+            fetched.append(page)
+            tick[0] += step
+            return inner(dataset, page, rows)
+        return fetch
+    return (lambda: tick[0]), fetched, wrap
+
+
+def allow_pages(n, step=400):
+    return client.PAGE_WORST_SECONDS + step * (n - 1)
+
+
+def mark_loaded(db, name, total, **meta):
+    db[name].insert_one({"doc_id": "seed", "metadata": {"source_total": total, **meta}})
+
+
+def test_review_resume_finishes_37_style_cycle_over_two_runs(db, config, monkeypatch):
+    monkeypatch.setattr(client, "PAGE_ROWS", 2)
+    items = tuple(review(f"2017000600{n}") for n in range(1, 6))  # 3쪽
+    mark_loaded(db, "comwel_review_decision", 3)
+    clock, fetched, wrap = ticking()
+    fetch = wrap(pages(*items))
+    first = sync.sync_simple(db, "review", config, apply=True, fetch=fetch, clock=clock,
+                             deadline=allow_pages(2), resume=True)
+    assert fetched == [1, 2] and first["paused"] and not first["failed"] and not first["complete"]
+    assert state.load(db, "review")["cursor_page"] == 3 and state.load(db, "review")["cycle_started_at"]
+    assert store.previous_total(db["comwel_review_decision"]) == 3  # 한 바퀴가 끝나기 전엔 기준을 안 바꾼다
+    fetched.clear()
+    second = sync.sync_simple(db, "review", config, apply=True, fetch=fetch, clock=lambda: 0,
+                              deadline=1e12, resume=True)
+    assert fetched == [3] and second["complete"] and not second["failed"]
+    assert store.previous_total(db["comwel_review_decision"]) == 5
+    assert state.load(db, "review") == {"cursor_page": 1, "cycle_started_at": None, "cycle_seen": []}
+    assert len([d for d in db["comwel_review_decision"].docs if d["doc_id"] != "seed"]) >= 5
+
+
+def test_review_page_with_deferred_save_keeps_cursor(db, config, monkeypatch):
+    monkeypatch.setattr(client, "PAGE_ROWS", 2)
+    items = tuple(review(f"2017000600{n}") for n in range(1, 5))
+    mark_loaded(db, "comwel_review_decision", 3)
+    result = sync.sync_simple(db, "review", config, apply=True, limit=1, fetch=pages(*items), resume=True)
+    assert result["deferred"] and not result["complete"]
+    assert state.load(db, "review")["cursor_page"] == 1
+
+
+def gid(number, court="서울고등법원"):
+    return records.ruling_doc_id(records.court_base(court), records.primary_number(records.case_numbers(number)))
+
+
+def test_rulings_missing_mark_only_after_cycle_started_at_page_one_completes(db, config, monkeypatch):
+    monkeypatch.setattr(client, "PAGE_ROWS", 2)
+    keep = [ruling(f"2018누{n}", body=LONG + str(n)) for n in (1, 2, 3)]
+    ghost = ruling("2018누9999", body=LONG + "ghost")
+    rulings(db, config, *keep, ghost, apply=True)
+    db["case"].update_many({}, {"$set": {"metadata.source_total": 3}})
+    clock, fetched, wrap = ticking()
+    fetch = wrap(pages(*keep))
+    first = sync.sync_rulings(db, config, apply=True, fetch=fetch, clock=clock, deadline=allow_pages(1),
+                              rejected=no_rejected, resume=True)
+    assert fetched == [1] and first["paused"] and not first["complete"]
+    assert state.load(db, "rulings")["cursor_page"] == 2 and len(state.load(db, "rulings")["cycle_seen"]) == 2
+    assert not any("missing_since" in d["metadata"] for d in db["case"].docs)
+    second = sync.sync_rulings(db, config, apply=True, fetch=fetch, clock=lambda: 0, deadline=1e12,
+                               rejected=no_rejected, resume=True)
+    assert fetched == [1, 2] and second["complete"]
+    assert {d["doc_id"] for d in db["case"].docs if "missing_since" in d["metadata"]} == {gid("2018누9999")}
+    assert state.load(db, "rulings")["cursor_page"] == 1 and store.previous_total(db["case"], {
+        "metadata.source_id": store.SOURCE_ID["rulings"]}) == 3
+
+
+def test_rulings_without_processing_time_keeps_cursor(db, config, monkeypatch):
+    monkeypatch.setattr(client, "PAGE_ROWS", 2)
+    mark_loaded(db, "case", 3, source_id=store.SOURCE_ID["rulings"])
+    db["case"].docs[0]["metadata"]["source_id"] = store.SOURCE_ID["rulings"]
+    clock, fetched, wrap = ticking(step=client.PAGE_WORST_SECONDS)
+    result = sync.sync_rulings(db, config, apply=True, fetch=wrap(pages(ruling(), ruling("2018누2"), ruling("2018누3"))),
+                               clock=clock, deadline=allow_pages(1, client.PAGE_WORST_SECONDS) + 1,
+                               rejected=no_rejected, resume=True)
+    assert result["paused"] and not result["failed"] and not result["saved"]
+    assert state.load(db, "rulings")["cursor_page"] == 1
+
+
+def test_rulings_dedupe_is_scoped_to_one_batch_of_pages(db, config, monkeypatch):
+    monkeypatch.setattr(client, "PAGE_ROWS", 1)
+    first, second = ruling("2018누1"), ruling("2019누2", court="서울행정법원")  # 본문이 같은 두 사건
+    mark_loaded(db, "case", 2, source_id=store.SOURCE_ID["rulings"])
+    db["case"].docs[0]["metadata"]["source_id"] = store.SOURCE_ID["rulings"]
+    clock, fetched, wrap = ticking()
+    fetch = wrap(pages(first, second))
+    sync.sync_rulings(db, config, apply=True, fetch=fetch, clock=clock, deadline=allow_pages(1),
+                      rejected=no_rejected, resume=True)
+    sync.sync_rulings(db, config, apply=True, fetch=fetch, clock=lambda: 0, deadline=1e12,
+                      rejected=no_rejected, resume=True)
+    stored = {d["doc_id"] for d in db["case"].docs if d["doc_id"] != "seed"}
+    assert {gid("2018누1"), gid("2019누2", "서울행정법원")} <= stored  # 날을 넘으면 같은 본문도 각자 저장된다(삭제·덮어쓰기 없음)
+    one_batch = FakeDB()
+    with patch("scripts.core.database.mongo_client.get_mongo_db", lambda: one_batch):
+        together = rulings(one_batch, config, first, second, apply=True)
+    assert together["skipped"]["dup_body"] == 1  # 한 묶음 안에서는 하나만
+
+
+def test_rotation_changes_with_date_and_shares_split_between_datasets(db, config):
+    from datetime import datetime
+    order = ["review", "rulings", "disease"]
+    assert daily.rotated(order, datetime(2026, 12, 20)) != daily.rotated(order, datetime(2026, 12, 21))
+    assert sorted(daily.rotated(order, datetime(2026, 12, 22))) == sorted(order)
+    for name, meta in (("comwel_review_decision", {}), ("comwel_disease_verdict", {}),
+                       ("case", {"source_id": store.SOURCE_ID["rulings"]})):
+        mark_loaded(db, name, 1, **meta)
+    shares = []
+
+    def fake_run_dataset(db_, dataset, config_, deadline, **kw):
+        shares.append((dataset, deadline - daily.time.monotonic()))
+        return {"status": "unchanged"}
+
+    with patch.object(daily, "run_dataset", fake_run_dataset), patch.object(state, "now", lambda: datetime(2026, 12, 20)):
+        daily.run(db, config_with(3000))
+        assert [d for d, _ in shares] == daily.rotated(order, datetime(2026, 12, 20))
+        first, second, third = (share for _, share in shares)  # 3000 초를 셋이 나누고, 안 쓴 몫은 다음 자료로 넘어간다
+        assert 990 < first < 1010 and 1490 < second < 1510 and 2990 < third < 3010
+        shares.clear()
+        daily.run(db, config_with(900))  # 몫(300초)이 한 쪽 받기보다 작으면 첫 자료가 다 쓴다
+        assert shares[0][1] > 800
+
+
+def test_stall_alarm_after_three_days_only(db, config):
+    from datetime import datetime
+    mark_loaded(db, "comwel_review_decision", 1)
+    config = config_with(900)
+    from dataclasses import replace
+    config = replace(config, rulings=False, disease=False)
+    now = datetime(2026, 12, 20, tzinfo=state.KST)
+    with patch.object(daily, "run_dataset", lambda *a, **k: {"status": "unchanged"}), patch.object(state, "now", lambda: now):
+        db[state.COLLECTION].insert_one({"dataset": "review", "cursor_page": 4, "cycle_started_at": "2026-12-18T00:00:00+09:00"})
+        assert daily.run(db, config)["warnings"] == 0
+        db[state.COLLECTION].docs.clear()
+        db[state.COLLECTION].insert_one({"dataset": "review", "cursor_page": 4, "cycle_started_at": "2026-12-16T23:00:00+09:00"})
+        out = daily.run(db, config)
+    assert out["warnings"] == 1 and out["datasets"]["review"]["stalled"] and not out["failed"]
+    from scripts.notify.daily_summary import datagokr_line
+    text, warn = datagokr_line(out)
+    assert warn and "3일" in text
+
+
+def test_fetch_page_cuts_a_slow_response_by_wall_clock_and_retries(monkeypatch):
+    monkeypatch.setenv(client.KEY_ENV, "KEY")
+    now = [0.0]
+
+    class Slow:
+        status_code = 200
+
+        def iter_content(self, size):
+            for _ in range(3):
+                now[0] += client.REQUEST_WALL_SECONDS  # 소켓 읽기는 매번 성공하지만 전체가 오래 걸린다
+                yield b"x"
+
+        def close(self):
+            pass
+
+    replies = [Slow(), Response(xml([{"accnum": "1"}]))]
+    total, _ = client.fetch_page("review", 1, get=lambda url, params, timeout, **_: replies.pop(0),
+                                 sleep=lambda s: None, clock=lambda: now[0])
+    assert total == 1 and not replies
+
+
+def test_fetch_page_gives_up_when_every_attempt_is_too_slow(monkeypatch):
+    monkeypatch.setenv(client.KEY_ENV, "KEY")
+    now = [0.0]
+
+    class Slow:
+        status_code = 200
+
+        def iter_content(self, size):
+            now[0] += client.REQUEST_WALL_SECONDS + 1
+            yield b"x"
+            yield b"y"
+
+    with pytest.raises(client.DataGoKrError):
+        client.fetch_page("review", 1, get=lambda *a, **k: Slow(), sleep=lambda s: None, clock=lambda: now[0])

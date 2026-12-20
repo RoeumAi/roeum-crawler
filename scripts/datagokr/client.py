@@ -20,6 +20,10 @@ SERVICES = {
     "review": ("simsaPstateInfoService", "getSimsaResultNaeyongPstate"),
 }
 PAGE_ROWS = 1000
+REQUEST_TIMEOUT = 180
+FETCH_ATTEMPTS = 3
+# 쪽 하나를 받는 최악 시간: 시도마다 timeout 을 다 쓰고 시도 사이 5·10초를 쉰다.
+PAGE_WORST_SECONDS = REQUEST_TIMEOUT * FETCH_ATTEMPTS + 5 + 10
 DAILY_LIMIT_CODE = "22"  # 일일 호출 한도 초과 — 다시 불러도 같다
 
 
@@ -56,7 +60,7 @@ def parse_response(body: bytes) -> tuple[int, list[dict]]:
 
 
 def fetch_page(dataset: str, page: int, rows: int = PAGE_ROWS, *, get=None, sleep=time.sleep,
-               attempts: int = 3) -> tuple[int, list[dict]]:
+               attempts: int = FETCH_ATTEMPTS) -> tuple[int, list[dict]]:
     key = service_key()
     if not key:
         raise DataGoKrError(f"{KEY_ENV} 없음")
@@ -65,7 +69,7 @@ def fetch_page(dataset: str, page: int, rows: int = PAGE_ROWS, *, get=None, slee
     for attempt in range(1, attempts + 1):
         try:
             response = get(f"{BASE_URL}/{service}/{operation}",
-                           params={"serviceKey": key, "pageNo": page, "numOfRows": rows}, timeout=180)
+                           params={"serviceKey": key, "pageNo": page, "numOfRows": rows}, timeout=REQUEST_TIMEOUT)
             if response.status_code != 200:
                 # 게이트웨이는 한도 초과를 200 이 아닌 상태로 주기도 한다. 본문 코드를 먼저 본다.
                 if b"<returnReasonCode>22<" in response.content:

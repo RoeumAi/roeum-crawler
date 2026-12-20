@@ -149,9 +149,9 @@ RELATION_JSON="$RESULT_DIR/relation.json"
 # 산재 3종 증분(data.go.kr). 남은 실행 시간 안에서만 돌고, 실패해도 종료코드를 바꾸지 않는다.
 DATAGOKR_JSON="$RESULT_DIR/datagokr.json"
 DATAGOKR_LEFT=$(retry_seconds_left 0)
-if [ -n "$TIMEOUT_BIN" ] && [ "$DATAGOKR_LEFT" -ge 300 ]; then
+if [ -n "$TIMEOUT_BIN" ] && [ "$DATAGOKR_LEFT" -ge 600 ]; then
     [ "$DATAGOKR_LEFT" -gt 1200 ] && DATAGOKR_LEFT=1200
-    "$TIMEOUT_BIN" --kill-after=30s "$DATAGOKR_LEFT" "$PYTHON" -u -m scripts.datagokr.daily --out "$DATAGOKR_JSON" 2>&1 | log || true
+    "$TIMEOUT_BIN" --kill-after=30s "$DATAGOKR_LEFT" "$PYTHON" -u -m scripts.datagokr.daily --out "$DATAGOKR_JSON" --budget "$DATAGOKR_LEFT" 2>&1 | log || true
 else
     echo "산재 자료 증분: 남은 실행 시간이 부족해 건너뜀" | log
 fi

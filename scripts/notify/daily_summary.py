@@ -228,8 +228,10 @@ def datagokr_line(datagokr: dict | None) -> tuple[str | None, bool]:
     parts = []
     for key, result in (datagokr.get("datasets") or {}).items():
         text = DATAGOKR_STATUS.get(result.get("status"))
-        if result.get("status") == "synced":
+        if result.get("status") in ("synced", "paused"):
             text = f"저장 {_n(result, 'saved'):,}"
+            if result.get("paused") or result.get("status") == "paused":
+                text += "·시간 부족, 다음 실행에서 이어서"
             if _n(result, "deferred"):
                 text += f"·다음 실행 {_n(result, 'deferred'):,}"
             if _n(result, "failed"):

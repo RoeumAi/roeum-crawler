@@ -353,6 +353,51 @@ def test_daily_failure_is_reported_and_others_continue(db, config):
     assert result["datasets"]["disease"]["status"] == "unchanged"
 
 
+def test_pages_stop_before_fetch_when_time_is_short_and_not_a_failure(db, config):
+    sync.sync_simple(db, "review", config, apply=True, fetch=pages(review()))
+    calls = []
+
+    def fetch(dataset, page, rows):
+        calls.append(page)
+        return 1, [review()]
+
+    result = sync.sync_simple(db, "review", config, apply=True, fetch=fetch, deadline=client.PAGE_WORST_SECONDS - 1,
+                              clock=lambda: 0)
+    assert not calls and result["paused"] and not result["failed"] and not result["complete"]
+    assert store.previous_total(db["comwel_review_decision"]) == 1  # 기준(source_total)은 그대로
+
+
+def test_rulings_paused_before_first_page_returns_early(db, config):
+    result = rulings(db, config, ruling(), apply=True, deadline=1, clock=lambda: 0)
+    assert result["paused"] and not result["failed"] and not db["case"].docs
+
+
+def test_daily_run_with_short_budget_pauses_without_failure(db, config):
+    for name in ("comwel_review_decision", "comwel_disease_verdict"):
+        db[name].insert_one({"doc_id": "1", "metadata": {"source_total": 1}})
+    result = daily.run(db, config, fetch=lambda *a: pytest.fail("받음"), budget=60)
+    assert result["failed"] == 0 and not result["failed_targets"]
+    assert result["datasets"]["review"]["status"] == "paused"
+
+
+def test_effective_budget():
+    assert daily.effective_budget(config_with(900), 400) == 370
+    assert daily.effective_budget(config_with(900), 5000) == 900
+    assert daily.effective_budget(config_with(900), None) == 900
+    assert daily.effective_budget(config_with(900), 10) == 0
+
+
+def config_with(seconds):
+    from dataclasses import replace
+    return replace(load_datagokr_config(), daily_time_budget_seconds=seconds)
+
+
+def test_daily_summary_shows_paused_reason():
+    from scripts.notify.daily_summary import datagokr_line
+    text, warn = datagokr_line({"failed": 0, "datasets": {"rulings": {"status": "synced", "saved": 2, "paused": True}}})
+    assert "시간 부족" in text and not warn
+
+
 # ── 법제처 경로 ──
 
 def test_moleg_lists_only_missing_and_preview_does_not_scrape(db, config):

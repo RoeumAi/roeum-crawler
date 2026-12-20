@@ -117,6 +117,8 @@ class FakeCollection:
                 if value not in current:
                     current.append(value)
             _set(doc, key, current)
+        for key, amount in update.get("$inc", {}).items():
+            _set(doc, key, (_get(doc, key) or 0) + amount)
         for key in update.get("$unset", {}):
             _unset(doc, key)
         if inserting:

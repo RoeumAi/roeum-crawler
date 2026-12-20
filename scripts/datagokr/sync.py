@@ -124,12 +124,14 @@ def sync_simple(db, dataset: str, config, *, apply: bool = False, limit=None, de
     cursor = state.load(db, dataset) if resume else None
     start = cursor["cursor_page"] if resume else 1
     cycle_done = None
+    seen = set()
     for items in _pages(dataset, result, store.previous_total(collection), fetch, client.PAGE_ROWS,
                         deadline, clock, start_page=start, margin=margin):
         if resume and apply and start == 1:
-            state.begin_cycle(db, dataset, cursor)
+            state.begin_cycle(db, dataset, cursor, result["total"])
         before = (result["failed"], result["deferred"])
-        seen = set()
+        if resume:
+            seen = set()  # 같은 원본 안 중복 정리는 이어받기에서만 받은 쪽 안으로 한정한다
         for item in items:
             number = records.clean_case_number(item.get("accnum", ""))
             if not number:
@@ -157,13 +159,31 @@ def sync_simple(db, dataset: str, config, *, apply: bool = False, limit=None, de
             if result["reached_end"]:
                 cycle_done = True
             elif apply:
-                state.advance(db, dataset, result["last_page"] + 1)
-    if resume and cycle_done is None and not result.get("paused") and not result.get("reached_end"):
-        _short_end(result)  # 빈 쪽이 와서 멈춤
+                state.advance(db, dataset, result["last_page"] + 1, received=len(items))
+    if resume and cycle_done is None and not result.get("paused"):
+        if result.get("reached_end") and not result["failed"] and not result["deferred"]:
+            cycle_done = True  # 커서 쪽이 새 마지막 쪽 뒤라 빈 쪽이 왔다
+        elif not result.get("reached_end"):
+            _short_end(result)  # 빈 쪽이 와서 멈춤
+    if resume and cycle_done and not _cycle_verified(db, dataset, cursor, result, apply):
+        cycle_done = False
     _finish(collection, {}, result, apply, bool(cycle_done) if resume else None)
     if resume and apply and result["complete"] and not result["failed"] and not result["deferred"]:
         state.reset(db, dataset)
     return result
+
+
+def _cycle_verified(db, dataset: str, cursor: dict, result: dict, apply: bool) -> bool:
+    """한 바퀴에서 받은 행 수 누계가 끝 totalCount 와 같아야 완료다. 다르면 처음부터 다시 한다."""
+    received = cursor["cycle_received"] + result["received"]
+    if received == result["total"]:
+        return True
+    result["cycle_mismatch"] = True
+    logger.warning("%s: 한 바퀴에서 받은 행 %d ≠ totalCount %d — 완료로 보지 않고 처음부터 다시 받습니다",
+                   dataset, received, result["total"])
+    if apply:
+        state.reset(db, dataset)
+    return False
 
 def existing_case_keys(db) -> tuple[dict, dict]:
     """(data.go.kr 가 넣지 않은 `case` 의 {(법원, 번호): doc_id}, {번호: 법원 집합}). 꺼진 행도 '있음'으로 본다.
@@ -300,7 +320,7 @@ def sync_rulings(db, config, *, apply: bool = False, limit=None, deadline=None,
         logger.info("rulings: 받은 뒤 처리 시간이 모자라 이 묶음은 다음 실행으로 미룸")
         return result
     if resume and apply and start == 1:
-        state.begin_cycle(db, "rulings", cursor)
+        state.begin_cycle(db, "rulings", cursor, result["total"])
     keys, courts = existing_case_keys(db)
     existing = store.existing_hashes(collection, ours)
     writer = _Writer("rulings", result, apply, limit, deadline, save, clock)
@@ -362,15 +382,21 @@ def sync_rulings(db, config, *, apply: bool = False, limit=None, deadline=None,
     if clean and not result.get("reached_end") and not result.get("paused"):
         _short_end(result)  # 빈 쪽이 와서 멈춤
     elif clean and apply and not done:
-        state.advance(db, "rulings", result["last_page"] + 1, seen)  # 묶음을 깨끗이 저장했다
+        state.advance(db, "rulings", result["last_page"] + 1, seen, received=result["received"])  # 묶음을 깨끗이 저장했다
         if state.seen_too_large(cursor["cycle_seen"] + list(seen)):
             result["seen_large"] = True
+    if done and not _cycle_verified(db, "rulings", cursor, result, apply):
+        done = False
     _finish(collection, ours, result, apply, done)
     if apply and result["complete"]:
         all_seen = set(cursor["cycle_seen"]) | seen
         if state.seen_too_large(all_seen):
             result["seen_large"] = True
-        _mark_missing(collection, existing, all_seen)
+        if cursor.get("cycle_total") == result["total"]:
+            _mark_missing(collection, existing, all_seen)
+        else:
+            logger.info("rulings: 바퀴 중 totalCount 가 %s → %s 로 바뀌어 이번 바퀴는 사라짐 표시를 하지 않음(다음 바퀴에서 판정)",
+                        cursor.get("cycle_total"), result["total"])
         state.reset(db, "rulings")
     return result
 

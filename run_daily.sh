@@ -149,7 +149,10 @@ RELATION_JSON="$RESULT_DIR/relation.json"
 # 산재 3종 증분(data.go.kr). 남은 실행 시간 안에서만 돌고, 실패해도 종료코드를 바꾸지 않는다.
 DATAGOKR_JSON="$RESULT_DIR/datagokr.json"
 DATAGOKR_LEFT=$(retry_seconds_left 0)
-if [ -n "$TIMEOUT_BIN" ] && [ "$DATAGOKR_LEFT" -ge 600 ]; then
+# 최소 남은 시간은 파이썬 상수(쪽 최악 시간 + 처리·마무리 여유)가 단일 출처다. 못 읽으면 단계를 건너뛴다.
+DATAGOKR_MIN=$("$PYTHON" -m scripts.datagokr.daily --min-seconds 2>/dev/null | tail -n 1)
+case "$DATAGOKR_MIN" in ''|*[!0-9]*) DATAGOKR_MIN=999999 ;; esac
+if [ -n "$TIMEOUT_BIN" ] && [ "$DATAGOKR_LEFT" -ge "$DATAGOKR_MIN" ]; then
     [ "$DATAGOKR_LEFT" -gt 1200 ] && DATAGOKR_LEFT=1200
     "$TIMEOUT_BIN" --kill-after=30s "$DATAGOKR_LEFT" "$PYTHON" -u -m scripts.datagokr.daily --out "$DATAGOKR_JSON" --budget "$DATAGOKR_LEFT" 2>&1 | log || true
 else

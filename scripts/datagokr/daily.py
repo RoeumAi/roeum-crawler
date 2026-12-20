@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 FINISH_MARGIN_SECONDS = 30  # 정리·결과 쓰기 몫
 MIN_SLICE_SECONDS = client.PAGE_WORST_SECONDS + sync.PROCESS_MARGIN_SECONDS  # 이보다 적은 몫은 쓸모가 없다
+MIN_STAGE_SECONDS = MIN_SLICE_SECONDS + FINISH_MARGIN_SECONDS  # run_daily.sh 가 이 단계를 시작하는 최소 남은 시간
 DATASETS = ("review", "rulings", "disease")
 CRASHED = {"saved": 0, "failed": 1, "warnings": 0, "failed_targets": ["datagokr:run"], "datasets": {}}
 
@@ -28,7 +29,7 @@ def run_dataset(db, dataset: str, config, deadline: float, *, fetch=client.fetch
     previous = store.previous_total(collection, query)
     if not previous:
         return {"status": "not_loaded"}
-    if sync.time_short(deadline, time.monotonic):
+    if sync.time_short(deadline - sync.PROCESS_MARGIN_SECONDS, time.monotonic):  # 받아도 처리할 시간이 없으면 부르지 않는다
         return {"status": "paused", "paused": True}
     options = dict(apply=True, limit=config.daily_max_new, deadline=deadline, fetch=fetch, save=save,
                    resume=True, margin=sync.PROCESS_MARGIN_SECONDS)
@@ -36,7 +37,7 @@ def run_dataset(db, dataset: str, config, deadline: float, *, fetch=client.fetch
         return {"status": "synced", **sync.sync_rulings(db, config, **options)}
     total, _ = fetch(dataset, 1, 1)
     sync.check_total(total, previous)
-    if total == previous and state.load(db, dataset)["cursor_page"] <= 1:  # 이어받는 바퀴가 있으면 계속
+    if total == previous and not state.load(db, dataset)["cycle_started_at"]:  # 바퀴가 시작됐으면(1쪽 저장 실패 포함) 이어받는다
         return {"status": "unchanged", "total": total}
     return {"status": "synced", **sync.sync_simple(db, dataset, config, **options)}
 
@@ -93,7 +94,7 @@ def run(db, config, *, fetch=client.fetch_page, save=store.save_document, budget
                 logger.warning("%s: 한 바퀴가 %d일 넘게 끝나지 않음", dataset, state.STALL_DAYS)
         except Exception as exc:  # noqa: BLE001
             logger.warning("%s 상태 확인 실패: %s", dataset, type(exc).__name__)
-        out["warnings"] += bool(result.get("stalled")) + bool(result.get("seen_large"))
+        out["warnings"] += bool(result.get("stalled")) + bool(result.get("seen_large")) + bool(result.get("cycle_mismatch"))
     return out
 
 def _write(path: str, result: dict) -> None:
@@ -105,8 +106,12 @@ def _write(path: str, result: dict) -> None:
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", default="")
+    parser.add_argument("--min-seconds", action="store_true", help="이 단계를 시작하는 최소 남은 시간(초)만 출력")
     parser.add_argument("--budget", type=int, default=None, help="이 단계에 남은 초(run_daily.sh 가 넘김)")
     args = parser.parse_args(argv)
+    if args.min_seconds:
+        print(MIN_STAGE_SECONDS)
+        return
     load_dotenv()
     config = load_datagokr_config()
     if not config.enabled or not client.service_key():

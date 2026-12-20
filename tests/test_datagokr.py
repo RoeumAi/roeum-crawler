@@ -348,7 +348,7 @@ def test_daily_failure_is_reported_and_others_continue(db, config):
             raise client.DataGoKrError("HTTP 500")
         return 1, []
 
-    result = daily.run(db, config, fetch=fetch)
+    result = daily.run(db, config_with(6000), fetch=fetch)
     assert result["failed_targets"] == ["datagokr:review"]
     assert result["datasets"]["disease"]["status"] == "unchanged"
 
@@ -666,7 +666,8 @@ def test_review_resume_finishes_37_style_cycle_over_two_runs(db, config, monkeyp
                               deadline=1e12, resume=True)
     assert fetched == [3] and second["complete"] and not second["failed"]
     assert store.previous_total(db["comwel_review_decision"]) == 5
-    assert state.load(db, "review") == {"cursor_page": 1, "cycle_started_at": None, "cycle_seen": []}
+    assert state.load(db, "review") == {"cursor_page": 1, "cycle_started_at": None, "cycle_seen": [],
+                                        "cycle_total": None, "cycle_received": 0}
     assert len([d for d in db["comwel_review_decision"].docs if d["doc_id"] != "seed"]) >= 5
 
 
@@ -778,38 +779,143 @@ def test_stall_alarm_after_three_days_only(db, config):
     assert warn and "3일" in text
 
 
-def test_fetch_page_cuts_a_slow_response_by_wall_clock_and_retries(monkeypatch):
+import threading
+import time as _time
+
+
+class Hanging:
+    """조각은 오지만 끝나지 않는 응답. close() 가 오면 읽기가 끝난다."""
+    status_code = 200
+
+    def __init__(self, tiny=False):
+        self.closed, self.release = False, threading.Event()
+
+    def iter_content(self, size):
+        while not self.release.is_set():
+            yield b"x"  # 조각이 아무리 작아도 전체 시간은 타이머가 끊는다
+            _time.sleep(0.01)
+
+    def close(self):
+        self.closed = True
+        self.release.set()
+
+
+def test_watchdog_closes_a_slow_response_regardless_of_chunk_size(monkeypatch):
     monkeypatch.setenv(client.KEY_ENV, "KEY")
-    now = [0.0]
-
-    class Slow:
-        status_code = 200
-
-        def iter_content(self, size):
-            for _ in range(3):
-                now[0] += client.REQUEST_WALL_SECONDS  # 소켓 읽기는 매번 성공하지만 전체가 오래 걸린다
-                yield b"x"
-
-        def close(self):
-            pass
-
-    replies = [Slow(), Response(xml([{"accnum": "1"}]))]
-    total, _ = client.fetch_page("review", 1, get=lambda url, params, timeout, **_: replies.pop(0),
-                                 sleep=lambda s: None, clock=lambda: now[0])
-    assert total == 1 and not replies
+    slow = Hanging()
+    replies = [slow, Response(xml([{"accnum": "1"}]))]
+    total, _ = client.fetch_page("review", 1, get=lambda *a, **k: replies.pop(0), sleep=lambda s: None, wall=0.1)
+    assert slow.closed and total == 1 and not replies
 
 
-def test_fetch_page_gives_up_when_every_attempt_is_too_slow(monkeypatch):
+def test_watchdog_gives_up_when_every_attempt_is_too_slow(monkeypatch):
     monkeypatch.setenv(client.KEY_ENV, "KEY")
-    now = [0.0]
-
-    class Slow:
-        status_code = 200
-
-        def iter_content(self, size):
-            now[0] += client.REQUEST_WALL_SECONDS + 1
-            yield b"x"
-            yield b"y"
-
     with pytest.raises(client.DataGoKrError):
-        client.fetch_page("review", 1, get=lambda *a, **k: Slow(), sleep=lambda s: None, clock=lambda: now[0])
+        client.fetch_page("review", 1, get=lambda *a, **k: Hanging(), sleep=lambda s: None, wall=0.05)
+
+
+def test_page_worst_covers_connect_headers_wall_and_final_read():
+    assert client.ATTEMPT_WORST_SECONDS >= (client.CONNECT_TIMEOUT + client.READ_TIMEOUT
+                                            + client.REQUEST_WALL_SECONDS)
+    assert client.PAGE_WORST_SECONDS >= client.ATTEMPT_WORST_SECONDS * client.FETCH_ATTEMPTS
+
+
+# ── 이어받기 보강(work#82 3차) ──
+
+def test_1_cycle_started_after_page_one_save_failure_resumes_even_if_total_same(db, config, monkeypatch):
+    mark_loaded(db, "comwel_review_decision", 2)
+    db[state.COLLECTION].insert_one({"dataset": "review", "cursor_page": 1, "cycle_started_at": "2026-12-19T00:00:00+09:00"})
+    called = []
+
+    def fake_sync(db_, dataset, config_, **kw):
+        called.append(dataset)
+        return {"saved": 0, "failed": 0}
+
+    with patch.object(sync, "sync_simple", fake_sync):
+        result = daily.run_dataset(db, "review", config, time_deadline(), fetch=pages(review(), review("20170006002")))
+    assert called == ["review"] and result["status"] == "synced"
+    db[state.COLLECTION].docs.clear()
+    with patch.object(sync, "sync_simple", fake_sync):
+        assert daily.run_dataset(db, "review", config, time_deadline(),
+                                 fetch=pages(review(), review("20170006002")))["status"] == "unchanged"
+
+
+def time_deadline():
+    return daily.time.monotonic() + 100000
+
+
+def test_2_empty_last_page_with_reached_end_completes_cycle(db, config, monkeypatch):
+    monkeypatch.setattr(client, "PAGE_ROWS", 2)
+    items = tuple(review(f"2017000600{n}") for n in range(1, 5))  # 정확히 2쪽
+    mark_loaded(db, "comwel_review_decision", 4)
+    db[state.COLLECTION].insert_one({"dataset": "review", "cursor_page": 3, "cycle_started_at": "2026-12-19T00:00:00+09:00",
+                                     "cycle_total": 4, "cycle_received": 4, "cycle_seen": []})
+    result = sync.sync_simple(db, "review", config, apply=True, fetch=pages(*items), resume=True)
+    assert result["complete"] and not result["failed"]
+    assert state.load(db, "review")["cursor_page"] == 1 and state.load(db, "review")["cycle_started_at"] is None
+
+
+def test_3_seen_cleared_per_page_only_when_resuming(db, config, monkeypatch):
+    monkeypatch.setattr(client, "PAGE_ROWS", 1)
+    same = (review("20170006001"), review("20170006001"))  # 쪽을 넘는 같은 열쇠
+    mark_loaded(db, "comwel_review_decision", 2)
+    full = sync.sync_simple(db, "review", config, apply=False, fetch=pages(*same))
+    assert full["skipped"]["dup_key"] == 1  # 수동 전체 적재: 실행 전체에서 정리
+    part = sync.sync_simple(db, "review", config, apply=False, fetch=pages(*same), resume=True)
+    assert part["skipped"]["dup_key"] == 0
+
+
+def test_4_min_stage_seconds_comes_from_constants(capsys):
+    assert daily.MIN_STAGE_SECONDS == (client.PAGE_WORST_SECONDS + sync.PROCESS_MARGIN_SECONDS
+                                       + daily.FINISH_MARGIN_SECONDS)
+    daily.main(["--min-seconds"])
+    assert capsys.readouterr().out.strip() == str(daily.MIN_STAGE_SECONDS)
+    script = open("run_daily.sh", encoding="utf-8").read()
+    assert "-ge 600" not in script and "--min-seconds" in script
+
+
+def test_5_no_total_probe_without_time_to_process(db, config):
+    mark_loaded(db, "comwel_review_decision", 2)
+    calls = []
+    now = daily.time.monotonic()
+    result = daily.run_dataset(db, "review", config, now + client.PAGE_WORST_SECONDS + 1,
+                               fetch=lambda *a: calls.append(a) or (2, []))
+    assert result["paused"] and not calls  # 받을 시간은 있어도 처리 여유(120초)가 없다
+
+
+def test_7_missing_not_marked_when_total_changed_during_cycle(db, config, monkeypatch):
+    monkeypatch.setattr(client, "PAGE_ROWS", 2)
+    keep = [ruling(f"2018누{n}", body=LONG + str(n)) for n in (1, 2, 3)]
+    ghost = ruling("2018누9999", body=LONG + "ghost")
+    rulings(db, config, *keep, ghost, apply=True)
+    db["case"].update_many({}, {"$set": {"metadata.source_total": 3}})
+    clock, fetched, wrap = ticking()
+    fetch = wrap(pages(*keep))
+    sync.sync_rulings(db, config, apply=True, fetch=fetch, clock=clock, deadline=allow_pages(1),
+                      rejected=no_rejected, resume=True)
+    assert state.load(db, "rulings")["cycle_total"] == 3
+    # 바퀴 도중 원본 목록이 늘었다(끝 totalCount 4, 쪽 안 받은 행 합이 맞아야 완료)
+    grown = keep + [ruling("2018누4", body=LONG + "4")]
+    state_row = db[state.COLLECTION].docs[0]
+    state_row["cycle_received"] = 2
+    second = sync.sync_rulings(db, config, apply=True, fetch=pages(*grown), clock=lambda: 0, deadline=1e12,
+                               rejected=no_rejected, resume=True)
+    assert second["complete"] and second["total"] == 4  # 받은 행 합은 맞지만 시작 때 totalCount(3)와 달라
+    assert not any("missing_since" in d["metadata"] for d in db["case"].docs)
+
+
+def test_8_received_total_mismatch_restarts_cycle_without_source_total_or_missing(db, config, monkeypatch):
+    monkeypatch.setattr(client, "PAGE_ROWS", 2)
+    items = tuple(review(f"2017000600{n}") for n in range(1, 5))
+    mark_loaded(db, "comwel_review_decision", 3)
+    db[state.COLLECTION].insert_one({"dataset": "review", "cursor_page": 2, "cycle_started_at": "2026-12-19T00:00:00+09:00",
+                                     "cycle_total": 4, "cycle_received": 1, "cycle_seen": []})  # 앞 쪽 받은 행이 모자란 상태
+    result = sync.sync_simple(db, "review", config, apply=True, fetch=pages(*items), resume=True)
+    assert result["cycle_mismatch"] and not result["complete"]
+    assert store.previous_total(db["comwel_review_decision"]) == 3  # source_total 안 바꿈
+    assert state.load(db, "review")["cursor_page"] == 1 and state.load(db, "review")["cycle_started_at"] is None
+    config_ = config_with(900)
+    from dataclasses import replace
+    config_ = replace(config_, rulings=False, disease=False)
+    with patch.object(daily, "run_dataset", lambda *a, **k: {"status": "synced", "cycle_mismatch": True}):
+        assert daily.run(db, config_)["warnings"] == 1

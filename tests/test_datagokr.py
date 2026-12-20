@@ -604,6 +604,30 @@ def test_short_time_pauses_without_touching_source_total(db, config):
     assert store.previous_total(db["comwel_review_decision"]) == 3
 
 
+def test_rulings_compare_needs_reserve_after_last_page(db, config):
+    rulings(db, config, ruling(), apply=True)
+    clock = {"now": 0.0}
+
+    def fetch(dataset, page, rows):
+        clock["now"] = 1000 - sync.RULINGS_COMPARE_RESERVE_SECONDS + 1  # 쪽을 받고 나니 비교 몫이 모자람
+        return 1, (ruling(),)
+
+    paused = sync.sync_rulings(db, config, apply=True, deadline=1000, clock=lambda: clock["now"],
+                               fetch=fetch, rejected=no_rejected)
+    assert paused["paused"] and not paused["complete"] and not paused["saved"]
+    assert not any(d["metadata"].get("missing_since") for d in db["case"].docs)
+    # 쪽 받기 전에도 비교 몫을 더해 확인한다
+    clock["now"] = 1000 - client.PAGE_WORST_SECONDS - sync.RULINGS_COMPARE_RESERVE_SECONDS + 1
+    early = sync.sync_rulings(db, config, apply=True, deadline=1000, clock=lambda: clock["now"],
+                              fetch=lambda *a: pytest.fail("받음"), rejected=no_rejected)
+    assert early["paused"]
+    # 몫이 있으면 정상 완료
+    clock["now"] = 0.0
+    done = sync.sync_rulings(db, config, apply=True, deadline=1000, clock=lambda: 0.0,
+                             fetch=lambda *a: (1, (ruling(),)), rejected=no_rejected)
+    assert done["complete"] and not done.get("paused")
+
+
 def test_daily_budget_and_pause_status_and_warn(db, config):
     assert daily.effective_budget(config) == config.daily_time_budget_seconds
     assert daily.effective_budget(config, 100) == 70 and daily.effective_budget(config, 10) == 0

@@ -23,6 +23,12 @@ def clean_text(text: str) -> str:
     return "\n".join(" ".join(line.split()) for line in unescape(text).splitlines()).strip()
 
 
+def clean_title(text: str) -> str:
+    """상세 화면 제목: 여러 번 감싼 엔티티(`&amp;#8231;`)까지 푼 뒤 공백을 정리한다. 본문은 clean_text 그대로(해시·임베딩을 바꾸지 않게)."""
+    from scripts.core.entities import decode_entities
+    return clean_text(decode_entities(text))
+
+
 def extract_table_value(soup: BeautifulSoup, label: str) -> str:
     """상세 표에서 라벨(th) 옆 칸(td)의 값을 읽는다."""
     th = soup.find("th", string=lambda s: s and s.strip() == label)

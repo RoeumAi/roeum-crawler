@@ -27,7 +27,7 @@ from scripts.core.annex_audit import (  # noqa: E402
 )
 from scripts.core.annex_box_table import HELD, RESTORED, TableRestore, restore_broken_table  # noqa: E402
 from scripts.core.annex_restore import apply_restore, restored_rows  # noqa: E402
-from scripts.core.lawgokr_annex import record_reference_text  # noqa: E402
+from scripts.core.lawgokr_annex import assess_record, record_reference_text  # noqa: E402
 from scripts.core.lawgokr_stable_id import fetch_record  # noqa: E402
 from scripts.core.run_report import start_run_report  # noqa: E402
 
@@ -42,6 +42,7 @@ class DocumentPlan:
     missing: list = field(default_factory=list)    # [(별표 번호, 파일 이름)]
     restores: list = field(default_factory=list)   # [(저장된 대표 행, TableRestore)]
     held: list = field(default_factory=list)       # [(별표 번호, 사유)]
+    warnings: list = field(default_factory=list)   # 응답 모양 경고(C)의 사유 코드. 번호 불일치·오류가 아니다
     record: Optional[dict] = None
     document: object = None
     error: str = ""
@@ -73,6 +74,11 @@ def plan_document(collection, kind, document, record: Optional[dict], only: str)
         plan.error = "상세 API 조회 실패"
         return plan
     plan.body = document_body(collection, kind, document.doc_id)
+    assessment = assess_record(kind.collection, record, body=plan.body)
+    if assessment.failures:  # 번호가 밀릴 수 있어 넣기·표 복원을 모두 하지 않는다(fix:annex-reextract 와 같은 규칙)
+        plan.error = "; ".join(assessment.failures)
+        return plan
+    plan.warnings = [finding.reason for finding in assessment.warnings]
     annexes = kind.annexes(record, plan.body)
     stored = document.annex_numbers
     if only in ("all", "missing"):
@@ -103,6 +109,8 @@ def describe(plan: DocumentPlan) -> list[str]:
     if plan.missing:
         lines.append(f"  + 넣을 별표 {len(plan.missing)}개: " +
                      ", ".join(f"{number}({name.rsplit('.', 1)[-1].lower()})" for number, name in plan.missing))
+    if plan.warnings:
+        lines.append(f"  ? 응답 모양 경고(다시 받아도 같음): {', '.join(plan.warnings)}")
     for row, result in plan.restores:
         old_blocks = row["metadata"].get("document_blocks") or []
         parts = len(restored_rows(row, result, plan.collection)) - 1
@@ -119,8 +127,8 @@ def run(db, collections: list, *, only: str = "all", doc_ids: Optional[set] = No
         interval: float = REQUEST_INTERVAL_SECONDS, out: Callable[[str], None] = print) -> dict:
     """계획을 출력하고, apply 면 반영한다. 건수를 돌려준다."""
     fetch = fetch or fetch_record
-    totals = {"documents": 0, "missing_documents": 0, "missing": 0, "restore": 0, "held": 0, "errors": 0,
-              "filled": 0, "restored": 0, "failed": 0}
+    totals = {"documents": 0, "missing_documents": 0, "missing": 0, "restore": 0, "held": 0, "errors": 0, "warnings": 0,
+              "filled": 0, "restored": 0, "failed": 0, "warnings": 0}
     backup_file = None
     for name in collections:
         kind = KINDS[name]
@@ -135,7 +143,11 @@ def run(db, collections: list, *, only: str = "all", doc_ids: Optional[set] = No
             if interval:
                 time.sleep(interval)
             plan = plan_document(collection, kind, document, record, only)
+            totals["warnings"] += len(plan.warnings)
             if plan.empty:
+                if plan.warnings:
+                    out(f"[{plan.collection}] {plan.doc_id} {plan.title}")
+                    out(f"  ? 응답 모양 경고(다시 받아도 같음): {', '.join(plan.warnings)}")
                 continue
             for line in describe(plan):
                 out(line)
@@ -210,10 +222,11 @@ def main(argv=None) -> int:
     totals = run(get_mongo_db(), args.collections, only=args.only, doc_ids=set(args.doc_id) or None,
                  apply=args.apply, backup=args.backup)
     print(f"\n문서 {totals['documents']:,}건 확인 · 빠진 별표 {totals['missing']}개(문서 {totals['missing_documents']}건) · "
-          f"표 복원 {totals['restore']}개 · 복원 보류 {totals['held']}개 · 상세 조회 실패 {totals['errors']}건")
+          f"표 복원 {totals['restore']}개 · 복원 보류 {totals['held']}개 · 상세 조회·읽기 실패 {totals['errors']}건 · "
+          f"응답 모양 경고 {totals['warnings']}건")
     if not args.apply:
         print("미리 보기만 했다. 반영하려면 --apply")
-        return 0
+        return 1 if totals["errors"] else 0
     print(f"반영: 별표 채움 {totals['filled']}개 · 표 복원 {totals['restored']}개 · 실패 {totals['failed']}건")
     if totals["filled"] or totals["restored"]:
         # 공개 법률 페이지를 다시 만들라는 신호(일일 실행과 같은 경로). 토큰이 없으면 건너뛴다고 출력한다.

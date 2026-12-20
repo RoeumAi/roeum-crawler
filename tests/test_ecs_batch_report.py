@@ -10,7 +10,7 @@ def test_task_definition_wires_batch_report():
     env = {e["name"]: e["value"] for e in container["environment"]}
     secrets = {s["name"]: s["valueFrom"] for s in container["secrets"]}
     assert env["BATCH_REPORT_JOB"] == "legaldata-law-crawl-daily"
-    assert env["BATCH_REPORT_URL"] == "https://api.loumpartner.com"
+    assert env["BATCH_REPORT_URL"] == "https://api.knowmusa.com"
     assert env["BATCH_REPORT_HOST"] == "ecs-fargate"
     assert secrets["BATCH_REPORT_KEY"].endswith(":parameter/app/java/INTERNAL_BATCH_REPORT_KEY")
 

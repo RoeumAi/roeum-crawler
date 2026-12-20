@@ -16,6 +16,7 @@ from bs4 import BeautifulSoup, NavigableString
 
 from scripts.core.run_report import retry_detail_fetch_async
 from scripts.core.lawgokr_markup import TITLE_SELECTOR, content_html as lawgokr_content_html, subtitle_text
+from scripts.utils.decision_sub_title import parse_decision_meta
 from scripts.utils.html_text import block_text
 from scripts.core.database.section_chunks import save_section_chunks
 
@@ -137,8 +138,10 @@ def parse_content(spec: SectionScraperSpec, html: str, doc_id: str, url: str, do
 def save_to_mongodb(spec: SectionScraperSpec, doc_id: str, doc_title: str, doc_subtitle: str,
                     url: str, chunks: list) -> bool:
     dept_name = resolve_dept_name(spec, doc_subtitle)
+    # 부제에서 읽은 사건번호·날짜·결과(metadata.case_number·effective·result). 본문·해시와 무관한 칸이다.
+    extra = {**parse_decision_meta(spec.collection, doc_subtitle), **({"dept_name": dept_name} if dept_name else {})}
     return save_section_chunks(spec.collection, doc_id, doc_title, doc_subtitle, url, chunks,
-                               extra_chunk_meta={"dept_name": dept_name} if dept_name else None)
+                               extra_chunk_meta=extra or None)
 
 
 async def scrape_and_save(spec: SectionScraperSpec, url, save_to_db: bool = True,

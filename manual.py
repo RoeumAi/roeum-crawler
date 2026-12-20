@@ -74,8 +74,13 @@ TASKS = [
          "law_relation 컬렉션·색인 만들기(1회, --apply 로 생성 — 운영 DB 변경 승인 필요)", ("init-indexes",)),
     Task("relation:prune", "scripts.core.relations.cli", "법령 관계 정보", DRY_RUN_DEFAULT,
          "주인(현행 법령)이 없어진 관계 문서 정리(--apply 로 삭제)", ("prune",)),
+    Task("relation:change-candidates", "scripts.core.relations.cli", "법령 관계 정보", READ_ONLY,
+         "대법원 전원합의체 판례 변경 표시 후보 목록(CSV, --out 경로, 읽기 전용·저장 없음)", ("change-candidates",)),
     Task("relation:report", "scripts.core.relations.cli", "법령 관계 정보", READ_ONLY,
          "검수용 CSV: 해석 못 한 위임 대상 목록", ("report",)),
+
+    Task("terms:definitions", "scripts.migrations.law_term_definitions", "법령 용어", READ_ONLY,
+         "핵심 법령 현행판 제2조(정의)에서 용어 정의를 뽑아 건수·못 읽은 호·CSV 로 보기(쓰기 없음, --source db|api)"),
 
     # 데이터 정비(문단·텍스트 정리 — 순서는 docs/manual-tasks.md)
     Task("fix:rescrape-paragraphs", "scripts.migrations.rescrape_paragraphs", "데이터 정비", DRY_RUN_DEFAULT,
@@ -85,7 +90,7 @@ TASKS = [
     Task("fix:law-current-version", "scripts.migrations.law_current_version", "데이터 정비", DRY_RUN_DEFAULT,
          "같은 doc_id 를 쓰는 법령 버전을 나누고 그 때문에 꺼진 현행본을 되살린다"),
     Task("fix:law-subtitle-noise", "scripts.migrations.law_subtitle_noise", "데이터 정비", DRY_RUN_DEFAULT,
-         "법령 부제 끝의 수집 잡음(현재시행법령확인·입법예고안)을 떼고 공포일·개정 구분·공포번호를 채우기(--apply 로 저장)"),
+         "법령 부제 끝의 수집 잡음(현재시행법령확인·입법예고안)을 떼고 공포일·개정 구분·공포번호를 채우고, 제목·부제에 남은 HTML 엔티티(&#8231; 등) 풀기(--apply --backup 으로 저장)"),
     Task("fix:judgment-decision-date", "scripts.migrations.judgment_decision_date", "데이터 정비", DRY_RUN_DEFAULT,
          "주요판정사례 부제에 본문의 판정일을 싣고 놓친 사건번호를 채운다"),
     Task("fix:case-judgment-date", "scripts.migrations.case_judgment_date", "데이터 정비", DRY_RUN_DEFAULT,
@@ -98,6 +103,8 @@ TASKS = [
          "화면에 표 그림·첨부 안내만 있던 행정규칙을 첨부 원문으로 다시 넣기(--apply 로 저장)"),
     Task("fix:dept-name", "scripts.migrations.fill_dept_name", "데이터 정비", DRY_RUN_DEFAULT,
          "빠진 기관명(metadata.dept_name)을 기존 행과 같은 값으로 채우기 — 헌재·법제처·행정심판·조정·행정규칙·판례·판정사례(--apply 로 저장)"),
+    Task("fix:decision-meta", "scripts.migrations.decision_sub_title_meta", "데이터 정비", DRY_RUN_DEFAULT,
+         "행정심판 재결·헌재 결정·법제처 해석례의 사건번호·날짜(YYYY-MM-DD)·결과를 부제에서 읽어 metadata 에 채우기(--apply 로 저장)"),
     Task("fix:annex", "scripts.migrations.annex_backfill", "데이터 정비", DRY_RUN_DEFAULT,
          "빠진 법령·행정규칙 별표를 채우고 머리글만 남은 깨진 표를 법령 API 선 그림으로 되살리기(--apply 로 저장)"),
     Task("fix:annex-text", "scripts.migrations.annex_text_cleanup", "데이터 정비", DRY_RUN_DEFAULT,

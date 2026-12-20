@@ -65,10 +65,11 @@ def save_to_file(data, filename, logger) -> None:
 
 
 def save_articles(repo, articles: list, *, build_doc: Callable[[int, dict, int], dict],
-                  log_action: Callable[[str, dict, dict], None], source_url, annex_failed: int, logger) -> str:
+                  log_action: Callable[[str, dict, dict], None], source_url, annex_failed: int, logger, min_total: int = 0) -> str:
     """조문(별표 포함)마다 변경 감지 upsert 를 하고 결과를 돌려준다.
 
     build_doc(idx, article, total) → 저장할 조문 문서(스키마 조립은 컬렉션 몫, 실패하면 그 조문만 실패로 센다)
+    min_total: total 의 하한. 별표를 못 읽어 건너뛴 실행이 저장된 total_articles 를 낮추지 않게 부르는 쪽이 저장된 값을 준다.
     log_action(doc_id, action_result, article_doc) → 컬렉션별 저장 로그
 
     반환: 조문 하나라도 못 넣었거나 완료 표시에 실패하면 "" (save_incomplete 표시로 다음 실행이 다시 수집),
@@ -81,7 +82,7 @@ def save_articles(repo, articles: list, *, build_doc: Callable[[int, dict, int],
 
     for idx, article in enumerate(articles, 1):
         try:
-            article_doc = build_doc(idx, article, len(articles))
+            article_doc = build_doc(idx, article, max(len(articles), min_total))
             rows = search_documents(article_doc)
             for row in rows:
                 doc_id, action_result = repo.upsert_with_change_detection(row)

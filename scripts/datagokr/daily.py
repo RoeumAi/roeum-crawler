@@ -15,6 +15,7 @@ from scripts.datagokr import client, store, sync
 
 logger = logging.getLogger(__name__)
 
+FINISH_MARGIN_SECONDS = 30  # 정리·결과 쓰기 몫
 CRASHED = {"saved": 0, "failed": 1, "failed_targets": ["datagokr:run"], "datasets": {}}
 
 
@@ -25,6 +26,8 @@ def run_dataset(db, dataset: str, config, deadline: float, *, fetch=client.fetch
     previous = store.previous_total(collection, query)
     if not previous:
         return {"status": "not_loaded"}
+    if sync.time_short(deadline, time.monotonic):
+        return {"status": "paused", "paused": True}
     options = dict(apply=True, limit=config.daily_max_new, deadline=deadline, fetch=fetch, save=save)
     if dataset == "rulings":
         return {"status": "synced", **sync.sync_rulings(db, config, **options)}
@@ -35,8 +38,15 @@ def run_dataset(db, dataset: str, config, deadline: float, *, fetch=client.fetch
     return {"status": "synced", **sync.sync_simple(db, dataset, config, **options)}
 
 
-def run(db, config, *, fetch=client.fetch_page, save=store.save_document) -> dict:
-    deadline = time.monotonic() + config.daily_time_budget_seconds
+def effective_budget(config, budget=None) -> int:
+    """기한(초). run_daily.sh 가 넘긴 남은 시간에서 마무리 여유를 빼고 설정값과 견주어 작은 쪽."""
+    if budget is None:
+        return config.daily_time_budget_seconds
+    return max(0, min(int(budget) - FINISH_MARGIN_SECONDS, config.daily_time_budget_seconds))
+
+
+def run(db, config, *, fetch=client.fetch_page, save=store.save_document, budget=None) -> dict:
+    deadline = time.monotonic() + effective_budget(config, budget)
     out = {"saved": 0, "failed": 0, "failed_targets": [], "datasets": {}}
     for dataset in ("review", "rulings", "disease"):
         if not getattr(config, dataset):
@@ -63,6 +73,7 @@ def _write(path: str, result: dict) -> None:
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", default="")
+    parser.add_argument("--budget", type=int, default=None, help="이 단계에 남은 초(run_daily.sh 가 넘김)")
     args = parser.parse_args(argv)
     load_dotenv()
     config = load_datagokr_config()
@@ -72,7 +83,7 @@ def main(argv=None) -> None:
     _write(args.out, CRASHED)  # 중간에 끊기면 실패로 남는다
     try:
         from scripts.core.database.mongo_client import get_mongo_db
-        result = run(get_mongo_db(), config)
+        result = run(get_mongo_db(), config, budget=args.budget)
     except Exception as exc:  # noqa: BLE001
         logger.warning("산재 자료 증분 실패: %s", type(exc).__name__)
         result = CRASHED

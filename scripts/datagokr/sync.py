@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 SHRINK_TOLERANCE = 0.99
 SCREENED_PAUSE_SECONDS = 1.0
+RULINGS_COMPARE_RESERVE_SECONDS = 120  # 판결문만: 다 받은 뒤 비교(전체 집계·조회) 단계 몫
 
 
 class SyncFailed(Exception):
@@ -34,9 +35,19 @@ def check_total(total: int, previous: int) -> None:
         raise SyncFailed(f"totalCount 가 줄었습니다({previous} → {total})")
 
 
-def _pages(dataset: str, result: dict, previous: int, fetch, rows: int):
+def time_short(deadline, clock, reserve: float = 0) -> bool:
+    """남은 시간이 쪽 하나를 받는 최악 시간(+ 뒤 단계 몫 reserve)보다 적으면 참."""
+    return deadline is not None and clock() + client.PAGE_WORST_SECONDS + reserve > deadline
+
+
+def _pages(dataset: str, result: dict, previous: int, fetch, rows: int, deadline=None, clock=time.monotonic,
+           reserve: float = 0):
     page = 1
     while True:
+        if time_short(deadline, clock, reserve):
+            # 실패가 아니다. 그날은 여기서 멈추고 다음 실행이 1쪽부터 다시 받는다.
+            result["paused"] = True
+            return
         total, items = fetch(dataset, page, rows)
         if page == 1:
             check_total(total, previous)
@@ -74,8 +85,11 @@ class _Writer:
 
 def _finish(collection, query: dict, result: dict, apply: bool) -> None:
     """끝까지 받고 남김없이 저장했을 때만 totalCount 를 남긴다(증분의 기준)."""
-    result["complete"] = result["received"] == result["total"]
-    if not result["complete"]:
+    result["complete"] = result["received"] == result["total"] and not result.get("paused")
+    if result.get("paused"):
+        logger.warning("%s: 시간 부족으로 %d/%d건까지 받고 멈춤(다음 실행에서 1쪽부터)", result["dataset"],
+                       result["received"], result["total"])
+    elif not result["complete"]:
         result["failed"] += 1
         logger.warning("%s: 받은 행 %d ≠ totalCount %d", result["dataset"], result["received"], result["total"])
     if apply and result["complete"] and not result["failed"] and not result["deferred"]:
@@ -90,7 +104,8 @@ def sync_simple(db, dataset: str, config, *, apply: bool = False, limit=None, de
     existing = store.existing_hashes(collection)
     writer = _Writer(dataset, result, apply, limit, deadline, save, clock)
     seen = set()
-    for items in _pages(dataset, result, store.previous_total(collection), fetch, client.PAGE_ROWS):
+    for items in _pages(dataset, result, store.previous_total(collection), fetch, client.PAGE_ROWS,
+                   deadline, clock):
         for item in items:
             number = records.clean_case_number(item.get("accnum", ""))
             if not number:
@@ -234,7 +249,14 @@ def sync_rulings(db, config, *, apply: bool = False, limit=None, deadline=None,
     collection = db["case"]
     ours = {"metadata.source_id": store.SOURCE_ID["rulings"]}
     previous = store.previous_total(collection, ours)
-    picked, seen = pick_rulings(_pages("rulings", result, previous, fetch, client.PAGE_ROWS), config, result)
+    picked, seen = pick_rulings(
+        _pages("rulings", result, previous, fetch, client.PAGE_ROWS, deadline, clock,
+                reserve=RULINGS_COMPARE_RESERVE_SECONDS), config, result)
+    if result.get("paused"):
+        return result  # 일부만 받은 목록으로는 비교·저장하지 않는다
+    if deadline is not None and clock() + RULINGS_COMPARE_RESERVE_SECONDS > deadline:
+        result["paused"] = True  # 비교 단계가 기한을 넘길 수 있다. 저장 없이 그날은 멈춘다
+        return result
     keys, courts = existing_case_keys(db)
     existing = store.existing_hashes(collection, ours)
     writer = _Writer("rulings", result, apply, limit, deadline, save, clock)

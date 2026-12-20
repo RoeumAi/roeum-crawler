@@ -66,6 +66,10 @@
         {
           "name": "LEGALDB_DISPATCH_TOKEN",
           "valueFrom": "arn:aws:ssm:ap-northeast-2:__AWS_ACCOUNT_ID__:parameter/app/crawler/LEGALDB_DISPATCH_TOKEN"
+        },
+        {
+          "name": "DATA_GO_KR_SERVICE_KEY",
+          "valueFrom": "arn:aws:ssm:ap-northeast-2:__AWS_ACCOUNT_ID__:parameter/app/crawler/DATA_GO_KR_SERVICE_KEY"
         }
       ],
       "logConfiguration": {

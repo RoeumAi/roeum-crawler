@@ -226,16 +226,20 @@ def datagokr_line(datagokr: dict | None) -> tuple[str | None, bool]:
     if not datagokr:
         return None, False
     parts = []
+    paused = False
     for key, result in (datagokr.get("datasets") or {}).items():
         text = DATAGOKR_STATUS.get(result.get("status"))
-        if result.get("status") == "synced":
+        if result.get("status") in ("synced", "paused"):
             text = f"저장 {_n(result, 'saved'):,}"
+            if result.get("paused"):
+                paused = True
+                text += "·시간 부족으로 멈춤(다음 실행에서 1쪽부터)"
             if _n(result, "deferred"):
                 text += f"·다음 실행 {_n(result, 'deferred'):,}"
             if _n(result, "failed"):
                 text += f"·실패 {_n(result, 'failed'):,}"
         parts.append(f"{DATAGOKR_NAMES.get(key, key)} {text}")
-    return f"🏥 산재 자료: {', '.join(parts) or '실행 실패'}", bool(datagokr.get("failed"))
+    return f"🏥 산재 자료: {', '.join(parts) or '실행 실패'}", bool(datagokr.get("failed") or paused)
 
 def build_message(
     scrapers: dict,

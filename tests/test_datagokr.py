@@ -580,3 +580,73 @@ def test_hidden_then_released_when_body_grows(db):
     active = [d for d in db["case"].docs if d["metadata"]["is_active"]]
     assert active and all(d["metadata"]["public_hidden"] is False and "is_searchable" not in d["metadata"]
                           and "body_missing" not in d["metadata"] for d in active)
+
+
+def test_short_time_pauses_without_touching_source_total(db, config):
+    items = (review(), review("20170006002"))
+    sync.sync_simple(db, "review", config, apply=True, fetch=pages(*items))
+    before = store.previous_total(db["comwel_review_decision"])
+    grown = (*items, review("20170006003"))
+    # 남은 시간이 한 쪽 최악 시간보다 적다 → 쪽을 받지 않고 멈춘다
+    result = sync.sync_simple(db, "review", config, apply=True, deadline=100, clock=lambda: 100 - 1,
+                              fetch=lambda *a: pytest.fail("받음"))
+    assert result["paused"] and not result["complete"] and not result["failed"] and result["received"] == 0
+    assert store.previous_total(db["comwel_review_decision"]) == before
+    # 판결문도 같다: 비교·저장·사라짐 표시를 하지 않는다
+    rulings(db, config, ruling(), apply=True)
+    paused = sync.sync_rulings(db, config, apply=True, deadline=100, clock=lambda: 99,
+                               fetch=lambda *a: pytest.fail("받음"), rejected=no_rejected)
+    assert paused["paused"] and not paused["saved"]
+    assert not any(d["metadata"].get("missing_since") for d in db["case"].docs)
+    # 시간이 넉넉하면 한 바퀴 끝까지 받고 source_total 을 갱신한다
+    done = sync.sync_simple(db, "review", config, apply=True, deadline=1e12, fetch=pages(*grown))
+    assert done["complete"] and not done.get("paused")
+    assert store.previous_total(db["comwel_review_decision"]) == 3
+
+
+def test_rulings_compare_needs_reserve_after_last_page(db, config):
+    rulings(db, config, ruling(), apply=True)
+    clock = {"now": 0.0}
+
+    def fetch(dataset, page, rows):
+        clock["now"] = 1000 - sync.RULINGS_COMPARE_RESERVE_SECONDS + 1  # 쪽을 받고 나니 비교 몫이 모자람
+        return 1, (ruling(),)
+
+    paused = sync.sync_rulings(db, config, apply=True, deadline=1000, clock=lambda: clock["now"],
+                               fetch=fetch, rejected=no_rejected)
+    assert paused["paused"] and not paused["complete"] and not paused["saved"]
+    assert not any(d["metadata"].get("missing_since") for d in db["case"].docs)
+    # 쪽 받기 전에도 비교 몫을 더해 확인한다
+    clock["now"] = 1000 - client.PAGE_WORST_SECONDS - sync.RULINGS_COMPARE_RESERVE_SECONDS + 1
+    early = sync.sync_rulings(db, config, apply=True, deadline=1000, clock=lambda: clock["now"],
+                              fetch=lambda *a: pytest.fail("받음"), rejected=no_rejected)
+    assert early["paused"]
+    # 몫이 있으면 정상 완료
+    clock["now"] = 0.0
+    done = sync.sync_rulings(db, config, apply=True, deadline=1000, clock=lambda: 0.0,
+                             fetch=lambda *a: (1, (ruling(),)), rejected=no_rejected)
+    assert done["complete"] and not done.get("paused")
+
+
+def test_daily_budget_and_pause_status_and_warn(db, config):
+    assert daily.effective_budget(config) == config.daily_time_budget_seconds
+    assert daily.effective_budget(config, 100) == 70 and daily.effective_budget(config, 10) == 0
+    assert daily.effective_budget(config, 99999) == config.daily_time_budget_seconds
+    sync.sync_simple(db, "review", config, apply=True, fetch=pages(review()))
+    out = daily.run(db, config, fetch=lambda *a: pytest.fail("받음"), budget=0)
+    assert out["datasets"]["review"]["status"] == "paused" and out["failed"] == 0
+    from scripts.notify.daily_summary import build_message
+    embed = build_message({}, duration_min=1, attempts=1, date_str="d", datagokr=out)["embeds"][0]
+    assert "시간 부족으로 멈춤" in embed["description"] and "WARN" in embed["footer"]["text"]
+
+
+def test_request_timeout_is_connect_10_read_60():
+    seen = {}
+
+    def get(url, params, timeout):
+        seen["timeout"] = timeout
+        return Response(xml((), total=0))
+
+    with patch.dict("os.environ", {client.KEY_ENV: "k"}):
+        client.fetch_page("review", 1, get=get)
+    assert seen["timeout"] == (10, 60)

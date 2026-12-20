@@ -146,6 +146,16 @@ REFRESH_EXIT_CODE=${PIPESTATUS[0]}
 RELATION_JSON="$RESULT_DIR/relation.json"
 "$PYTHON" -u -m scripts.core.relations.daily --out "$RELATION_JSON" 2>&1 | log || true
 
+# 산재 3종 증분(data.go.kr). 남은 실행 시간 안에서만 돌고, 실패해도 종료코드를 바꾸지 않는다.
+DATAGOKR_JSON="$RESULT_DIR/datagokr.json"
+DATAGOKR_LEFT=$(retry_seconds_left 0)
+if [ -n "$TIMEOUT_BIN" ] && [ "$DATAGOKR_LEFT" -ge 300 ]; then
+    [ "$DATAGOKR_LEFT" -gt 1200 ] && DATAGOKR_LEFT=1200
+    "$TIMEOUT_BIN" --kill-after=30s "$DATAGOKR_LEFT" "$PYTHON" -u -m scripts.datagokr.daily --out "$DATAGOKR_JSON" 2>&1 | log || true
+else
+    echo "산재 자료 증분: 남은 실행 시간이 부족해 건너뜀" | log
+fi
+
 END_TIME=$(date +%s)
 DURATION=$(( (END_TIME - START_TIME) / 60 ))
 
@@ -162,7 +172,8 @@ if [ "${CRAWLER_DISCORD_SUMMARY:-1}" != "0" ]; then
         --target "roeum-crawler(daily)" \
         --exit-code "$EXIT_CODE" \
         --refresh-exit-code "$REFRESH_EXIT_CODE" \
-        --relation-json "$RELATION_JSON" 2>&1 | log
+        --relation-json "$RELATION_JSON" \
+        --datagokr-json "$DATAGOKR_JSON" 2>&1 | log
 fi
 
 # b2c 공개 법률 문서 페이지 갱신 요청. 실패해도 크롤링 결과에 영향 없음(stdout 은 로그로만, BATCH_RESULT 가 마지막 줄).
@@ -174,7 +185,8 @@ BATCH_LINE=$("$PYTHON" scripts/report/batch_result.py final \
     --last-crawl-exit-code "$EXIT_CODE" \
     --refresh-exit-code "$REFRESH_EXIT_CODE" \
     --attempts "$ATTEMPT" \
-    --duration-minutes "$DURATION")
+    --duration-minutes "$DURATION" \
+    --datagokr-json "$DATAGOKR_JSON")
 FINAL_EXIT_CODE=$?
 if [ -z "$BATCH_LINE" ]; then
     BATCH_LINE='BATCH_RESULT {"processed":0,"failed":1,"failedTargets":["report:batch-result"],"summary":"결과 집계 실패"}'

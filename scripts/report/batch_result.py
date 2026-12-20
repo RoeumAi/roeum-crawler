@@ -94,6 +94,7 @@ def build_batch_result(
     refresh_exit_code: int,
     attempts: int,
     duration_minutes: int,
+    datagokr: dict | None = None,
 ) -> tuple[dict, int]:
     processed = 0
     failed = 0
@@ -127,12 +128,19 @@ def build_batch_result(
     else:
         exit_code = EXIT_OK
 
+    if datagokr:  # 산재 3종 증분 — 실패해도 종료코드는 바꾸지 않는다
+        processed += int(datagokr.get("saved") or 0)
+        failed += int(datagokr.get("failed") or 0)
+        targets.extend(datagokr.get("failed_targets") or [])
+
     parts = [f"처리 {processed:,}", f"실패 {failed:,}"]
     detail = [f"{NAMES.get(name, name)} {count}" for name, count in failed_by_scraper.items()]
     if "crawl:run" in targets:
         detail.append("크롤러 비정상 종료")
     if "refresh:current-status" in targets:
         detail.append("시행 버전 재계산 실패")
+    if datagokr and datagokr.get("failed"):
+        detail.append(f"산재 자료 {datagokr['failed']}")
     summary = " · ".join(parts)
     if detail:
         summary += f" ({', '.join(detail)})"
@@ -167,6 +175,7 @@ def parse_args(argv=None):
     final.add_argument("--refresh-exit-code", type=int, required=True)
     final.add_argument("--attempts", type=int, required=True)
     final.add_argument("--duration-minutes", type=int, required=True)
+    final.add_argument("--datagokr-json", default="", help="산재 3종 증분 결과(없으면 무시)")
     return parser.parse_args(argv)
 
 
@@ -184,6 +193,7 @@ def main(argv=None) -> int:
         refresh_exit_code=args.refresh_exit_code,
         attempts=args.attempts,
         duration_minutes=args.duration_minutes,
+        datagokr=load_attempt(args.datagokr_json) if args.datagokr_json else None,
     )
     print("BATCH_RESULT " + json.dumps(result, ensure_ascii=False))
     return exit_code

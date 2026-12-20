@@ -30,6 +30,7 @@ class Task:
     safety: str
     summary: str
     args: tuple = ()  # 모듈에 앞세워 넘기는 인자(범용 러너의 작업 종류)
+    keep_yes: bool = False  # --yes 를 모듈에 그대로 넘긴다(모듈이 --yes 없이는 미리 보기만 하는 작업)
 
 
 TASKS = [
@@ -56,6 +57,8 @@ TASKS = [
     # 자료 넣기
     Task("scope:review", "scripts.tools.scope_review", "자료 넣기", DRY_RUN_DEFAULT,
          "수집 범위 검토 대기 보관함: list 목록·migrate 규칙 판 이전·admit --ids ID... 고른 문서 저장·reject --ids ID... 넣지 않음, --collection case·nhrck_decision·ppc_decision(--apply 로 저장)"),
+    Task("datagokr:sync", "scripts.datagokr.cli", "자료 넣기", DRY_RUN_DEFAULT,
+         "산재 판결문·질병판정서·심사결정서(data.go.kr)와 법제처 산재판례 받기(--dataset, --yes 로 저장)", keep_yes=True),
     Task("pdf-ingest", "scripts.pdf_ingest.pdf_to_mongo", "자료 넣기", WRITES_DEFAULT,
          "PDF 디렉터리(--pdf-dir 또는 PDF_DB_DIR)의 판례·행정해석·결정례 PDF 를 파싱해 넣기(--dry-run 로 미리 보기)"),
     Task("pdf-reparse", "scripts.pdf_ingest.reparse", "자료 넣기", DRY_RUN_DEFAULT,
@@ -153,7 +156,8 @@ def main(argv=None) -> int:
             print(f"'{task.name}' 은 운영 MongoDB 에 쓰거나 지운다. 미리 보기로 확인한 뒤 --yes 를 붙여 다시 실행한다.",
                   file=sys.stderr)
             return 2
-    args = [a for a in args if a != "--yes"]
+    if not task.keep_yes:
+        args = [a for a in args if a != "--yes"]
 
     sys.argv = [task.module, *task.args, *args]
     runpy.run_module(task.module, run_name="__main__", alter_sys=True)

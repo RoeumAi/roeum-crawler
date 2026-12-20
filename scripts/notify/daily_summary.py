@@ -219,7 +219,8 @@ def relation_line(relation: dict | None) -> tuple[str | None, bool]:
 
 
 DATAGOKR_NAMES = {"rulings": "산재 판결문", "disease": "질병판정서", "review": "심사결정서"}
-DATAGOKR_STATUS = {"not_loaded": "초기 적재 전", "unchanged": "변경 없음", "failed": "실패"}
+DATAGOKR_STATUS = {"not_loaded": "초기 적재 전", "unchanged": "변경 없음", "failed": "실패",
+                  "skipped_share": "오늘은 시간 몫 없음(다음 실행)"}
 
 def datagokr_line(datagokr: dict | None) -> tuple[str | None, bool]:
     """산재 3종 증분 한 줄과 WARN 여부. 결과가 없으면 줄을 만들지 않는다."""

@@ -16,7 +16,7 @@ from scripts.datagokr import client, state, store, sync
 logger = logging.getLogger(__name__)
 
 FINISH_MARGIN_SECONDS = 30  # 정리·결과 쓰기 몫
-MIN_SLICE_SECONDS = client.PAGE_WORST_SECONDS + sync.PROCESS_MARGIN_SECONDS  # 이보다 적은 몫은 쓸모가 없다
+MIN_SLICE_SECONDS = client.PAGE_WORST_SECONDS + sync.PROCESS_MARGIN_SECONDS  # 280: 이보다 적은 몫은 쪽 하나도 못 받는다
 MIN_STAGE_SECONDS = MIN_SLICE_SECONDS + FINISH_MARGIN_SECONDS  # run_daily.sh 가 이 단계를 시작하는 최소 남은 시간
 DATASETS = ("review", "rulings", "disease")
 CRASHED = {"saved": 0, "failed": 1, "warnings": 0, "failed_targets": ["datagokr:run"], "datasets": {}}
@@ -35,9 +35,14 @@ def run_dataset(db, dataset: str, config, deadline: float, *, fetch=client.fetch
                    resume=True, margin=sync.PROCESS_MARGIN_SECONDS)
     if dataset == "rulings":
         return {"status": "synced", **sync.sync_rulings(db, config, **options)}
-    total, _ = fetch(dataset, 1, 1)
+    cursor = state.load(db, dataset)
+    try:
+        total, _ = sync.bounded(fetch, deadline)(dataset, 1, 1)
+    except client.OutOfTime:
+        return {"status": "paused", "paused": True}
     sync.check_total(total, previous)
-    if total == previous and not state.load(db, dataset)["cycle_started_at"]:  # 바퀴가 시작됐으면(1쪽 저장 실패 포함) 이어받는다
+    # 바퀴가 시작됐거나(1쪽 저장 실패 포함) 받은 수 불일치로 다시 시작해야 하면 totalCount 가 같아도 받는다
+    if total == previous and not cursor["cycle_started_at"] and not cursor["restart_pending"]:
         return {"status": "unchanged", "total": total}
     return {"status": "synced", **sync.sync_simple(db, dataset, config, **options)}
 
@@ -77,12 +82,17 @@ def run(db, config, *, fetch=client.fetch_page, save=store.save_document, budget
         remaining = end - time.monotonic()
         share = remaining / (len(order) - index)  # 남은 몫은 다음 자료가 이어받는다
         if share < MIN_SLICE_SECONDS:
-            share = remaining  # 몫이 한 쪽도 못 받을 만큼 작으면 이번엔 이 자료가 다 쓴다(순서는 날마다 돈다)
-        try:
-            result = run_dataset(db, dataset, config, time.monotonic() + max(share, 0), fetch=fetch, save=save)
-        except Exception as exc:  # noqa: BLE001 - 자료 하나의 실패는 남기고 다음으로
-            logger.warning("%s 증분 실패: %s", dataset, exc)
-            result = {"status": "failed", "failed": 1}
+            # 몫이 쪽 하나도 못 받을 만큼 작다: 이번엔 건너뛰고 남은 시간은 다음 자료가 받는다(순서는 날마다 돈다)
+            result = {"status": "skipped_share"}
+        else:
+            try:
+                result = run_dataset(db, dataset, config, time.monotonic() + share, fetch=fetch, save=save)
+            except Exception as exc:  # noqa: BLE001 - 자료 하나의 실패는 남기고 다음으로
+                logger.warning("%s 증분 실패: %s", dataset, exc)
+                result = {"status": "failed", "failed": 1}
+                partial = getattr(exc, "partial", None)
+                if partial:  # 받은 쪽은 저장했다(판결문 중간 쪽 실패)
+                    result["saved"] = partial.get("saved", 0)
         out["datasets"][dataset] = result
         out["saved"] += result.get("saved", 0)
         if result.get("failed"):

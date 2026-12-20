@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 SHRINK_TOLERANCE = 0.99
 SCREENED_PAUSE_SECONDS = 1.0
 PROCESS_MARGIN_SECONDS = 120  # 쪽 받기 뒤 처리(집계·비교·마무리)에 남겨 둘 시간
-PROCESS_MIN_SECONDS = 60  # 받은 뒤 처리를 시작하려면 기한까지 이만큼은 남아야 한다
+PAGE_PROCESS_SECONDS = 60  # 판결문 쪽 하나를 받은 뒤 비교·저장하는 데 잡는 추정 시간
 
 
 class SyncFailed(Exception):
@@ -41,16 +41,34 @@ def time_short(deadline, clock) -> bool:
     return deadline is not None and clock() + client.PAGE_WORST_SECONDS > deadline
 
 
+def bounded(fetch, deadline, clock=time.monotonic):
+    """실제 호출(client.fetch_page)이면 재시도 직전에 남은 시간을 보게 한다. 가짜 호출은 그대로 쓴다."""
+    if deadline is None or fetch is not client.fetch_page:
+        return fetch
+    return lambda dataset, page, rows: client.fetch_page(dataset, page, rows, give_up_at=deadline, clock=clock,
+                                                         retry_margin=PROCESS_MARGIN_SECONDS)
+
+def batch_pages(deadline, clock=time.monotonic) -> int | None:
+    """판결문 한 번에 받을 쪽 수: 남은 시간 / (쪽 최악 시간 + 쪽당 처리 추정). 최소 1쪽."""
+    if deadline is None:
+        return None
+    return max(1, int((deadline - clock()) // (client.PAGE_WORST_SECONDS + PAGE_PROCESS_SECONDS)))
+
 def _pages(dataset: str, result: dict, previous: int, fetch, rows: int, deadline=None, clock=time.monotonic,
-           start_page: int = 1, margin: float = 0):
+           start_page: int = 1, margin: float = 0, max_pages: int | None = None):
     """start_page 부터 받는다. 받기 기한은 단계 기한 − margin(받은 뒤 처리 여유)."""
     page = start_page
     fetch_deadline = None if deadline is None else deadline - margin
+    fetch = bounded(fetch, deadline, clock)
     while True:
-        if time_short(fetch_deadline, clock):
+        if time_short(fetch_deadline, clock) or (max_pages is not None and page - start_page >= max_pages):
             result["paused"] = True
             return
-        total, items = fetch(dataset, page, rows)
+        try:
+            total, items = fetch(dataset, page, rows)
+        except client.OutOfTime:
+            result["paused"] = True  # 재시도할 시간이 없다: 다음 실행에서 이어서
+            return
         check_total(total, previous)
         result["total"] = total
         result["received"] += len(items)
@@ -68,6 +86,7 @@ class _Writer:
     def __init__(self, dataset, result, apply, limit, deadline, save, clock):
         self.dataset, self.result, self.apply = dataset, result, apply
         self.limit, self.deadline, self.save, self.clock = limit, deadline, save, clock
+        self.dirty = set()  # 저장하지 못했거나 미룬 doc_id
 
     def write(self, document: dict, kind: str) -> None:
         self.result[kind] += 1
@@ -76,6 +95,7 @@ class _Writer:
         if (self.limit is not None and self.result["saved"] + self.result["failed"] >= self.limit) or (
                 self.deadline is not None and self.clock() > self.deadline):
             self.result["deferred"] += 1
+            self.dirty.add(document["doc_id"])
             return
         try:
             ok = self.save(self.dataset, document)
@@ -83,6 +103,8 @@ class _Writer:
             logger.error("%s 저장 실패: %s", document["doc_id"], type(exc).__name__)
             ok = False
         self.result["saved" if ok else "failed"] += 1
+        if not ok:
+            self.dirty.add(document["doc_id"])
 
 
 def _finish(collection, query: dict, result: dict, apply: bool, cycle_done: bool | None = None) -> None:
@@ -182,7 +204,7 @@ def _cycle_verified(db, dataset: str, cursor: dict, result: dict, apply: bool) -
     logger.warning("%s: 한 바퀴에서 받은 행 %d ≠ totalCount %d — 완료로 보지 않고 처음부터 다시 받습니다",
                    dataset, received, result["total"])
     if apply:
-        state.reset(db, dataset)
+        state.reset(db, dataset, restart_pending=True)  # 다음 실행이 totalCount 가 같아도 '변경 없음'으로 끝내지 않게
     return False
 
 def existing_case_keys(db) -> tuple[dict, dict]:
@@ -272,6 +294,12 @@ def _same_body(db, doc_id: str, body: str) -> bool:
     return sum(theirs[max(s, 0):max(s, 0) + 60] in ours for s in starts) >= 2
 
 
+def ruling_key(item: dict):
+    """항목의 doc_id. 법원·번호를 못 읽으면 None."""
+    court = records.court_base(item.get("courtname", ""))
+    numbers = records.case_numbers(item.get("accnum", ""))
+    return records.ruling_doc_id(court, records.primary_number(numbers)) if court and numbers else None
+
 def pick_rulings(pages, config, result) -> tuple[dict, set]:
     """저쪽 안의 중복 정리: ({doc_id: (열쇠들, 항목)}, 본 doc_id 전부). 같은 열쇠는 긴 본문, 같은 본문은 하나."""
     best, seen = {}, set()
@@ -300,7 +328,7 @@ def pick_rulings(pages, config, result) -> tuple[dict, set]:
 def sync_rulings(db, config, *, apply: bool = False, limit=None, deadline=None,
                  fetch=client.fetch_page, save=store.save_document, clock=time.monotonic,
                  rejected=rejected_case_keys, resume: bool = False, margin: float = 0) -> dict:
-    """판결문. resume(일일 증분)이면 커서 쪽부터 받은 묶음만 비교·저장하고, 묶음을 깨끗이 저장했을 때만 커서를 올린다.
+    """판결문. resume(일일 증분)이면 커서 쪽부터 받은 묶음(남은 시간으로 쪽 수 제한)만 비교·저장하고, 깨끗이 저장된 쪽까지 커서를 올린다.
 
     사라진 행 표시는 1쪽부터 시작한 바퀴가 끝났을 때, 바퀴 동안 쌓은 본 doc_id 로만 한다.
     """
@@ -310,14 +338,18 @@ def sync_rulings(db, config, *, apply: bool = False, limit=None, deadline=None,
     previous = store.previous_total(collection, ours)
     cursor = state.load(db, "rulings") if resume else None
     start = cursor["cursor_page"] if resume else 1
-    picked, seen = pick_rulings(
-        _pages("rulings", result, previous, fetch, client.PAGE_ROWS, deadline, clock, start_page=start,
-               margin=margin), config, result)
+    batch, fetch_error = [], None
+    try:
+        for items in _pages("rulings", result, previous, fetch, client.PAGE_ROWS, deadline, clock, start_page=start,
+                            margin=margin, max_pages=batch_pages(deadline, clock) if resume else None):
+            batch.append(items)
+    except (client.DataGoKrError, SyncFailed) as exc:
+        if not resume or not batch:
+            raise
+        fetch_error = exc  # 이미 받은 쪽은 처리·저장·커서 이동을 마친 뒤 실패를 알린다
+        logger.warning("rulings: %d쪽 받다 실패 — 받은 %d쪽은 처리합니다", start + len(batch), len(batch))
+    picked, seen = pick_rulings(batch, config, result)
     if result.get("paused") and not result["received"]:
-        return result
-    if resume and deadline is not None and clock() > deadline - PROCESS_MIN_SECONDS:
-        result["paused"] = True  # 처리 시간이 모자라다: 이 묶음은 다음 실행으로(커서 그대로)
-        logger.info("rulings: 받은 뒤 처리 시간이 모자라 이 묶음은 다음 실행으로 미룸")
         return result
     if resume and apply and start == 1:
         state.begin_cycle(db, "rulings", cursor, result["total"])
@@ -377,14 +409,26 @@ def sync_rulings(db, config, *, apply: bool = False, limit=None, deadline=None,
             _mark_missing(collection, existing, seen)
         return result
 
-    clean = not result["failed"] and not result["deferred"]
-    done = clean and result.get("reached_end", False)
-    if clean and not result.get("reached_end") and not result.get("paused"):
+    clean = not writer.dirty and not result["failed"] and not result["deferred"]
+    done = clean and result.get("reached_end", False) and fetch_error is None
+    if clean and fetch_error is None and not result.get("reached_end") and not result.get("paused"):
         _short_end(result)  # 빈 쪽이 와서 멈춤
-    elif clean and apply and not done:
-        state.advance(db, "rulings", result["last_page"] + 1, seen, received=result["received"])  # 묶음을 깨끗이 저장했다
-        if state.seen_too_large(cursor["cycle_seen"] + list(seen)):
-            result["seen_large"] = True
+    elif apply and not done:
+        # 쪽 단위 커서: 저장하지 못한 문서가 처음 나온 쪽 앞까지(깨끗한 쪽)만 올린다.
+        pages_of = {}
+        for offset, items in enumerate(batch):
+            for item in items:
+                key = ruling_key(item)
+                if key:
+                    pages_of.setdefault(key, []).append(start + offset)
+        dirty_pages = [min(pages_of[k]) for k in writer.dirty if k in pages_of]
+        clean_count = (min(dirty_pages) - start) if dirty_pages else len(batch)
+        if clean_count > 0:
+            good = batch[:clean_count]
+            good_seen = {ruling_key(item) for items in good for item in items} - {None}
+            state.advance(db, "rulings", start + clean_count, good_seen, received=sum(len(items) for items in good))
+            if state.seen_too_large(cursor["cycle_seen"] + list(good_seen)):
+                result["seen_large"] = True
     if done and not _cycle_verified(db, "rulings", cursor, result, apply):
         done = False
     _finish(collection, ours, result, apply, done)
@@ -398,6 +442,9 @@ def sync_rulings(db, config, *, apply: bool = False, limit=None, deadline=None,
             logger.info("rulings: 바퀴 중 totalCount 가 %s → %s 로 바뀌어 이번 바퀴는 사라짐 표시를 하지 않음(다음 바퀴에서 판정)",
                         cursor.get("cycle_total"), result["total"])
         state.reset(db, "rulings")
+    if fetch_error is not None:
+        fetch_error.partial = result
+        raise fetch_error
     return result
 
 def _mark_missing(collection, existing: dict, seen: set) -> None:

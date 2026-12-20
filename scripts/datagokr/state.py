@@ -23,7 +23,8 @@ def load(db, dataset: str) -> dict:
     row = db[COLLECTION].find_one({"dataset": dataset}) or {}
     return {"cursor_page": int(row.get("cursor_page") or 1), "cycle_started_at": row.get("cycle_started_at"),
             "cycle_seen": list(row.get("cycle_seen") or []), "cycle_total": row.get("cycle_total"),
-            "cycle_received": int(row.get("cycle_received") or 0)}
+            "cycle_received": int(row.get("cycle_received") or 0),
+            "restart_pending": bool(row.get("restart_pending"))}
 
 def begin_cycle(db, dataset: str, cursor: dict | None = None, total: int | None = None) -> None:
     """이번 바퀴를 1쪽에서 시작한 시각과 그때의 totalCount 를 한 번만 남긴다."""
@@ -33,7 +34,8 @@ def begin_cycle(db, dataset: str, cursor: dict | None = None, total: int | None 
     stamp = _iso(now())
     db[COLLECTION].update_one({"dataset": dataset}, {"$set": {
         "dataset": dataset, "cycle_started_at": stamp, "updated_at": stamp,
-        "cursor_page": cursor["cursor_page"], "cycle_total": total, "cycle_received": 0}}, upsert=True)
+        "cursor_page": cursor["cursor_page"], "cycle_total": total, "cycle_received": 0,
+        "restart_pending": False}}, upsert=True)
     cursor["cycle_started_at"], cursor["cycle_total"], cursor["cycle_received"] = stamp, total, 0
 
 def advance(db, dataset: str, next_page: int, seen=(), received: int = 0) -> None:
@@ -46,11 +48,14 @@ def advance(db, dataset: str, next_page: int, seen=(), received: int = 0) -> Non
         update["$inc"] = {"cycle_received": received}
     db[COLLECTION].update_one({"dataset": dataset}, update, upsert=True)
 
-def reset(db, dataset: str) -> None:
-    """한 바퀴 완료: 커서를 1 로, 시작 시각·본 목록을 비운다."""
+def reset(db, dataset: str, restart_pending: bool = False) -> None:
+    """한 바퀴 완료(또는 받은 수 불일치로 다시 시작): 커서를 1 로, 시작 시각·본 목록을 비운다.
+
+    restart_pending 이면 다음 실행이 totalCount 가 같아도 '변경 없음'으로 끝내지 않고 새 바퀴를 받는다."""
     db[COLLECTION].update_one({"dataset": dataset}, {"$set": {
         "dataset": dataset, "cursor_page": 1, "cycle_started_at": None, "cycle_seen": [],
-        "cycle_total": None, "cycle_received": 0, "updated_at": _iso(now())}}, upsert=True)
+        "cycle_total": None, "cycle_received": 0, "restart_pending": restart_pending,
+        "updated_at": _iso(now())}}, upsert=True)
 
 def seen_bytes(ids) -> int:
     return sum(len(str(i)) + 8 for i in ids)

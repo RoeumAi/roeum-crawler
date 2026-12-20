@@ -7,6 +7,7 @@ import random
 import sys
 
 from scripts.core.relations import doc
+from scripts.core.relations import body_citation
 from scripts.core.relations.case_citation import KIND, run_case_sync, stale_case_documents
 from scripts.core.relations.store import RelationStore
 from scripts.core.relations.decision_citation import run_decision_sync, stale_decision_documents
@@ -22,6 +23,8 @@ def cmd_sync(args) -> int:
     kinds = [k for k in args.kind.split(",") if k] if args.kind else None
     if kinds == [KIND]:
         return cmd_sync_cases(args)
+    if kinds == [body_citation.KIND]:
+        return cmd_sync_case_body(args)
     if kinds == ["decision_citation"]:
         return cmd_sync_decisions(args)
     bad = [k for k in kinds or [] if k not in KIND_LABELS]
@@ -54,6 +57,28 @@ def cmd_sync_cases(args) -> int:
     print("  현행 법령에 잇지 않은 이름(많은 순):", summary.lawnames.most_common(20))
     for sample in random.Random(0).sample(summary.previews, min(args.sample, len(summary.previews))):
         print(json.dumps(sample, ensure_ascii=False, indent=1))
+    return 1 if summary.failed_targets else 0
+
+
+def cmd_sync_case_body(args) -> int:
+    """판례 본문 인용(기본 미리 보기). 일일 단계에는 없다. `--csv` 로 간선 한 줄씩 검수 표본을 남긴다."""
+    owner_ids = [o for o in args.owner.split(",") if o] if args.owner else None
+    summary = body_citation.run_body_sync(_db(), apply=args.apply, owner_ids=owner_ids, force=args.force,
+                                          pause_seconds=args.pause)
+    mode = "저장" if args.apply else "미리 보기(쓰기 없음)"
+    print(f"[{mode}] {summary.as_dict()}")
+    sizes = sorted(len(json.dumps(d, ensure_ascii=False).encode("utf-8")) for d in summary.previews)
+    if sizes:
+        print(f"  문서 {len(sizes)}개 · JSON 합계 {sum(sizes) / 1024 / 1024:.2f}MB · "
+              f"중앙값 {sizes[len(sizes) // 2]:,}B · 최대 {sizes[-1]:,}B")
+    print("  현행 법령에 잇지 않은 이름(많은 순):", summary.lawnames.most_common(30))
+    if args.csv:
+        with open(args.csv, "w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(body_citation.CSV_COLUMNS)
+            for found in summary.previews:
+                writer.writerows(body_citation.csv_rows(found))
+        print(f"  검수 CSV: {args.csv}")
     return 1 if summary.failed_targets else 0
 
 
@@ -106,7 +131,8 @@ def cmd_prune(args) -> int:
     db = _db()
     live = {o.key for o in load_owners(db, "all")}  # 범위(core)와 무관하게 현행 법령 전체가 주인 후보
     store = RelationStore(db)
-    stale = store.stale_owners(live) + stale_case_documents(db, store) + stale_decision_documents(db, store)
+    stale = (store.stale_owners(live) + stale_case_documents(db, store) + body_citation.stale_body_documents(db, store)
+             + stale_decision_documents(db, store))
     print(f"주인이 현행 범위에 없는 관계 문서 {len(stale)}개")
     for doc_id in stale[:50]:
         print(" ", doc_id)
@@ -139,10 +165,11 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sync = sub.add_parser("sync", help="위임·체계도·판례 인용 계산(기본 미리 보기)")
     sync.add_argument("--apply", action="store_true", help="운영 law_relation 에 쓴다")
-    sync.add_argument("--kind", default="", help="delegation,hierarchy 또는 case_citation·decision_citation(단독)")
+    sync.add_argument("--kind", default="", help="delegation,hierarchy 또는 case_citation·case_body_citation·decision_citation(각각 단독)")
     sync.add_argument("--owner", default="", help="법령ID(판례 인용은 판례 doc_id, 쉼표). 비우면 전체")
     sync.add_argument("--collection", default="", help="decision_citation 대상 컬렉션(쉼표). 비우면 4개 모두")
     sync.add_argument("--sample", type=int, default=3, help="판례 인용 미리 보기에 보일 문서 수")
+    sync.add_argument("--csv", default="", help="case_body_citation 미리 보기 간선을 CSV 로 저장할 경로")
     sync.add_argument("--scope", choices=("core", "all"), default="core")
     sync.add_argument("--recheck", action="store_true", help="판본이 같아도 다시 계산한다(급감 막이는 유지)")
     sync.add_argument("--force", action="store_true", help="판정·간선 급감 막이를 무시하고 다시 쓴다")

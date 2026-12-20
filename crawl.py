@@ -332,6 +332,21 @@ def summarize_scrape_results(results) -> tuple[int, int, int]:
     return success_count, no_change_count, failed_count
 
 
+def count_empty_source(results) -> tuple[int, int]:
+    """(원본 빈 문서로 건너뛴 건수, 그중 이번 실행에서 새로 된 건수)."""
+    docs = [r for r in results if isinstance(r, dict) and r.get("empty_source")]
+    return len(docs), sum(1 for r in docs if r.get("empty_new"))
+
+
+def empty_source_result(results) -> dict:
+    total, new = count_empty_source(results)
+    if not total:
+        return {}
+    from scripts.core.committee_scope import empty_burst
+    # empty_source_burst: 이번 실행에서 새로 원본 빈 문서가 된 건수가 기준(EMPTY_BURST_THRESHOLD) 이상 — 일일 요약이 경고로 올린다
+    return {"empty_source": total, "empty_source_new": new, "empty_source_burst": empty_burst(new)}
+
+
 def is_success_result(result) -> bool:
     return isinstance(result, dict) and result.get("status") == "success"
 
@@ -561,7 +576,10 @@ async def run_single_scraper(
                             "title": (result or {}).get("title") or "",
                         }
                     action = result.get("action", "insert")
-                    return {"status": "success", "doc_id": result.get("doc_id"), "action": action}
+                    out = {"status": "success", "doc_id": result.get("doc_id"), "action": action}
+                    if result.get("empty_source"):
+                        out.update(empty_source=True, empty_new=bool(result.get("empty_new")))
+                    return out
                 except Exception as e:
                     note_document_failure(e)
                     return {"status": "failed", "error": str(e), "target": failed_doc_target(url_item, None)}
@@ -595,6 +613,7 @@ async def run_single_scraper(
             "total_failed": failed_count + len(listing_failed_targets),
             "skipped": skipped_count,
             **({"deferred": deferred_count} if deferred_count else {}),
+            **empty_source_result(results),
             "failed_targets": listing_failed_targets + doc_failed_targets,
             "failure_reasons": dict(run_report.reason_counts),
             "failed_documents": failed_documents(scraper_type, results, run_report),

@@ -704,16 +704,22 @@ class ReviewToolTest(unittest.TestCase):
         self.assertEqual(self.tool.split_doc_id("ppc_10899"), ("ppc", "10899"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class EmptySourceRuleTest(unittest.TestCase):
     NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone(timedelta(hours=9)))
 
     def test_count_and_confirm(self):
         self.assertEqual([scope.next_empty_count(p) for p in (None, 0, 1, 2)], [1, 1, 2, 3])
         self.assertEqual([scope.empty_source_confirmed(c) for c in (0, 1, 2, 3, 4)], [False, False, False, True, True])
+
+    def test_same_kst_day_does_not_count_again(self):
+        today_morning = datetime(2026, 12, 20, 0, 5, tzinfo=timezone(timedelta(hours=9))).isoformat()
+        yesterday_late = datetime(2026, 12, 19, 23, 55, tzinfo=timezone(timedelta(hours=9))).isoformat()
+        utc_same_kst_day = datetime(2026, 12, 19, 16, 0, tzinfo=timezone.utc).isoformat()  # KST 12-20 01:00
+        self.assertEqual(scope.next_empty_count(2, today_morning, self.NOW), 2)
+        self.assertEqual(scope.next_empty_count(2, utc_same_kst_day, self.NOW), 2)
+        self.assertEqual(scope.next_empty_count(2, yesterday_late, self.NOW), 3)
+        self.assertEqual(scope.next_empty_count(None, today_morning, self.NOW), 1)
+        self.assertEqual(scope.next_empty_count(2, "깨진 값", self.NOW), 3)
 
     def test_skip_within_seven_days_then_recheck(self):
         def at(days):
@@ -729,6 +735,20 @@ class EmptySourceRuleTest(unittest.TestCase):
 
 
 class EmptySourceFlowTest(unittest.TestCase):
+    def test_same_day_rerun_does_not_confirm_then_next_day_does(self):
+        store = Store()
+        kst = timezone(timedelta(hours=9))
+        store.empty["ppc_11117"] = {"verdict": "empty_pending", "empty_count": 2,
+                                    "empty_at": datetime.now(kst).isoformat()}
+        item = {"target": "ppc", "seq": "11117", "doc_id": "ppc_11117", "empty": store.empty["ppc_11117"]}
+        result = self.run_once(store, {"안건명": ""}, item)
+        self.assertEqual(result["status"], "failed")   # 오늘 이미 센 문서 — 하루에 확정되지 않는다
+        self.assertEqual(store.empty["ppc_11117"]["empty_count"], 2)
+        item["empty"] = {"verdict": "empty_pending", "empty_count": 2, "empty_at": (datetime.now(kst) - timedelta(days=1)).isoformat()}
+        result = self.run_once(store, {"안건명": ""}, item)
+        self.assertEqual((result["status"], result["empty_source"], result["empty_new"]), ("success", True, True))
+
+
     def setUp(self):
         patcher = patch("scripts.core.database.mongo_client.get_mongo_db", return_value=FakeDB())
         patcher.start()
@@ -783,3 +803,7 @@ class EmptySourceFlowTest(unittest.TestCase):
             items = com.collect_items(("ppc",), store=store)
         self.assertEqual(sorted(i["doc_id"] for i in items), ["ppc_2", "ppc_3"])
         self.assertEqual({i["doc_id"]: i["empty"]["verdict"] for i in items}["ppc_2"], "empty_source")
+
+
+if __name__ == "__main__":
+    unittest.main()

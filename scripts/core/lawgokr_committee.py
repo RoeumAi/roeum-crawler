@@ -596,7 +596,7 @@ def _scoped_outcome(target: str, seq: str, doc_id: str, body: dict, skips, save_
     empty = empty or {}
     if judging_fields_empty(target, field):
         # 연속 3회째면 원본 빈 문서로 기록해 건너뛴다(재확인에서 여전히 비면 시각만 갱신). 1·2회째는 기존처럼 실패로 둔다.
-        count = scope.next_empty_count(empty.get("empty_count"))
+        count = scope.next_empty_count(empty.get("empty_count"), empty.get("empty_at"), datetime.now(KST))
         confirmed = scope.empty_source_confirmed(count)
         if save_to_db:
             try:
@@ -606,7 +606,8 @@ def _scoped_outcome(target: str, seq: str, doc_id: str, body: dict, skips, save_
                 confirmed = False
         if confirmed:
             logger.info("%s 원본 빈 문서(연속 %d회 빈 응답) — 건너뜀", doc_id, count)
-            return {"doc_id": doc_id, "status": "success", "action": "no_change", "empty_source": True}
+            return {"doc_id": doc_id, "status": "success", "action": "no_change", "empty_source": True,
+                    "empty_new": empty.get("verdict") != scope.RECORD_EMPTY_SOURCE}
         raise EmptyJudgingFields(f"law.go.kr Open API 상세에 범위 판정에 쓰는 칸이 모두 비어 있음({target}, 연속 {count}회)")
     if save_to_db and empty.get("verdict") in (scope.RECORD_EMPTY_PENDING, scope.RECORD_EMPTY_SOURCE):
         skips.clear_empty(doc_id)   # 채워진 응답 — 연속 횟수 초기화

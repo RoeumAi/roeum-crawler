@@ -46,3 +46,16 @@ class SummarizeScrapeResultsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EmptySourceCountTest(unittest.TestCase):
+    def test_counts_total_and_new_and_warns_at_threshold(self):
+        from crawl import count_empty_source, empty_source_result
+        from scripts.core.committee_scope import EMPTY_BURST_THRESHOLD, empty_burst
+        rows = [{"status": "success", "action": "no_change", "empty_source": True, "empty_new": i < 5} for i in range(7)]
+        rows.append({"status": "success", "action": "insert"})
+        self.assertEqual(count_empty_source(rows), (7, 5))
+        self.assertEqual(empty_source_result(rows), {"empty_source": 7, "empty_source_new": 5, "empty_source_burst": True})
+        self.assertEqual(empty_source_result([{"status": "success"}]), {})
+        self.assertEqual(EMPTY_BURST_THRESHOLD, 5)
+        self.assertEqual([empty_burst(n) for n in (0, 4, 5, 9)], [False, False, True, True])

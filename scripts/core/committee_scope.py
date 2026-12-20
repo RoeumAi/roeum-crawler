@@ -32,11 +32,31 @@ RECORD_REVIEW, RECORD_EXCLUDED = "review", "out"
 RECORD_EMPTY_PENDING, RECORD_EMPTY_SOURCE = "empty_pending", "empty_source"
 EMPTY_CONFIRM_COUNT = 3
 EMPTY_RECHECK_DAYS = 7
+# 한 실행에서 새로 empty_source 가 된 문서가 이 건수 이상이면 법제처 칸 이름 변경·파싱 깨짐을 의심해 그 실행을 경고로 올린다.
+EMPTY_BURST_THRESHOLD = 5
 
 
-def next_empty_count(previous) -> int:
-    """이번 빈 응답까지 포함한 연속 횟수. 기록이 없거나 값이 없으면 1."""
-    return (int(previous) if previous else 0) + 1
+def next_empty_count(previous, last_at: Optional[str] = None, now: Optional[datetime] = None) -> int:
+    """이번 빈 응답까지 포함한 연속 횟수. 기록이 없거나 값이 없으면 1.
+
+    '연속 3회'는 서로 다른 KST 날짜의 실행 횟수다: 마지막 빈 응답이 오늘(KST)이면 횟수를 올리지 않는다(수동 재실행 방지).
+    """
+    prev = int(previous) if previous else 0
+    if prev and last_at and now is not None:
+        try:
+            last = datetime.fromisoformat(last_at)
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=now.tzinfo)
+            if last.astimezone(now.tzinfo).date() == now.date():
+                return prev
+        except (TypeError, ValueError):
+            pass
+    return prev + 1
+
+
+def empty_burst(new_count: int) -> bool:
+    """한 실행에서 새로 원본 빈 문서가 된 건수가 경고 기준 이상인가."""
+    return new_count >= EMPTY_BURST_THRESHOLD
 
 
 def empty_source_confirmed(count: int) -> bool:

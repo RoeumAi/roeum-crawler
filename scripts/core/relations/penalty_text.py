@@ -274,9 +274,8 @@ def parse_penalties(content: str, today: Optional[str] = None) -> List[dict]:
         if any("준용" in inner for inner in _PAREN.findall(target_text)) or _UNSAFE.search(strip_parentheses(target_text)):
             edges.append({"type": "unparsed", "from": origin, "text": text[:200]})
             continue
-        target_text = before_last_violation(strip_parentheses(target_text)).strip()
         try:
-            refs = parse_targets(target_text)
+            refs = parse_targets(before_last_violation(strip_parentheses(target_text)))
         except Unreadable:
             edges.append({"type": "unparsed", "from": origin, "text": text[:200]})
             continue

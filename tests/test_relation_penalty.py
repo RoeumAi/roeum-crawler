@@ -392,7 +392,7 @@ def test_real_107_article_has_thirteen_targets_and_the_procedure_paragraph_is_ab
 def test_real_108_labour_inspector_has_no_article_target_and_trimmed_text():
     [edge] = real_edges("근로기준법", "108")
     assert (edge["type"], edge["to"], edge["sanction"]) == ("형벌", None, "3년 이하의 징역 또는 5년 이하의 자격정지")
-    assert edge["target_text"] == "노동감독관이 이 법을" == edge["target_text"].strip()
+    assert edge["target_text"] == "노동감독관이 이 법을 위반한 사실을 고의로 묵과하면" == edge["target_text"].strip()
 
 
 def test_real_109_and_113_and_111():

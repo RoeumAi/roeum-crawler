@@ -3,9 +3,11 @@
 단위: 조문은 **항**(머리글+호, 그 항을 덮는 시행일 줄 포함), 별표는 **행**(묶음 글+행 글+금액 칸)과 **시행일 글**(별표마다 하나).
 목록은 `penalty_reviewed.json`(법령 ID별 단위 줄, 한 줄에 단위 하나라 사람이 읽고 PR 로 검토한다)이고, 해시는 공백을 하나로 줄인 글로 만든다.
 글이 바뀌면 그 단위만 해시가 달라져 빠진다. 이 모듈은 파일만 읽고 쓴다(DB 쓰기 없음)."""
+import datetime
 import hashlib
 import json
 import os
+import re
 from typing import Dict, List, Optional
 
 PATH = os.path.join(os.path.dirname(__file__), "penalty_reviewed.json")
@@ -40,6 +42,17 @@ def annex_effective_unit(annex: str) -> str:
     return f"annex:{annex}:effective"
 
 
+def valid_date(value) -> bool:
+    """H3·H4: 시행일은 `YYYY-MM-DD`(달력에 있는 날)만."""
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return False
+    try:
+        datetime.date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
 class Reviewed:
     """검수 목록. `accept_all` 은 시험용(모든 글을 검수한 것으로 본다)."""
 
@@ -57,8 +70,22 @@ class Reviewed:
             if entry.get("hash") != digest:
                 continue
             if entry.get("unit") == unit or (annex is not None and annex_of(entry.get("unit", "")) == annex):
+                if entry.get("effective") is not None and not valid_date(entry["effective"]):
+                    return None      # 모양이 틀린 시행일은 검수로 치지 않는다
                 return entry
         return None
+
+    def invalid(self, law_id: str) -> List[str]:
+        """그 법 검수 줄 가운데 모양이 틀린 것(손으로 고친 파일 대비, H4)."""
+        bad = []
+        for entry in (self.laws.get(law_id) or {}).get("units") or []:
+            if not entry.get("unit") or not str(entry.get("hash", "")).startswith("sha256:"):
+                bad.append(f"{entry.get('unit')}: 단위·해시")
+            elif entry.get("effective") is not None and not valid_date(entry["effective"]):
+                bad.append(f"{entry.get('unit')}: effective {entry.get('effective')!r}")
+            elif entry.get("condition") is not None and not isinstance(entry["condition"], str):
+                bad.append(f"{entry.get('unit')}: condition")
+        return bad
 
     def signature(self, law_id: str) -> str:
         """그 법령의 검수 줄 전체의 해시. 목록이 바뀌면 저장 문서를 다시 계산하게 한다."""

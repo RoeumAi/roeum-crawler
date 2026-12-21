@@ -611,21 +611,19 @@ def parse_penalties(content: str, today: Optional[str] = None, known: Optional[s
 
 
 _HEAD_SHAPE = re.compile(r"^(?:사업주가\s+)?다음\s*각\s*호의\s*어느\s*하나에\s*해당하는\s+(?P<subject>.+?)\s*(?:에게는|에는|는)$")
-_SUBJECT_MODIFIER = re.compile(r"(?:적인|^다시|^또|^반복(?:하여|적으로)?|^계속(?:하여|적으로)?)$")
+# 머리글 주체는 실제 6건에 나오는 모양만 읽는다(H6). 그 밖의 주체("자로서 영리를 목적으로 한 자" 등)는 호를 연결하지 않는다.
+_HEAD_SUBJECTS = frozenset({
+    "자", "사업주", "사용자", "경우", "위반행위를 한 경우",
+    "사업주, 보험사무대행기관, 노무제공플랫폼사업자의 대표자 또는 대리인ㆍ사용인, 그 밖의 종업원",
+    "피보험자, 수급자격자 또는 지급되지 아니한 실업급여의 지급을 청구하는 자",
+})
 
 
 def head_shape_ok(head_before_sanction: str) -> bool:
-    """호가 딸린 항의 머리글(형량 앞)이 "다음 각 호의 어느 하나에 해당하는 [주체](에게는·는)" 전체 모양일 때만 맞다.
-    "제2호의 경우에는"·"상습적인 자" 같은 단서·추가 요건이 끼면 틀리다(G 규칙: 파서 규칙을 늘리지 않고 좁게 읽는다)."""
+    """호가 딸린 항의 머리글(형량 앞)이 "다음 각 호의 어느 하나에 해당하는 [정해진 주체](에게는·는)" 전체 모양일 때만 맞다.
+    단서·추가 요건("제2호의 경우에는", "상습적인 자", "자로서 …한 자")이 끼면 틀리다(파서 규칙을 늘리지 않고 좁게 읽는다)."""
     match = _HEAD_SHAPE.match(" ".join(head_before_sanction.split()))
-    if not match:
-        return False
-    subject = match.group("subject")
-    if re.search(r"\d|제\s*\d", subject):
-        return False
-    if subject == "위반행위를 한 경우":
-        return True
-    return not any(_SUBJECT_MODIFIER.search(word) for word in subject.replace(",", " ").replace("ㆍ", " ").split())
+    return bool(match) and match.group("subject") in _HEAD_SUBJECTS
 
 
 def _after_sanction(text: str, start: int) -> str:
@@ -843,6 +841,7 @@ def parse_fine_schedule(blocks: List[dict], known: Optional[set] = None) -> Dict
     table_no = -1
     before_text = ""
     effective_parts: List[str] = []
+    units: List[dict] = []
     collecting = False
     for block in blocks or []:
         if block.get("kind") != "table" or not block.get("cells"):
@@ -862,12 +861,19 @@ def parse_fine_schedule(blocks: List[dict], known: Optional[set] = None) -> Dict
         table_no += 1
         cells = block["cells"]
         header = _find_header(cells, before_text)
-        before_text = ""
+        unit_line, before_text = before_text, ""
         if not header:
             skipped += 1
             unread.append({"reason": "머리글 없는 표", "text": _text(min(cells, key=lambda c: (c["row"], c["column"])))[:200]})
             continue
         table_rows, table_unread, kinds = _table_rows(_grid(cells), header, table_no, known)
+        # H2: 머리글 줄 전체(단위·차수 글)가 행 단위 해시에 들어간다 — 단위가 바뀌면 그 표의 모든 행이 검수 전이 된다
+        header_text = " ".join(filter(None, [unit_line, *(_text(c) for c in sorted(cells, key=lambda c: (c["row"], c["column"]))
+                                                           if c["row"] <= header["last_row"])]))
+        for built in table_rows:
+            built["unit_text"] = f"{header_text} || {built.get('unit_text', built['text'])}"
+        for rowid, text, label in kinds.get("units", []):   # H1: 파서가 읽었든 못 읽었든 이 표의 모든 검수 단위
+            units.append({"row": rowid, "text": f"{header_text} || {text}", "label": label})
         problem = count_rows(kinds)
         if problem:
             skipped += 1
@@ -878,7 +884,7 @@ def parse_fine_schedule(blocks: List[dict], known: Optional[set] = None) -> Dict
         unread += table_unread
         heads_total += len(kinds["head"])
     return {"rows": rows, "unread": unread, "heads": heads_total, "tables": tables, "skipped_tables": skipped,
-            "effective_text": "\n".join(effective_parts)}
+            "effective_text": "\n".join(effective_parts), "units": units}
 
 
 def count_rows(kinds: Dict[str, list]) -> Optional[str]:
@@ -933,7 +939,7 @@ def _table_rows(grid: Dict[tuple, dict], header: dict, table_no: int, known: Opt
     """표 한 개 → (행들, 못 읽은 것들, 행 분류). 분류 `kinds` 는 `count_rows` 가 센다(C3)."""
     out: List[dict] = []
     unread: List[dict] = []
-    kinds: Dict[str, list] = {"all": [], "row": [], "unread": [], "head": [], "deleted": []}
+    kinds: Dict[str, list] = {"all": [], "row": [], "unread": [], "head": [], "deleted": [], "units": []}
     first = header["last_row"] + 1
     row_ids = sorted({row for row, _ in grid if row >= first})
     records, group, digit_seen = [], None, False
@@ -980,6 +986,7 @@ def _table_rows(grid: Dict[tuple, dict], header: dict, table_no: int, known: Opt
             continue
         kinds["row"].append(r)
         unit_text = " | ".join([rec["group"]["text"] if rec["group"] else "", rec["vtext"], rec["dtext"], rec["btext"], *rec["raw"]])   # 검수 단위(행)의 글
+        kinds["units"].append((rowid, unit_text, rec["vtext"][:60]))
         first_out = len(out)
         vraw = str(rec["vcell"].get("text") or "")
         if "\n" in vraw and len(header["amounts"]) == 1:

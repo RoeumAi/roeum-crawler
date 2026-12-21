@@ -226,7 +226,7 @@ def test_penalty_accept_updates_only_the_file_and_is_idempotent(tmp_path, monkey
     before_db = copy.deepcopy(db["law"].docs), copy.deepcopy(db["law_relation"].docs)
 
     def run(**kw):
-        args = argparse.Namespace(owner="001872", unit=[], effective="", condition="", file=str(target))
+        args = argparse.Namespace(owner="001872", unit=[], effective="", condition="", clear_effective=False, file=str(target))
         for key, value in kw.items():
             setattr(args, key, value)
         return cli.cmd_penalty_accept(args)
@@ -246,3 +246,143 @@ def test_penalty_accept_updates_only_the_file_and_is_idempotent(tmp_path, monkey
     # 목록으로 실제 동기화: 검수한 글만 연결
     summary = penalty.run_penalty_sync(db, apply=False, reviewed=pr.load(str(target)))
     assert summary.as_dict()["review_needed"] == [] or all(n["law"] == "근로기준법" for n in summary.review_needed)
+
+
+# ---------------------------------------------------------------- 리뷰 5차 H1~H6
+def six(name):
+    law = next(x for x in REAL["laws"] if x["name"] == name)
+    return law, law["articles"], annex_of(law), set(law["known_articles"])
+
+
+def pending(law, articles, annexes, known, reviewed=None):
+    return penalty.unreviewed_units(law["law_id"], articles, annexes, known, reviewed or pr.load())
+
+
+def cell_with(blocks, needle):
+    return next(c for b in blocks if b["kind"] == "table" for c in b["cells"] if needle in c["text"])
+
+
+def test_h1_gate_counts_units_before_the_parser_even_when_the_parser_cannot_read_them():
+    law, articles, annexes, known = six("산업안전보건법")
+    assert pending(law, articles, annexes, known) == []
+    blocks = copy.deepcopy(annexes[0]["metadata"]["document_blocks"])
+    cell = next(c for b in blocks if b["kind"] == "table" for c in b["cells"] if c["row"] == 76 and "위반하여" in c["text"])
+    cell["text"] = cell["text"].replace("위반하여", "위반하거나 이를 어겨")      # 파서는 이 행을 unparsed 로 두지만 관문이 먼저 센다
+    found = pending(law, articles, [{**annexes[0], "metadata": {"document_blocks": blocks}}], known)
+    assert [(n["annex"], n["row"]) for n in found] == [("별표35", 76)]
+
+
+def test_h1_effective_line_added_to_an_article_is_a_review_needed_unit():
+    law, articles, annexes, known = six("산업안전보건법")
+    changed = [{**a, "content": a["content"] + "\n[시행일: 2027. 1. 1.] 제168조" if a["article_number"] == "168" else a["content"]} for a in articles]
+    found = pending(law, changed, annexes, known)
+    assert {n["article"] for n in found} == {"168"}
+
+
+def test_h1_changed_annex_effective_text_is_reported_even_though_the_law_is_held():
+    law, articles, annexes, known = six("산업안전보건법")
+    blocks = copy.deepcopy(annexes[0]["metadata"]["document_blocks"])
+    blocks[2]["text"] = blocks[2]["text"].replace("2027년 1월 1일", "2027년 7월 1일")
+    found = pending(law, articles, [{**annexes[0], "metadata": {"document_blocks": blocks}}], known)
+    assert [n["unit"] for n in found] == ["별표35 시행일 글"]
+    db = make_db()
+    penalty.run_penalty_sync(db, apply=True, reviewed=pr.ACCEPT_ALL)
+    held = penalty.run_penalty_sync(db, apply=True, reviewed=pr.Reviewed({"001872": {"units": []}}))      # 실제 연결이 사라져 보류
+    assert held.held_targets and held.review_needed
+
+
+def test_h1_second_day_run_reports_the_same_units_even_though_the_document_is_unchanged():
+    db = make_db()
+    first = penalty.run_penalty_sync(db, apply=True, reviewed=pr.Reviewed({}))
+    second = penalty.run_penalty_sync(db, apply=True, reviewed=pr.Reviewed({}))
+    assert first.review_needed and second.counts["unchanged"] == 1
+    assert second.review_needed == first.review_needed
+
+
+def test_h2_header_unit_change_makes_every_row_of_the_table_unreviewed():
+    law, articles, annexes, known = six("근로기준법")
+    base = [u for u in penalty.review_units(law["law_id"], articles, annexes, known) if u["unit"].startswith("annex:")]
+    blocks = copy.deepcopy(annexes[0]["metadata"]["document_blocks"])
+    table = next(b for b in blocks if b["kind"] == "table")
+    head = [c for c in table["cells"] if c["row"] == 0 and "만원" in c["text"]]
+    assert head
+    for cell in head:
+        cell["text"] = cell["text"].replace("만원", "천원")
+    found = pending(law, articles, [{**annexes[0], "metadata": {"document_blocks": blocks}}], known)
+    assert len([n for n in found if n.get("annex")]) == len([u for u in base if not u["unit"].endswith("effective")])
+
+
+def test_h3_accept_keeps_effective_and_condition_and_rejects_bad_options(tmp_path, monkeypatch, capsys):
+    import argparse
+    from scripts.core.relations import cli
+    db = make_db()
+    monkeypatch.setattr(cli, "_db", lambda: db)
+    target = tmp_path / "reviewed.json"
+
+    def run(**kw):
+        args = argparse.Namespace(owner="001872", unit=[], effective="", condition="", clear_effective=False, file=str(target))
+        for key, value in kw.items():
+            setattr(args, key, value)
+        return cli.cmd_penalty_accept(args)
+    assert run(unit=["annex:별표7:row:3"], effective="2030-01-01", condition="규모별") == 0
+    assert run() == 0                                                  # 옵션 없이 전체를 다시 accept
+    rows = [u for u in json.loads(target.read_text(encoding="utf-8"))["laws"]["001872"]["units"] if u["unit"] == "annex:별표7:row:3"]
+    assert rows[0]["effective"] == "2030-01-01" and rows[0]["condition"] == "규모별"
+    assert run(unit=["annex:별표7:row:3"], clear_effective=True) == 0
+    rows = [u for u in json.loads(target.read_text(encoding="utf-8"))["laws"]["001872"]["units"] if u["unit"] == "annex:별표7:row:3"]
+    assert "effective" not in rows[0] and "condition" not in rows[0]
+    snapshot = target.read_text(encoding="utf-8")
+    assert run(unit=["article:109:1"], effective="2030-01-01") == 2        # 별표 행이 아닌 단위
+    for bad in ("2027-1-1", "2027.01.01", "2027-02-30", "20270101"):
+        assert run(unit=["annex:별표7:row:3"], effective=bad) == 2
+    assert target.read_text(encoding="utf-8") == snapshot
+
+
+def test_h4_a_hand_edited_bad_effective_makes_that_law_fail_and_is_not_trusted():
+    entry = {"unit": "annex:별표7:row:3", "hash": "sha256:x", "effective": "2027-1-1"}
+    reviewed = pr.Reviewed({"001872": {"units": [entry]}})
+    assert reviewed.invalid("001872")
+    assert reviewed.check("001872", "annex:별표7:row:3", "x") is None
+    summary = penalty.run_penalty_sync(make_db(), apply=True, reviewed=reviewed)
+    assert summary.failed_targets == ["relation:penalty:law:001872"]
+
+
+def test_h5_preview_includes_held_laws_with_reason_and_head_column():
+    db = make_db()
+    penalty.run_penalty_sync(db, apply=True, reviewed=pr.ACCEPT_ALL)
+    summary = penalty.run_penalty_sync(db, apply=False, preview=True, reviewed=pr.Reviewed({"001872": {"units": []}}))
+    assert summary.held_targets and summary.previews and summary.previews[0].get("hold_reason")
+    rows = penalty.csv_rows(summary.previews[0])
+    columns = penalty.CSV_COLUMNS
+    assert rows and all(r[columns.index("보류")] for r in rows) and any(r[columns.index("머리글")] for r in rows)
+    assert {r[columns.index("검수")] for r in rows} <= {"검수 전", ""}
+
+
+def test_h6_head_subject_must_be_one_of_the_known_shapes():
+    ok = "제5조(벌칙) 다음 각 호의 어느 하나에 해당하는 자는 1년 이하의 징역에 처한다.\n1. 제3조를 위반한 자"
+    bad = "제5조(벌칙) 다음 각 호의 어느 하나에 해당하는 자로서 영리를 목적으로 한 자는 1년 이하의 징역에 처한다.\n1. 제3조를 위반한 자"
+    assert any(e["type"] != "unparsed" for e in pt.parse_penalties(ok, TODAY, {"3", "5"}))
+    assert all(e["type"] == "unparsed" for e in pt.parse_penalties(bad, TODAY, {"3", "5"}))
+
+
+def test_every_listed_unit_is_a_unit_the_hand_written_answers_cover():
+    """검수 목록의 모든 단위는 정답 파일(사람이 원문과 대조한 것)에 있는 항·행이어야 한다."""
+    import re
+    with open(os.path.join(FIX, "penalty_core6_truth_2026-12-22.json"), encoding="utf-8") as handle:
+        truth = json.load(handle)
+    reviewed = pr.load()
+    for law in REAL["laws"]:
+        covered = set()
+        for number, kinds in truth["articles"][law["name"]].items():
+            covered |= {pr.article_unit(number, 0 if k.split("/")[0] == "-" else int(k.split("/")[0])) for k in kinds}
+        for annex in law["annexes"]:
+            name = annex["article_number"]
+            covered.add(pr.annex_effective_unit(name))
+            for table, rows in truth["annexes"].get(law["name"], {}).items():
+                if table.isdigit():
+                    for key in rows:
+                        m = re.match(r"^(\d+)-(\d+)$", key)
+                        for r in (range(int(m.group(1)), int(m.group(2)) + 1) if m else [int(key.split(".")[0])]):
+                            covered.add(pr.annex_row_unit(name, int(table) * 1000 + r))
+        listed = {e["unit"] for e in reviewed.laws[law["law_id"]]["units"]}
+        assert listed <= covered, (law["name"], sorted(listed - covered)[:5])

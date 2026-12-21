@@ -309,7 +309,8 @@ def test_h2_header_unit_change_makes_every_row_of_the_table_unreviewed():
     for cell in head:
         cell["text"] = cell["text"].replace("만원", "천원")
     found = pending(law, articles, [{**annexes[0], "metadata": {"document_blocks": blocks}}], known)
-    assert len([n for n in found if n.get("annex")]) == len([u for u in base if not u["unit"].endswith("effective")])
+    rows = [u for u in base if ":row:" in u["unit"] and int(u["unit"].rsplit(":", 1)[1]) < 100000]    # 표 밖 글은 머리글과 무관
+    assert rows and {n["row"] for n in found if n.get("annex")} == {u["row"] for u in rows}
 
 
 def test_h3_accept_keeps_effective_and_condition_and_rejects_bad_options(tmp_path, monkeypatch, capsys):
@@ -384,5 +385,131 @@ def test_every_listed_unit_is_a_unit_the_hand_written_answers_cover():
                         m = re.match(r"^(\d+)-(\d+)$", key)
                         for r in (range(int(m.group(1)), int(m.group(2)) + 1) if m else [int(key.split(".")[0])]):
                             covered.add(pr.annex_row_unit(name, int(table) * 1000 + r))
+        covered |= set(truth["annexes"].get(law["name"], {}).get("_non_link_units", []))      # 연결을 만들지 않는 것으로 확인한 단위(표 밖 글·머리글 없는 표·읽지 않는 행)
         listed = {e["unit"] for e in reviewed.laws[law["law_id"]]["units"]}
         assert listed <= covered, (law["name"], sorted(listed - covered)[:5])
+
+
+def test_h7_non_link_units_in_the_answers_really_make_no_links():
+    with open(os.path.join(FIX, "penalty_core6_truth_2026-12-22.json"), encoding="utf-8") as handle:
+        truth = json.load(handle)
+    for law in REAL["laws"]:
+        known = set(law["known_articles"])
+        non_link = {int(u.rsplit(":", 1)[1]) for u in truth["annexes"].get(law["name"], {}).get("_non_link_units", [])}
+        for annex in annex_of(law):
+            edges = penalty.annex_edges(law["law_id"], "D", annex, known, TODAY, pr.ACCEPT_ALL)[0]
+            assert not [e for e in edges if e["type"] != "unparsed" and e["from"]["row"] in non_link], law["name"]
+
+
+def test_h7_every_text_of_the_six_laws_belongs_to_exactly_one_unit():
+    """별표의 모든 칸·줄은(삭제 행·머리글 행만 빼고) 어느 한 단위의 글 안에 들어 있다. 조문은 모든 항이 한 단위다."""
+    def norm(text):
+        return " ".join(str(text or "").split())
+    for law in REAL["laws"]:
+        known = set(law["known_articles"])
+        units = penalty.review_units(law["law_id"], law["articles"], annex_of(law), known)
+        bodies = [norm(u["text"]) for u in units]
+        for article in law["articles"]:
+            keys = {u["paragraph"] for u in units if u.get("article") == article["article_number"]}
+            assert keys == set(pt.article_units(article["content"])), (law["name"], article["article_number"])
+        for annex in law["annexes"]:
+            deleted_rows = set()
+            for block in annex["document_blocks"]:
+                if block["kind"] != "table":
+                    continue
+                for cell in block["cells"]:
+                    if norm(cell["text"]).startswith(("삭제",)) or " 삭제" in norm(cell["text"])[:6]:
+                        deleted_rows.add(cell["row"])
+            for number, block in enumerate(annex["document_blocks"]):
+                if block["kind"] != "table":
+                    texts = [norm(block["text"])]
+                else:
+                    texts = [norm(c["text"]) for c in block["cells"] if c["text"].strip() and c["row"] not in deleted_rows]
+                for text in texts:
+                    assert any(text in body for body in bodies), (law["name"], annex["article_number"], number, text[:60])
+
+
+def test_h7_headless_table_and_outside_lines_and_empty_amount_rows_are_units():
+    law, articles, annexes, known = six("남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률")
+    units = penalty.review_units(law["law_id"], articles, annexes, known)
+    assert any(u["row"] >= 200000 for u in units if "row" in u)                  # 머리글 없는 표 하나가 한 단위
+    law, articles, annexes, known = six("산업안전보건법")
+    blocks = copy.deepcopy(annexes[0]["metadata"]["document_blocks"])
+    blocks.insert(5, {"kind": "text", "text": "가. 새로 끼운 줄"})
+    assert [n["label"] if "label" in n else n["unit"] for n in pending(law, articles, [{**annexes[0], "metadata": {"document_blocks": blocks}}], known)] != []
+    two = copy.deepcopy(annexes[0]["metadata"]["document_blocks"])
+    cell = next(c for b in two if b["kind"] == "table" for c in b["cells"] if "금액" in c["text"] and c["row"] == 0)
+    cell["text"] = "부과액"
+    assert len(pending(law, articles, [{**annexes[0], "metadata": {"document_blocks": two}}], known)) > 100          # 머리글 칸이 바뀌면 그 표의 모든 행
+    three = copy.deepcopy(annexes[0]["metadata"]["document_blocks"])
+    table = next(b for b in three if b["kind"] == "table")
+    target = next(c for c in table["cells"] if c["row"] == 33 and c["column"] >= 3)
+    target["text"] = ""
+    found = pending(law, articles, [{**annexes[0], "metadata": {"document_blocks": three}}], known)
+    assert [n["row"] for n in found] == [33]                                                   # 금액이 빈 행도 단위
+
+
+def test_h8_inherited_group_basis_is_in_the_row_hash():
+    law, articles, annexes, known = six("근로기준법")
+    blocks = copy.deepcopy(annexes[0]["metadata"]["document_blocks"])
+    table = next(b for b in blocks if b["kind"] == "table")
+    group = next(c for c in table["cells"] if c["row"] == 2 and c["column"] == 0)      # "가." 묶음 머리(근거 법 제116조제2항제1호), 하위 행 근거 칸은 빔
+    basis = next(c for c in table["cells"] if c["row"] == 2 and c["column"] == 1)
+    basis["text"] = "법 제9조제2항"
+    found = pending(law, articles, [{**annexes[0], "metadata": {"document_blocks": blocks}}], known)
+    rows = {n["row"] for n in found}
+    assert {r % 1000 for r in rows} == {2, 3, 4}          # 묶음 머리와 근거 칸이 빈 하위 행 모두(다른 묶음은 그대로)
+
+
+def test_h9_csv_lists_every_unreviewed_unit_with_the_accept_ids():
+    db = make_db()
+    summary = penalty.run_penalty_sync(db, apply=False, preview=True, reviewed=pr.Reviewed({}))
+    rows = penalty.csv_rows(summary.previews[0])
+    listed = {r[7].replace("단위 ", "") for r in rows if r[1] == "검수 전 단위"}
+    from scripts.core.relations.sync import build_resolver, load_owners
+    owners = load_owners(db, "all")
+    owner = next(o for o in owners if o.law_id == "001872")
+    decree = penalty._decree_of(owner, build_resolver(owners), {o.law_id: o for o in owners})
+    articles, annexes, known, _s, _i = penalty._read(db, owner, decree)
+    assert listed == {u["unit"] for u in penalty.review_units("001872", articles, annexes, known)}
+    law, articles2, annexes2, known2 = six("산업안전보건법")
+    blocks = copy.deepcopy(annexes2[0]["metadata"]["document_blocks"])
+    blocks.insert(1, {"kind": "text", "text": "[시행일: 2030. 1. 1.] 가목"})
+    assert pending(law, articles2, [{**annexes2[0], "metadata": {"document_blocks": blocks}}], known2)
+
+
+def test_h10_accept_stops_when_it_would_change_or_drop_a_row_with_effective_or_condition(tmp_path, monkeypatch, capsys):
+    import argparse
+    from scripts.core.relations import cli
+    db = make_db()
+    monkeypatch.setattr(cli, "_db", lambda: db)
+    target = tmp_path / "reviewed.json"
+
+    def run(**kw):
+        args = argparse.Namespace(owner="001872", unit=[], effective="", condition="", clear_effective=False, file=str(target))
+        for key, value in kw.items():
+            setattr(args, key, value)
+        return cli.cmd_penalty_accept(args)
+    assert run(unit=["annex:별표7:row:3"], effective="2030-01-01", condition="규모별") == 0
+    assert run() == 0
+    for row in db["law"].docs:                                      # 별표 글이 바뀐다
+        blocks = (row.get("metadata") or {}).get("document_blocks")
+        if blocks:
+            for block in blocks:
+                for cell in block.get("cells", []):
+                    if cell["row"] == 3 and cell["column"] == 0:
+                        cell["text"] += " 개정"
+    snapshot = target.read_text(encoding="utf-8")
+    assert run() == 2 and target.read_text(encoding="utf-8") == snapshot          # 옵션 없이는 멈춘다
+    assert "annex:별표7:row:3" in capsys.readouterr().err
+    assert run(unit=["annex:별표7:row:3"], clear_effective=True) == 0
+    entries = [u for u in json.loads(target.read_text(encoding="utf-8"))["laws"]["001872"]["units"] if u["unit"] == "annex:별표7:row:3"]
+    assert len(entries) == 1 and "effective" not in entries[0]
+    assert run() == 0
+
+
+def test_h11_item_after_a_parenthesis_without_an_article_is_unreadable():
+    with pytest.raises(pt.Unreadable):
+        pt.read_sentence("제38조제1항제1호(제9조에서 준용하는 경우를 포함한다) 및 제2호를 위반한 자", {"38", "9"})
+    assert [(x["article"], x["paragraph"], x["item"]) for _r, x in pt.read_sentence("제38조제1항제1호 및 제2호를 위반한 자", {"38"})] == [("38", 1, 1), ("38", 1, 2)]
+    assert [x["paragraph"] for _r, x in pt.read_sentence("제38조제1항(제9조에서 준용하는 경우를 포함한다)ㆍ제2항을 위반한 자", {"38"})] == [1, 2]

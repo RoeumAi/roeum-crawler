@@ -128,11 +128,17 @@ def dump(laws: Dict[str, dict], path: str = PATH) -> None:
         handle.write("\n".join(lines) + "\n")
 
 
-def merge(laws: Dict[str, dict], law_id: str, name: str, units: List[dict]) -> Dict[str, dict]:
-    """같은 열쇠(`entry_key`)는 새 줄로 바꾸고(번호만 바뀐 별표 행은 한 줄), 없는 것은 더한다. 넣은 순서를 지킨다."""
+def merge(laws: Dict[str, dict], law_id: str, name: str, units: List[dict], remove_ids: Optional[List[str]] = None) -> Dict[str, dict]:
+    """같은 열쇠(`entry_key`)는 새 줄로 바꾸고, 같은 단위 이름인데 글(해시)이 달라진 옛 줄은 없앤다(한 단위에 줄 하나). 넣은 순서를 지킨다.
+    `remove_ids` 는 목록에만 남은 줄을 이름으로 지운다."""
     law = laws.setdefault(law_id, {"name": name, "units": []})
     law["name"] = name
-    merged: Dict[str, dict] = {entry_key(e): e for e in law["units"]}
+    new_ids = {u["unit"] for u in units} | set(remove_ids or [])
+    merged: Dict[str, dict] = {}
+    for entry in law["units"]:
+        if entry.get("unit") in new_ids and entry_key(entry) not in {entry_key(u) for u in units}:
+            continue
+        merged[entry_key(entry)] = entry
     for unit in units:
         merged[entry_key(unit)] = unit
     law["units"] = list(merged.values())

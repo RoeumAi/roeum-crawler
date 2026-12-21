@@ -320,14 +320,45 @@
     "40": "B 99",
     "41": "B 99",
     "42": "-"
-   }
+   },
+   "_non_link_units": [
+    "annex:별표7:row:100000",
+    "annex:별표7:row:100001",
+    "annex:별표7:row:100002",
+    "annex:별표7:row:100003",
+    "annex:별표7:row:100004",
+    "annex:별표7:row:100005",
+    "annex:별표7:row:100006",
+    "annex:별표7:row:100007",
+    "annex:별표7:row:100008",
+    "annex:별표7:row:100009",
+    "annex:별표7:row:100010",
+    "annex:별표7:row:2",
+    "annex:별표7:row:6",
+    "annex:별표7:row:10",
+    "annex:별표7:row:14",
+    "annex:별표7:row:17",
+    "annex:별표7:row:24",
+    "annex:별표7:row:33",
+    "annex:별표7:row:38"
+   ]
   },
   "최저임금법": {
    "0": {
     "1.a": "V 11",
     "1.b": "B 25",
     "1.c": "B 26:2"
-   }
+   },
+   "_non_link_units": [
+    "annex:별표:row:100000",
+    "annex:별표:row:100001",
+    "annex:별표:row:100002",
+    "annex:별표:row:100003",
+    "annex:별표:row:100004",
+    "annex:별표:row:100005",
+    "annex:별표:row:100006",
+    "annex:별표:row:100007"
+   ]
   },
   "근로자퇴직급여 보장법": {
    "0": {
@@ -345,7 +376,23 @@
     "7": "B 33:5",
     "8": "V 33:6",
     "9": "B 35"
-   }
+   },
+   "_non_link_units": [
+    "annex:별표3:row:100000",
+    "annex:별표3:row:100001",
+    "annex:별표3:row:100002",
+    "annex:별표3:row:100003",
+    "annex:별표3:row:100004",
+    "annex:별표3:row:100005",
+    "annex:별표3:row:100006",
+    "annex:별표3:row:100007",
+    "annex:별표3:row:100008",
+    "annex:별표3:row:100009",
+    "annex:별표3:row:100010",
+    "annex:별표3:row:100012",
+    "annex:별표3:row:100013",
+    "annex:별표3:row:200001"
+   ]
   },
   "고용보험법": {
    "0": {
@@ -363,10 +410,48 @@
     "16": "B 108:3[H3]",
     "17": "B 109:1[H3]",
     "18": "B 109:1[H3]"
-   }
+   },
+   "_non_link_units": [
+    "annex:별표3:row:100000",
+    "annex:별표3:row:100001",
+    "annex:별표3:row:100002",
+    "annex:별표3:row:100003",
+    "annex:별표3:row:100004",
+    "annex:별표3:row:100005",
+    "annex:별표3:row:100006",
+    "annex:별표3:row:100007",
+    "annex:별표3:row:100008",
+    "annex:별표3:row:100009",
+    "annex:별표3:row:100010",
+    "annex:별표3:row:100011",
+    "annex:별표3:row:100012",
+    "annex:별표3:row:100013",
+    "annex:별표3:row:2",
+    "annex:별표3:row:5",
+    "annex:별표3:row:8"
+   ]
   },
   "남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률": {
-   "all": "U 표에 머리글이 없고 쪽마다 잘려 있음(4개 표)"
+   "all": "U 표에 머리글이 없고 쪽마다 잘려 있음(4개 표)",
+   "_non_link_units": [
+    "annex:별표:row:100000",
+    "annex:별표:row:100001",
+    "annex:별표:row:100002",
+    "annex:별표:row:100003",
+    "annex:별표:row:100004",
+    "annex:별표:row:100005",
+    "annex:별표:row:100006",
+    "annex:별표:row:100007",
+    "annex:별표:row:100008",
+    "annex:별표:row:100009",
+    "annex:별표:row:100010",
+    "annex:별표:row:100011",
+    "annex:별표:row:100012",
+    "annex:별표:row:200000",
+    "annex:별표:row:200001",
+    "annex:별표:row:200002",
+    "annex:별표:row:200003"
+   ]
   },
   "산업안전보건법": {
    "0": {
@@ -497,7 +582,29 @@
     "46-48": "V 42:6",
     "60": "B 49:1~전단",
     "61": "B 49:1~후단"
-   }
+   },
+   "_non_link_units": [
+    "annex:별표35:row:100000",
+    "annex:별표35:row:100004",
+    "annex:별표35:row:100005",
+    "annex:별표35:row:100006",
+    "annex:별표35:row:100007",
+    "annex:별표35:row:100008",
+    "annex:별표35:row:100009",
+    "annex:별표35:row:100010",
+    "annex:별표35:row:100011",
+    "annex:별표35:row:100012",
+    "annex:별표35:row:100013",
+    "annex:별표35:row:100014",
+    "annex:별표35:row:100015",
+    "annex:별표35:row:100016",
+    "annex:별표35:row:100017",
+    "annex:별표35:row:100018",
+    "annex:별표35:row:100019",
+    "annex:별표35:row:100020",
+    "annex:별표35:row:100021",
+    "annex:별표35:row:100022"
+   ]
   }
  }
 }

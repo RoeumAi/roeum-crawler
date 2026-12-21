@@ -133,19 +133,35 @@ def cmd_penalty_accept(args) -> int:
     if incomplete:
         print("저장이 덜 끝난 행이 있어 검수 단위를 만들 수 없습니다", file=sys.stderr)
         return 2
-    units = penalty.review_units(owner.law_id, articles, annexes, known)
+    all_units = penalty.review_units(owner.law_id, articles, annexes, known)
+    units = all_units
+    laws = penalty_reviewed.load_raw(args.file or penalty_reviewed.PATH)
+    listed = (laws.get(owner.law_id) or {}).get("units") or []
+    now_keys = {penalty_reviewed.entry_key(u) for u in all_units}
+    stale_ids = {e["unit"] for e in listed if penalty_reviewed.entry_key(e) not in now_keys}      # 글이 바뀌었거나 없어져 목록에만 남은 줄
     wanted = set(args.unit or [])
+    removing = set()
     if wanted:
         missing = wanted - {u["unit"] for u in units}
-        if missing:
-            print(f"없는 단위: {sorted(missing)}", file=sys.stderr)
+        removing = {w for w in missing if w in stale_ids and args.clear_effective}      # 목록에만 남은 줄은 --clear-effective 로 지운다
+        if missing - removing:
+            print(f"없는 단위: {sorted(missing - removing)}", file=sys.stderr)
             return 2
         units = [u for u in units if u["unit"] in wanted]
+    # H10: 시행일·조건이 적힌 줄이 바뀌거나 없어지는데 사람이 알고 하는 것이 아니면 멈춘다
+    scope = {u["unit"] for u in units} if wanted else None
+    lost = [e for e in listed if (e.get("effective") or e.get("condition")) and e["unit"] in stale_ids
+            and (scope is None or e["unit"] in scope or e["unit"] in removing)
+            and e["unit"] not in removing]
+    if lost and not (args.effective or args.condition or args.clear_effective):
+        print("시행일·조건이 적힌 검수 줄이 바뀌거나 없어집니다 — 어떻게 할지 정해 주세요(--unit <단위> 와 --effective/--condition 또는 --clear-effective):", file=sys.stderr)
+        for e in lost:
+            print(f"  {e['unit']}  시행일 {e.get('effective')}  조건 {e.get('condition')}", file=sys.stderr)
+        return 2
     options = bool(args.effective or args.condition or args.clear_effective)
     if options and not all(penalty_reviewed.annex_of(u["unit"]) is not None for u in units):
         print("--effective·--condition·--clear-effective 는 별표 행 단위(--unit annex:<별표>:row:<번호>)에만 쓸 수 있습니다", file=sys.stderr)
         return 2
-    laws = penalty_reviewed.load_raw(args.file or penalty_reviewed.PATH)
     current = {penalty_reviewed.entry_key(e): e for e in (laws.get(owner.law_id) or {}).get("units") or []}
     wanted_fields = ("unit", "label", "hash", "effective", "condition")
     changed, seen = [], set()
@@ -168,7 +184,7 @@ def cmd_penalty_accept(args) -> int:
     print(f"{owner.name}: 단위 {len(units)}개 중 새로 넣거나 바뀐 것 {len(changed)}개")
     for unit in changed[:50]:
         print(f"  {unit['unit']}  {unit['label']}" + (f"  (시행일 {unit['effective']})" if unit.get("effective") else ""))
-    penalty_reviewed.merge(laws, owner.law_id, owner.name, changed)
+    penalty_reviewed.merge(laws, owner.law_id, owner.name, changed, sorted(removing))
     penalty_reviewed.dump(laws, args.file or penalty_reviewed.PATH)
     print(f"{args.file or penalty_reviewed.PATH} 를 고쳤습니다(DB 쓰기 없음). PR 로 검토하세요.")
     return 0

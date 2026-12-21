@@ -206,6 +206,9 @@ def _build_refs(toks: List[tuple], known: Optional[set], prior: Optional[List[di
             raise Unreadable("조 없이 항·호·부분이 나온다")
         elif kind == "para":
             state["entries"].append({"paragraph": value, "item": None, "part": None})
+        elif kind in ("item", "part") and not state["entries"] and state["emitted"] and any(t[0] == "cond" for t in toks[:index]) \
+                and toks[index - 1][0] in ("cond", "sep") and any(t[0] == "cond" for t in toks[max(0, index - 3):index]):
+            raise Unreadable("괄호 조건 뒤에 조 없이 호·부분이 이어진다")   # H11: 앞 표기의 항을 물려받게 하지 않는다
         elif kind == "item":
             entries = state["entries"]
             if entries and entries[-1]["item"] is None and entries[-1]["part"] is None:
@@ -843,7 +846,7 @@ def parse_fine_schedule(blocks: List[dict], known: Optional[set] = None) -> Dict
     effective_parts: List[str] = []
     units: List[dict] = []
     collecting = False
-    for block in blocks or []:
+    for block_no, block in enumerate(blocks or []):
         if block.get("kind") != "table" or not block.get("cells"):
             text = " ".join(str(block.get("text") or "").split())
             if "[시행일" in text or "[ 시행일" in text:
@@ -853,6 +856,8 @@ def parse_fine_schedule(blocks: List[dict], known: Optional[set] = None) -> Dict
                 effective_parts.append(text)
             else:
                 collecting = False
+                if text:   # H7: 표 밖의 모든 글(제목·일반기준·단위·표 밖으로 나온 줄)도 한 단위
+                    units.append({"row": 100000 + block_no, "kind": "text", "label": text[:40], "text": text})
             if table_no >= 0 and re.match(r"^(?:[가-힣](?:의\d+)?\s*\.|\d+\s*\))\s", text):
                 unread.append({"reason": "표 밖으로 나온 행", "text": text[:200]})
             elif "단위" in text:
@@ -863,6 +868,8 @@ def parse_fine_schedule(blocks: List[dict], known: Optional[set] = None) -> Dict
         header = _find_header(cells, before_text)
         unit_line, before_text = before_text, ""
         if not header:
+            units.append({"row": 200000 + table_no, "kind": "table", "label": f"머리글 없는 표 {table_no}",
+                          "text": " | ".join(_text(c) for c in sorted(cells, key=lambda c: (c["row"], c["column"])))})
             skipped += 1
             unread.append({"reason": "머리글 없는 표", "text": _text(min(cells, key=lambda c: (c["row"], c["column"])))[:200]})
             continue
@@ -871,9 +878,9 @@ def parse_fine_schedule(blocks: List[dict], known: Optional[set] = None) -> Dict
         header_text = " ".join(filter(None, [unit_line, *(_text(c) for c in sorted(cells, key=lambda c: (c["row"], c["column"]))
                                                            if c["row"] <= header["last_row"])]))
         for built in table_rows:
-            built["unit_text"] = f"{header_text} || {built.get('unit_text', built['text'])}"
-        for rowid, text, label in kinds.get("units", []):   # H1: 파서가 읽었든 못 읽었든 이 표의 모든 검수 단위
-            units.append({"row": rowid, "text": f"{header_text} || {text}", "label": label})
+            built["unit_text"] = f"{header_text} || {built['unit_text']}"
+        for rowid, text, label in kinds.get("units", []):   # H1: 파서가 읽었든 못 읽었든 이 표의 모든 검수 단위(삭제 행만 뺀다)
+            units.append({"row": rowid, "kind": "row", "text": f"{header_text} || {text}", "label": label})
         problem = count_rows(kinds)
         if problem:
             skipped += 1
@@ -969,6 +976,11 @@ def _table_rows(grid: Dict[tuple, dict], header: dict, table_no: int, known: Opt
         r = rec["r"]
         rowid = table_no * 1000 + r
         kinds["all"].append(r)
+        own_cells = {id(c): c for (rr, _cc), c in grid.items() if rr == r and c["row"] == r}.values()
+        unit_text = " | ".join([rec["group"]["text"] if rec["group"] else "", rec["group"]["basis"] if rec["group"] else "",
+                                *(_text(c) for c in sorted(own_cells, key=lambda c: c["column"]))])     # H7·H8: 행의 모든 칸 + 물려받은 묶음 글·근거
+        if not rec["deleted"]:
+            kinds["units"].append((rowid, unit_text, rec["vtext"] or rec["dtext"]))
         following = records[index + 1] if index + 1 < len(records) else None
         if rec["vcell"] is None:
             kinds["unread"].append(r)
@@ -985,8 +997,6 @@ def _table_rows(grid: Dict[tuple, dict], header: dict, table_no: int, known: Opt
                 unread.append({"reason": "금액 칸이 비어 있음", "text": f"{rec['vtext']} {rec['dtext']}".strip()[:200], "row": rowid})
             continue
         kinds["row"].append(r)
-        unit_text = " | ".join([rec["group"]["text"] if rec["group"] else "", rec["vtext"], rec["dtext"], rec["btext"], *rec["raw"]])   # 검수 단위(행)의 글
-        kinds["units"].append((rowid, unit_text, rec["vtext"][:60]))
         first_out = len(out)
         vraw = str(rec["vcell"].get("text") or "")
         if "\n" in vraw and len(header["amounts"]) == 1:

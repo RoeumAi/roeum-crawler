@@ -229,9 +229,10 @@ def review_units(law_id: str, articles: List[dict], annexes: List[dict], known: 
         if result.get("effective_text"):
             out.append({"unit": penalty_reviewed.annex_effective_unit(annex), "label": f"{annex} 시행일 글", "text": result["effective_text"],
                         "annex": annex, "row": None})
-        for line in result["units"]:   # H1: 파서가 읽었는지와 상관없이 표의 모든 행
+        for line in result["units"]:   # H1·H7: 파서가 읽었는지와 상관없이 별표의 모든 글(삭제 행만 뺀다)
+            where = {"row": f"행{line['row'] % 1000}(표 {line['row'] // 1000})", "text": "표 밖 글", "table": ""}[line["kind"]]
             out.append({"unit": penalty_reviewed.annex_row_unit(annex, line["row"]),
-                        "label": f"{annex} 행{line['row'] % 1000}(표 {line['row'] // 1000}) {line['label'][:40]}",
+                        "label": f"{annex} {where} {line['label'][:40]}".replace("  ", " ").strip(),
                         "text": line["text"], "row": line["row"], "annex": annex})
     for unit in out:
         unit["hash"] = penalty_reviewed.text_hash(unit["text"])
@@ -243,7 +244,8 @@ def unreviewed_units(law_id: str, articles: List[dict], annexes: List[dict], kno
     out = []
     for unit in review_units(law_id, articles, annexes, known):
         if reviewed.check(law_id, unit["unit"], unit["text"]) is None:
-            found = {"law_id": law_id, "unit": unit["label"].split("(")[0] if "annex" in unit else unit["label"]}
+            found = {"law_id": law_id, "unit": unit["label"].split("(")[0] if "annex" in unit else unit["label"],
+                     "id": unit["unit"], "text": unit["text"]}
             for key in ("article", "paragraph", "annex", "row"):
                 if key in unit:
                     found[key] = unit[key]
@@ -366,7 +368,7 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
             articles, annexes, known, annexes_skipped, incomplete = _read(database, owner, decree)
             # H1: 관문은 파서·보류·unchanged 보다 먼저, 모든 단위를 센다 — 알림은 그 법이 보류돼도 매일 계속 나온다
             pending_review = unreviewed_units(owner.law_id, articles, annexes, known, reviewed)
-            summary.review_needed += [{k: v for k, v in n.items() if k != "law_id"} | {"law": owner.name} for n in pending_review]
+            summary.review_needed += [{k: v for k, v in n.items() if k not in ("law_id", "text")} | {"law": owner.name} for n in pending_review]
             bad = reviewed.invalid(owner.law_id)
             if bad:   # H4: 목록 파일을 손으로 고쳐 모양이 틀리면 그 법은 실패로 센다
                 logger.warning("검수 목록 모양이 틀려 계산 실패: %s %s", target, bad[:3])
@@ -406,6 +408,8 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
                 logger.warning("과태료 별표에서 읽은 행이 없어 저장 보류: %s", target)
                 summary.held_targets.append(target)
                 hold_reason = "별표에서 읽은 과태료기준 행이 없음"
+            if preview:   # H9: 검수 전 단위는 하나도 빠짐없이 CSV 에 한 줄씩(연결이 없는 시행일 글·시행 전 항·못 읽은 행 포함)
+                new_doc["unreviewed"] = pending_review
             if hold_reason:
                 if preview:   # H5: 미리 보기(CSV)는 보류된 법도 싣고 이유를 적는다
                     new_doc["hold_reason"] = hold_reason
@@ -489,5 +493,8 @@ def csv_rows(document: dict) -> List[List[str]]:
             notes.append(f"조건: {edge['condition']}")
         rows.append([name, edge["type"], source, _article(to), _clause(to, with_article=False), sanction,
                      text[:200], " / ".join(n for n in notes if n), edge.get("review", ""), edge.get("head", ""),
+                     document.get("hold_reason", "")])
+    for unit in document.get("unreviewed") or []:   # H9: `penalty-accept --unit` 이 받는 단위와 같은 목록
+        rows.append([name, "검수 전 단위", unit["unit"], "", "", "", str(unit.get("text", ""))[:200], f"단위 {unit['id']}", "검수 전", "",
                      document.get("hold_reason", "")])
     return rows

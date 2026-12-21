@@ -324,3 +324,103 @@ def test_every_link_carries_the_text_of_its_clause():
     [edge] = fine("제9조(과태료)\n① 제3조를 위반한 자에게는 100만원 이하의 과태료를 부과한다.")
     assert edge["text"].startswith("제3조를 위반한 자")
     assert all("text" in r for r in pt.parse_fine_schedule(merged("가. 법 제3조를 위반한 경우", [("", "10")]))["rows"])
+
+
+# ---------------------------------------------------------------- 리뷰 2차 R1~R10 (합성 문장)
+def only(edges):
+    return [e["type"] for e in edges]
+
+
+@pytest.mark.parametrize("text", [
+    "「근로기준법」 제36조를 위반한 자는 1년 이하의 징역에 처한다.",
+    "근로기준법 제36조를 위반한 자는 1년 이하의 징역에 처한다.",
+    "같은 법 제36조를 위반한 자는 1년 이하의 징역에 처한다.",
+])
+def test_r1_other_law_name_before_the_target_is_unparsed(text):
+    assert only(fine(f"제9조(벌칙)\n{text}")) == ["unparsed"]
+    assert only(fine("제9조(벌칙)\n이 법 제36조를 위반한 자는 1년 이하의 징역에 처한다.")) == ["형벌"]      # "이 법"은 예외
+
+
+def test_r1_annex_decree_article_is_not_linked_to_the_act():
+    [row] = pt.parse_fine_schedule(table([["가. 영 제5조를 위반한 경우", "법 제9조제1항", "", "1", "2", "3"]]))["rows"]
+    assert row["refs"] is None
+    [row] = pt.parse_fine_schedule(table([["가. 법 제5조를 위반한 경우", "법 제9조제1항", "", "1", "2", "3"]]))["rows"]
+    assert row["refs"] is not None
+
+
+@pytest.mark.parametrize("text", [
+    "제5조를 위반한 자 및 제6조를 위반한 자는 1년 이하의 징역에 처한다.",
+    "제5조를 위반하여 신고를 하지 아니한 자, 제6조를 위반하여 보고를 하지 아니한 자는 1년 이하의 징역에 처한다.",
+])
+def test_r2_a_second_violation_after_the_first_is_unparsed(text):
+    assert only(fine(f"제9조(벌칙)\n{text}")) == ["unparsed"]
+
+
+def test_r2_a_mok_inside_an_item_is_unparsed_and_modifier_articles_are_allowed():
+    content = "제9조(벌칙)\n다음 각 호의 어느 하나에 해당하는 자는 1년 이하의 징역에 처한다.\n1. 제5조를 위반한 자\n가. 신고를 하지 아니한 경우\n나. 보고를 하지 아니한 경우"
+    assert only(fine(content)) == ["unparsed"]
+    [edge] = fine("제9조(벌칙)\n제5조를 위반하여 제6조에 따른 자료를 내지 아니한 자는 1년 이하의 징역에 처한다.")
+    assert edge["type"] == "형벌" and edge["to"]["article"] == "5"                 # 꾸밈 "에 따른"은 허용
+
+
+def test_r3_text_after_the_sanction_with_another_article_or_sanction_is_unparsed():
+    assert only(fine("제9조(벌칙)\n제5조를 위반한 자는 1년 이하의 징역에 처한다. 다만, 제6조를 위반한 자는 3년 이하의 징역에 처한다.")) == ["unparsed"]
+    head = "제9조(벌칙)\n① 다음 각 호의 어느 하나에 해당하는 자는 1년 이하의 징역에 처한다. 다만, 제3호는 3년 이하의 징역에 처한다.\n1. 제5조를 위반한 자"
+    assert only(fine(head)) == ["unparsed"]
+    ok = "제9조(벌칙)\n① 다음 각 호의 어느 하나에 해당하는 자는 1년 이하의 징역에 처한다. 이 경우 제3조는 적용하지 아니한다.\n1. 제5조를 위반한 자"
+    assert only(fine(ok)) == ["형벌"]                       # 호가 있는 머리글은 다른 형량이 있을 때만
+
+
+def test_r4_same_article_follows_the_open_article():
+    refs = pt.parse_targets("제5조제1항, 제6조 및 같은 조 제2항")
+    assert [(r["article"], r["paragraph"]) for r in refs] == [("5", 1), ("6", None), ("6", 2)]
+
+
+@pytest.mark.parametrize("text", [
+    "제10조에 따라 등록한 자가 보고를 하지 아니한 경우",
+    "제10조에 따라 허가를 받은 자가 검사를 방해한 경우",
+])
+def test_r5_qualifier_after_ey_ttareun_is_unparsed(text):
+    with pytest.raises(pt.Unreadable):
+        pt.read_sentence(text)
+    assert read("제10조에 따른 명령을 이행하지 아니한 자") == [("basis", "10", None, None, None, None)]           # 문장 끝의 "…한 자"는 해당 없음
+
+
+@pytest.mark.parametrize("line", [
+    "[시행일 미지정] 제9조제2호",
+    "[시행일] 제55조제2항의 개정규정은 공포 후 1년이 지난 날부터 시행한다.",
+])
+def test_r6_unreadable_effective_date_text_makes_the_article_unparsed(line):
+    assert only(fine(f"제9조(벌칙)\n① 제3조를 위반한 자는 1년 이하의 징역에 처한다.\n{line}")) == ["unparsed"]
+
+
+def test_r6_effective_date_at_the_end_of_an_item_line_is_unparsed():
+    content = "제9조(벌칙)\n① 다음 각 호의 어느 하나에 해당하는 자는 1년 이하의 징역에 처한다.\n1. 제3조를 위반한 자 [시행일: 2027. 1. 1.]"
+    assert only(fine(content)) == ["unparsed"]
+
+
+def test_r7_ratio_or_a_previous_sanction_fragment_before_the_sanction_is_unparsed():
+    assert only(fine("제9조(벌칙)\n제3조를 위반하여 이익을 얻은 자는 이익의 5배 이하의 벌금 또는 1억원 이하의 벌금에 처한다.")) == ["unparsed"]
+    assert only(fine("제9조(벌칙)\n제3조를 위반한 자는 이익의 100분의 50 이하의 벌금에 처한다.")) == ["unparsed"]
+
+
+def test_r8_annex_ranges_expand_with_the_current_article_list():
+    known = {"43", "43.2", "44", "44.2", "45"}
+    [row] = pt.parse_fine_schedule(table([["가. 법 제43조부터 제45조까지를 위반한 경우", "법 제9조제1항", "", "1", "2", "3"]]), known)["rows"]
+    assert [ref["article"] for _, ref in row["refs"]] == ["43", "43.2", "44", "44.2", "45"]
+
+
+def test_r9_a_data_row_that_mentions_1cha_or_geumaek_is_not_a_header():
+    [first] = pt.parse_fine_schedule(table([["가. 법 제5조에 따른 1차 시정명령을 이행하지 않은 경우", "법 제9조제1항", "", "10", "20", "30"]]))["rows"]
+    assert first["amounts"] == ["10", "20", "30"] and first["refs"] == [("basis", {"article": "5", "paragraph": None, "item": None, "part": None})]
+    single = [{"kind": "table", "cells": [{"row": 0, "column": 0, "text": "위반행위"}, {"row": 0, "column": 1, "text": "근거 법조문"},
+                                          {"row": 0, "column": 2, "text": "과태료 금액(만원)"},
+                                          {"row": 1, "column": 0, "text": "가. 법 제5조를 위반하여 금액을 적지 않은 경우"}, {"row": 1, "column": 1, "text": "법 제9조제1항"},
+                                          {"row": 1, "column": 2, "text": "100"}]}]
+    [row] = pt.parse_fine_schedule(single)["rows"]
+    assert row["amount_text"] == ["100"] and row["refs"] is not None
+
+
+def test_r10_sub_row_whose_own_article_cannot_be_read_is_unparsed_not_the_group():
+    rows = pt.parse_fine_schedule(merged("저. 법 제42조를 위반한 경우", [("1) 법 제42조제5항에서 정한 서류를 갖추어 두지 않은 경우", "300")]))["rows"]
+    assert rows[0]["refs"] is None

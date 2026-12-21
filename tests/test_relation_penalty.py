@@ -139,7 +139,8 @@ def test_apply_writes_one_document_with_edges_and_dependencies():
     [stored] = db["law_relation"].docs
     assert stored["_id"] == "penalty:law:001872" and stored["kind"] == "penalty" and summary.as_dict()["failed"] == 0
     assert stored["owner"]["law_id"] == "001872" and stored["parser_version"] == penalty_text.PENALTY_PARSER_VERSION
-    assert stored["source"]["depends_on"] == {"law:003058": "270551", "law:003058:별표7": "h1"}
+    assert set(stored["source"]["depends_on"]) == {"law:003058", "law:003058:별표7"} and stored["source"]["depends_on"]["law:003058"] == "270551"
+    assert stored["source"]["depends_on"]["law:003058:별표7"].startswith("sha256:")      # R14: 표에서 만든 해시
     assert stored["source"]["penalty_parser"] == penalty_text.PENALTY_PARSER_VERSION and stored["source"]["type"] == "parsed"
     by_type = {}
     for edge in stored["edges"]:
@@ -167,15 +168,15 @@ def test_second_run_writes_nothing_and_changes_keep_updated_at():
 def test_annex_hash_change_rebuilds_even_when_everything_else_is_the_same():
     db = make_db()
     penalty.run_penalty_sync(db, apply=True)
+    first = copy.deepcopy(db["law_relation"].docs[0])
     changed = [dict(c) for c in next(b for b in copy.deepcopy(BLOCKS) if b["kind"] == "table")["cells"]]
     next(c for c in changed if c["row"] == 5 and c["column"] == 2)["text"] = "40"
     annex = next(r for r in db["law"].docs if r.get("article_number") == "별표7")
-    annex["content_hash"] = "h2"
     annex["metadata"]["document_blocks"] = [{"kind": "table", "cells": changed}]
     summary = penalty.run_penalty_sync(db, apply=True)
     assert summary.counts["updated"] == 1
     stored = db["law_relation"].docs[0]
-    assert stored["source"]["depends_on"]["law:003058:별표7"] == "h2"
+    assert stored["source"]["depends_on"]["law:003058:별표7"] != first["source"]["depends_on"]["law:003058:별표7"]
     assert next(e for e in stored["edges"] if e["type"] == "과태료기준" and e["from"]["row"] == 5)["amounts"][0] == "40"
 
 
@@ -473,3 +474,50 @@ def test_s5_range_over_branch_articles_expands_with_the_current_article_list():
     with pytest.raises(penalty_text.Unreadable):
         penalty_text.parse_targets("제43조부터 제50조까지", known)                        # 끝 조가 현행 조문에 없다
     assert [r["article"] for r in penalty_text.parse_targets("제43조부터 제45조까지")] == ["43", "44", "45"]   # 목록이 없으면 옛 방식(정수 조만)
+
+
+# ---------------------------------------------------------------- 리뷰 2차 저장 R11~R14
+def test_r11_all_links_turning_into_unparsed_is_held_even_though_the_edge_count_is_the_same(monkeypatch):
+    db = make_db()
+    penalty.run_penalty_sync(db, apply=True)
+    before = copy.deepcopy(db["law_relation"].docs)
+    real = penalty_text.parse_penalties_dated
+
+    def all_unparsed(content, today=None, known=None):
+        edges, pending = real(content, today, known)
+        return [{"type": "unparsed", "from": e["from"], "text": "", "reason": "시험"} for e in edges], pending
+    monkeypatch.setattr(penalty_text, "parse_penalties_dated", all_unparsed)
+    for row in db["law"].docs:                       # 글이 달라져야 다시 계산한다
+        if row.get("article_number") in {"109", "110", "116"}:
+            row["content"] += " "
+            row.pop("content_hash", None)
+    summary = penalty.run_penalty_sync(db, apply=True)
+    assert summary.held_targets == ["relation:penalty:law:001872"] and db["law_relation"].docs == before
+    assert penalty.run_penalty_sync(db, apply=True, force=True).counts["updated"] == 1      # --force 로만 반영
+
+
+def test_r12_a_document_emptied_with_force_is_unchanged_on_the_next_run():
+    db = make_db()
+    penalty.run_penalty_sync(db, apply=True)
+    db["law"].docs = [r for r in db["law"].docs if not penalty.is_penalty_row(r)]
+    assert penalty.run_penalty_sync(db, apply=True).held_targets == ["relation:penalty:law:001872"]
+    assert penalty.run_penalty_sync(db, apply=True, force=True).counts["updated"] == 1
+    assert db["law_relation"].docs[0]["edges"] == []
+    calls = counting(db)
+    again = penalty.run_penalty_sync(db, apply=True)
+    assert again.counts["unchanged"] == 1 and again.held_targets == [] and calls["replace"] == 0
+
+
+def test_r13_an_article_added_later_makes_the_document_recompute():
+    db = make_db()
+    db["law"].docs = [r for r in db["law"].docs if r.get("article_number") != "13" or r["metadata"].get("law_id") != "001872"]
+    penalty.run_penalty_sync(db, apply=True)
+    assert penalty.run_penalty_sync(db, apply=True).counts["unchanged"] == 1
+    db["law"].docs.append(law_row("001872", "근로기준법", "285279", "13"))      # 부분 저장으로 빠졌던 조가 들어옴
+    assert penalty.run_penalty_sync(db, apply=True).counts["updated"] == 1
+
+
+def test_r14_annex_hash_changes_when_only_the_table_changes_and_the_stored_hash_stays():
+    row = {"content_hash": "same", "content": "표", "metadata": {"document_blocks": [{"kind": "table", "cells": [{"row": 0, "column": 0, "text": "10"}]}]}}
+    other = {**row, "metadata": {"document_blocks": [{"kind": "table", "cells": [{"row": 0, "column": 0, "text": "20"}]}]}}
+    assert penalty.annex_hash(row) != penalty.annex_hash(other)

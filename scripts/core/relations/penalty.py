@@ -66,12 +66,14 @@ def _sha(parts: List[str]) -> str:
 
 
 def annex_hash(row: dict) -> str:
-    """별표 행의 `content_hash`. 없으면 표·글에서 만든다."""
-    stored = row.get("content_hash")
-    if stored:
-        return str(stored)
+    """별표 행의 해시. 언제나 표(`document_blocks`)와 글에서 만든다(R14: 글이 같고 표 금액만 바뀌어도 달라진다)."""
     blocks = (row.get("metadata") or {}).get("document_blocks") or []
     return _sha([json.dumps(blocks, ensure_ascii=False, sort_keys=True), str(row.get("content") or "")])
+
+
+def known_hash(known: set) -> str:
+    """현행 조 번호 목록의 해시(R13): 조가 더해지거나 빠지면 범위·대상 확인이 달라지므로 다시 계산한다."""
+    return _sha(sorted(str(n) for n in known))
 
 
 def source_hash(articles: List[dict]) -> str:
@@ -108,7 +110,7 @@ def annex_edges(law_id: str, decree_id: str, row: dict, known: set) -> tuple:
 
     읽은 행이 하나도 없으면 별표 전체를 unparsed 하나로 남긴다(S2). 못 읽은 표·표 밖의 행·대상이나 근거를 못 읽은 행도 각각 unparsed(S4 포함)."""
     annex_key = keys.article_key(decree_id, str(row["article_number"]))
-    result = penalty_text.parse_fine_schedule((row.get("metadata") or {}).get("document_blocks") or [])
+    result = penalty_text.parse_fine_schedule((row.get("metadata") or {}).get("document_blocks") or [], known)
     edges: List[dict] = []
     for item in result["unread"]:
         edges.append({"type": "unparsed", "from": {"key": annex_key, "row": None}, "text": item["text"], "reason": item["reason"]})
@@ -168,7 +170,7 @@ def build_penalty_doc(owner: Owner, articles: List[dict], annexes: List[dict], d
             skipped += unread
             depends_on[keys.article_key(decree.law_id, str(row["article_number"]))] = annex_hash(row)
     source = {"type": "parsed", "mst": owner.mst, "hash": source_hash(articles), "depends_on": depends_on,
-              "penalty_parser": penalty_text.PENALTY_PARSER_VERSION}
+              "penalty_parser": penalty_text.PENALTY_PARSER_VERSION, "articles_hash": known_hash(known)}
     if pending:   # S1: 시행 전이라 뺀 항·호가 있으면 그날(KST)이 되면 다시 계산한다
         source["pending_effective"] = pending
     unresolved = sum(1 for e in edges if e["type"] == "unparsed")
@@ -180,7 +182,7 @@ def build_penalty_doc(owner: Owner, articles: List[dict], annexes: List[dict], d
 
 
 def is_current(existing: Optional[dict], owner: Owner, articles: List[dict], depends_on: Dict[str, str],
-               today: Optional[str] = None) -> bool:
+               today: Optional[str] = None, known: Optional[set] = None) -> bool:
     """판본·시행령·별표 해시·조문 글·파서 판이 모두 같고, 뺀 항·호의 시행일(`pending_effective`)이 오지 않았으면 다시 계산하지 않는다."""
     if not existing:
         return False
@@ -190,7 +192,8 @@ def is_current(existing: Optional[dict], owner: Owner, articles: List[dict], dep
     return (existing.get("parser_version") == penalty_text.PENALTY_PARSER_VERSION
             and (existing.get("owner") or {}).get("doc_id") == owner.doc_id
             and source.get("mst") == owner.mst and source.get("hash") == source_hash(articles)
-            and (source.get("depends_on") or {}) == depends_on)
+            and (source.get("depends_on") or {}) == depends_on
+            and (known is None or source.get("articles_hash") == known_hash(known)))
 
 
 def _decree_of(owner: Owner, resolver, by_id: Dict[str, Owner]) -> Optional[Owner]:
@@ -207,6 +210,11 @@ def _read(database, owner: Owner, decree: Optional[Owner]) -> tuple:
                                       "article_number": {"$regex": "^별표"}}, ANNEX_PROJECTION)
         annexes = sorted((r for r in found if is_fine_annex(r)), key=lambda r: str(r["article_number"]))
     return articles, annexes, known
+
+
+def _links(document: Optional[dict]) -> int:
+    """저장 문서의 실제 연결 수(unparsed 제외)."""
+    return sum(1 for e in (document or {}).get("edges") or [] if e.get("type") != "unparsed")
 
 
 def _fine_edges(document: Optional[dict]) -> int:
@@ -238,16 +246,23 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
             if not articles and not existing:
                 summary.skipped["no_penalty_articles"] += 1
                 continue
+            if not articles and existing and not existing.get("edges"):   # R12: 이미 비워 둔 문서는 다시 쓰지 않는다
+                summary.counts["unchanged"] += 1
+                continue
             if not articles and not force:   # S3: 저장된 문서가 있는데 벌칙·과태료 조문이 없어졌다 — 비우지 않고 알린다
                 logger.warning("벌칙·과태료 조문이 없어 저장 보류: %s", target)
                 summary.held_targets.append(target)
                 continue
             depends_on = {decree.key: decree.mst, **{keys.article_key(decree.law_id, str(r["article_number"])): annex_hash(r)
                                                       for r in annexes}} if decree else {}
-            if not force and is_current(existing, owner, articles, depends_on, today):
+            if not force and is_current(existing, owner, articles, depends_on, today, known):
                 summary.counts["unchanged"] += 1
                 continue
             new_doc = build_penalty_doc(owner, articles, annexes, decree, known, today=today, allow_empty=force)
+            if not force and _links(existing) and _links(new_doc) * 2 < _links(existing):   # R11: unparsed 를 뺀 실제 연결 수로 견줌
+                logger.warning("실제 연결이 급감해 저장 보류: %s", target)
+                summary.held_targets.append(target)
+                continue
             if not force and _fine_edges(existing) and not _fine_edges(new_doc):   # S2: 별표를 읽지 못해 과태료기준이 모두 사라짐
                 logger.warning("과태료 별표에서 읽은 행이 없어 저장 보류: %s", target)
                 summary.held_targets.append(target)

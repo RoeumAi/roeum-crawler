@@ -124,22 +124,7 @@ def dump(laws: Dict[str, dict], path: str = PATH) -> None:
             lines.append("  " + json.dumps(unit, ensure_ascii=False) + ("," if position < len(units) - 1 else ""))
         lines.append("]}" + ("," if index < len(law_ids) - 1 else ""))
     lines.append("}}")
-    with open(path, "w", encoding="utf-8") as handle:
+    temporary = f"{path}.tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:      # 임시 파일에 쓰고 바꿔 끼운다: 전부 되거나 전혀 안 된다
         handle.write("\n".join(lines) + "\n")
-
-
-def merge(laws: Dict[str, dict], law_id: str, name: str, units: List[dict], remove_ids: Optional[List[str]] = None) -> Dict[str, dict]:
-    """같은 열쇠(`entry_key`)는 새 줄로 바꾸고, 같은 단위 이름인데 글(해시)이 달라진 옛 줄은 없앤다(한 단위에 줄 하나). 넣은 순서를 지킨다.
-    `remove_ids` 는 목록에만 남은 줄을 이름으로 지운다."""
-    law = laws.setdefault(law_id, {"name": name, "units": []})
-    law["name"] = name
-    new_ids = {u["unit"] for u in units} | set(remove_ids or [])
-    merged: Dict[str, dict] = {}
-    for entry in law["units"]:
-        if entry.get("unit") in new_ids and entry_key(entry) not in {entry_key(u) for u in units}:
-            continue
-        merged[entry_key(entry)] = entry
-    for unit in units:
-        merged[entry_key(unit)] = unit
-    law["units"] = list(merged.values())
-    return laws
+    os.replace(temporary, path)

@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from scripts.core.relations import daily, penalty, penalty_reviewed as pr, penalty_text as pt
+from scripts.core.relations import daily, penalty, penalty_review as rv, penalty_reviewed as pr, penalty_text as pt
 from scripts.notify import daily_summary
 from tests.test_relation_penalty import make_db
 
@@ -217,36 +217,6 @@ def test_annex_rows_are_matched_by_text_so_an_inserted_row_only_flags_itself():
     assert sorted(shifted) == sorted(old)
 
 
-def test_penalty_accept_updates_only_the_file_and_is_idempotent(tmp_path, monkeypatch, capsys):
-    import argparse
-    from scripts.core.relations import cli
-    db = make_db()
-    monkeypatch.setattr(cli, "_db", lambda: db)
-    target = tmp_path / "reviewed.json"
-    before_db = copy.deepcopy(db["law"].docs), copy.deepcopy(db["law_relation"].docs)
-
-    def run(**kw):
-        args = argparse.Namespace(owner="001872", unit=[], effective="", condition="", clear_effective=False, file=str(target))
-        for key, value in kw.items():
-            setattr(args, key, value)
-        return cli.cmd_penalty_accept(args)
-    assert run(unit=["article:109:1"]) == 0
-    first = json.loads(target.read_text(encoding="utf-8"))["laws"]["001872"]["units"]
-    assert [u["unit"] for u in first] == ["article:109:1"] and first[0]["hash"].startswith("sha256:")
-    assert run() == 0                                          # 그 법 전체
-    allunits = json.loads(target.read_text(encoding="utf-8"))["laws"]["001872"]["units"]
-    assert allunits[0] == first[0] and len(allunits) > 1
-    snapshot = target.read_text(encoding="utf-8")
-    assert run() == 0 and target.read_text(encoding="utf-8") == snapshot      # 다시 해도 같은 파일
-    assert "새로 넣거나 바뀐 것 0개" in capsys.readouterr().out
-    assert run(unit=["annex:별표7:row:3"], effective="2030-01-01", condition="시험 조건") == 0
-    marked = [u for u in json.loads(target.read_text(encoding="utf-8"))["laws"]["001872"]["units"] if u.get("effective")]
-    assert marked and marked[0]["condition"] == "시험 조건"
-    assert (db["law"].docs, db["law_relation"].docs) == before_db                # DB 는 읽기만
-    # 목록으로 실제 동기화: 검수한 글만 연결
-    summary = penalty.run_penalty_sync(db, apply=False, reviewed=pr.load(str(target)))
-    assert summary.as_dict()["review_needed"] == [] or all(n["law"] == "근로기준법" for n in summary.review_needed)
-
 
 # ---------------------------------------------------------------- 리뷰 5차 H1~H6
 def six(name):
@@ -312,31 +282,6 @@ def test_h2_header_unit_change_makes_every_row_of_the_table_unreviewed():
     rows = [u for u in base if ":row:" in u["unit"] and int(u["unit"].rsplit(":", 1)[1]) < 100000]    # 표 밖 글은 머리글과 무관
     assert rows and {n["row"] for n in found if n.get("annex")} == {u["row"] for u in rows}
 
-
-def test_h3_accept_keeps_effective_and_condition_and_rejects_bad_options(tmp_path, monkeypatch, capsys):
-    import argparse
-    from scripts.core.relations import cli
-    db = make_db()
-    monkeypatch.setattr(cli, "_db", lambda: db)
-    target = tmp_path / "reviewed.json"
-
-    def run(**kw):
-        args = argparse.Namespace(owner="001872", unit=[], effective="", condition="", clear_effective=False, file=str(target))
-        for key, value in kw.items():
-            setattr(args, key, value)
-        return cli.cmd_penalty_accept(args)
-    assert run(unit=["annex:별표7:row:3"], effective="2030-01-01", condition="규모별") == 0
-    assert run() == 0                                                  # 옵션 없이 전체를 다시 accept
-    rows = [u for u in json.loads(target.read_text(encoding="utf-8"))["laws"]["001872"]["units"] if u["unit"] == "annex:별표7:row:3"]
-    assert rows[0]["effective"] == "2030-01-01" and rows[0]["condition"] == "규모별"
-    assert run(unit=["annex:별표7:row:3"], clear_effective=True) == 0
-    rows = [u for u in json.loads(target.read_text(encoding="utf-8"))["laws"]["001872"]["units"] if u["unit"] == "annex:별표7:row:3"]
-    assert "effective" not in rows[0] and "condition" not in rows[0]
-    snapshot = target.read_text(encoding="utf-8")
-    assert run(unit=["article:109:1"], effective="2030-01-01") == 2        # 별표 행이 아닌 단위
-    for bad in ("2027-1-1", "2027.01.01", "2027-02-30", "20270101"):
-        assert run(unit=["annex:별표7:row:3"], effective=bad) == 2
-    assert target.read_text(encoding="utf-8") == snapshot
 
 
 def test_h4_a_hand_edited_bad_effective_makes_that_law_fail_and_is_not_trusted():
@@ -478,38 +423,249 @@ def test_h9_csv_lists_every_unreviewed_unit_with_the_accept_ids():
     assert pending(law, articles2, [{**annexes2[0], "metadata": {"document_blocks": blocks}}], known2)
 
 
-def test_h10_accept_stops_when_it_would_change_or_drop_a_row_with_effective_or_condition(tmp_path, monkeypatch, capsys):
-    import argparse
-    from scripts.core.relations import cli
-    db = make_db()
-    monkeypatch.setattr(cli, "_db", lambda: db)
-    target = tmp_path / "reviewed.json"
-
-    def run(**kw):
-        args = argparse.Namespace(owner="001872", unit=[], effective="", condition="", clear_effective=False, file=str(target))
-        for key, value in kw.items():
-            setattr(args, key, value)
-        return cli.cmd_penalty_accept(args)
-    assert run(unit=["annex:별표7:row:3"], effective="2030-01-01", condition="규모별") == 0
-    assert run() == 0
-    for row in db["law"].docs:                                      # 별표 글이 바뀐다
-        blocks = (row.get("metadata") or {}).get("document_blocks")
-        if blocks:
-            for block in blocks:
-                for cell in block.get("cells", []):
-                    if cell["row"] == 3 and cell["column"] == 0:
-                        cell["text"] += " 개정"
-    snapshot = target.read_text(encoding="utf-8")
-    assert run() == 2 and target.read_text(encoding="utf-8") == snapshot          # 옵션 없이는 멈춘다
-    assert "annex:별표7:row:3" in capsys.readouterr().err
-    assert run(unit=["annex:별표7:row:3"], clear_effective=True) == 0
-    entries = [u for u in json.loads(target.read_text(encoding="utf-8"))["laws"]["001872"]["units"] if u["unit"] == "annex:별표7:row:3"]
-    assert len(entries) == 1 and "effective" not in entries[0]
-    assert run() == 0
-
 
 def test_h11_item_after_a_parenthesis_without_an_article_is_unreadable():
     with pytest.raises(pt.Unreadable):
         pt.read_sentence("제38조제1항제1호(제9조에서 준용하는 경우를 포함한다) 및 제2호를 위반한 자", {"38", "9"})
     assert [(x["article"], x["paragraph"], x["item"]) for _r, x in pt.read_sentence("제38조제1항제1호 및 제2호를 위반한 자", {"38"})] == [("38", 1, 1), ("38", 1, 2)]
     assert [x["paragraph"] for _r, x in pt.read_sentence("제38조제1항(제9조에서 준용하는 경우를 포함한다)ㆍ제2항을 위반한 자", {"38"})] == [1, 2]
+
+
+# ---------------------------------------------------------------- 리뷰 7차 J1~J7: 파일로 내보내고 그대로 받아들이기
+SAN = "산업안전보건법"
+
+
+def san_units(blocks=None, content168=None):
+    law, articles, annexes, known = six(SAN)
+    if blocks is not None:
+        annexes = [{**annexes[0], "metadata": {"document_blocks": blocks}}]
+    if content168 is not None:
+        articles = [{**a, "content": content168} if a["article_number"] == "168" else a for a in articles]
+    return law, penalty.review_units(law["law_id"], articles, annexes, known)
+
+
+def listed_of(law):
+    return copy.deepcopy(pr.load().laws[law["law_id"]]["units"])
+
+
+def insert_row(blocks, at, text=" 끼움"):
+    """표의 `at` 행 앞에 새 행(같은 칸 구성, 위반행위 글만 다름)을 끼운다."""
+    blocks = copy.deepcopy(blocks)
+    table = next(b for b in blocks if b["kind"] == "table")
+    source = [dict(c) for c in table["cells"] if c["row"] == at]
+    for cell in table["cells"]:
+        if cell["row"] >= at:
+            cell["row"] += 1
+    for cell in source:
+        table["cells"].append({**cell, "row": at, "text": cell["text"] + text if cell["column"] == 0 else cell["text"]})
+    return blocks
+
+
+def change_cell(blocks, row, suffix=" 개정"):
+    blocks = copy.deepcopy(blocks)
+    cell = next(c for b in blocks if b["kind"] == "table" for c in b["cells"] if c["row"] == row and c["column"] == 0)
+    cell["text"] += suffix
+    return blocks
+
+
+def file_rows(units, listed, accept=(), delete=(), **edit):
+    """내보낸 파일을 사람이 채운 것처럼: `accept`·`delete` 는 단위 이름(또는 옛 줄 이름) 목록."""
+    rows = rv.export_rows(units, listed)
+    for row in rows:
+        if row["단위"] in accept and row["상태"] != rv.STALE:
+            row["결정"] = rv.ACCEPT
+        if row["단위"] in delete and row["상태"] == rv.STALE:
+            row["결정"] = rv.DELETE
+    return rows
+
+
+def machui2(entries):
+    return next(e for e in entries if e["unit"].startswith("annex:별표35:row:") and e.get("effective"))
+
+
+def test_j7_blank_file_for_every_law_changes_nothing():
+    for law in REAL["laws"]:
+        _l, articles, annexes, known = six(law["name"])
+        units = penalty.review_units(law["law_id"], articles, annexes, known)
+        listed = listed_of(law)
+        rows = rv.export_rows(units, listed)
+        assert {r["상태"] for r in rows} == {rv.REVIEWED}
+        entries, errors = rv.decide(units, listed, rows)
+        assert errors == [] and entries == listed, law["name"]        # 해시·시행일·조건·순서까지 그대로
+
+
+def test_j1_export_marks_reviewed_unreviewed_and_old_rows_with_the_stored_effective_and_condition():
+    law, _a, annexes, _k = six(SAN)
+    blocks = annexes[0]["metadata"]["document_blocks"]
+    inserted = insert_row(blocks, 33)
+    units = san_units(inserted)[1]
+    rows = rv.export_rows(units, listed_of(law))
+    assert [r["상태"] for r in rows].count(rv.UNREVIEWED) == 1
+    new = next(r for r in rows if r["상태"] == rv.UNREVIEWED)
+    assert new["글 전체"] and new["단위"] == "annex:별표35:row:33" and new["결정"] == ""
+    moved = next(r for r in rows if r["상태"] == rv.REVIEWED and r["단위"] == "annex:별표35:row:34")
+    assert moved["시행일"] == "2027-01-01" and "2028. 1. 1." in moved["조건"]
+
+
+def test_example_1_inserted_row_only_keeps_the_effective_date_and_renumbers():
+    law, _a, annexes, _k = six(SAN)
+    inserted = insert_row(annexes[0]["metadata"]["document_blocks"], 33)
+    units = san_units(inserted)[1]
+    listed = listed_of(law)
+    entries, errors = rv.decide(units, listed, file_rows(units, listed, accept={"annex:별표35:row:33"}))
+    assert errors == []
+    kept = [e for e in entries if e.get("effective")]
+    assert sorted(e["unit"] for e in kept) == [f"annex:별표35:row:{n}" for n in (34, 35, 36, 37, 38, 39)]      # 33~38 이 한 칸씩 밀림
+    assert all(e["effective"] == "2027-01-01" and "2028. 1. 1." in e["condition"] for e in kept)
+    assert len(entries) == len(listed) + 1 and any(e["unit"] == "annex:별표35:row:33" and not e.get("effective") for e in entries)
+
+
+def changed_and_inserted():
+    law, _a, annexes, _k = six(SAN)
+    blocks = insert_row(annexes[0]["metadata"]["document_blocks"], 33)
+    blocks = change_cell(blocks, 34)                               # 밀려난 머의2 의 글이 바뀜
+    return law, san_units(blocks)[1], listed_of(law)
+
+
+def test_example_2_changed_old_row_with_an_effective_date_blocks_the_annex_until_it_is_deleted():
+    law, units, listed = changed_and_inserted()
+    rows = rv.export_rows(units, listed)
+    stale = [r for r in rows if r["상태"] == rv.STALE]
+    assert stale and any(r["시행일"] for r in stale)
+    new = [r["단위"] for r in rows if r["상태"] == rv.UNREVIEWED]
+    entries, errors = rv.decide(units, listed, file_rows(units, listed, accept=set(new)))
+    assert entries is None and errors and "옛 줄" in errors[0]
+    old_names = {r["단위"] for r in stale}
+    entries, errors = rv.decide(units, listed, file_rows(units, listed, accept=set(new), delete=old_names))
+    assert errors == [] and not any(e["hash"] in {r["해시"] for r in stale} for e in entries)
+
+
+def test_example_3_removing_the_old_row_from_the_file_is_the_same_as_not_deleting_it():
+    law, units, listed = changed_and_inserted()
+    rows = rv.export_rows(units, listed)
+    new = {r["단위"] for r in rows if r["상태"] == rv.UNREVIEWED}
+    kept = [r for r in file_rows(units, listed, accept=new) if r["상태"] != rv.STALE]
+    entries, errors = rv.decide(units, listed, kept)
+    assert entries is None and errors
+
+
+def test_j3_decision_rows_whose_hash_is_not_in_the_current_text_are_refused():
+    law, units, listed = changed_and_inserted()
+    rows = file_rows(units, listed, accept={"annex:별표35:row:33"})
+    rows[0]["해시"] = "sha256:" + "0" * 64
+    rows[0]["결정"] = rv.ACCEPT
+    assert rv.decide(units, listed, rows)[0] is None
+    rows = file_rows(units, listed, accept={"annex:별표35:row:33"})
+    target = next(r for r in rows if r["결정"] == rv.ACCEPT)
+    target["글 전체"] = target["글 전체"] + "다른 글"                      # 파일의 글과 해시가 서로 맞지 않음
+    entries, errors = rv.decide(units, listed, rows)
+    assert entries is None and "맞지 않" in errors[0]
+
+
+def test_j6_bad_dates_and_effective_on_non_annex_units_are_refused_before_writing():
+    law, _a, annexes, _k = six(SAN)
+    units = san_units()[1]
+    listed = listed_of(law)
+    for bad in ("2027-1-1", "2027.01.01", "2027-02-30", "20270101"):
+        rows = rv.export_rows(units, listed)
+        row = next(r for r in rows if r["단위"].startswith("annex:") and ":row:" in r["단위"])
+        row["시행일"], row["결정"] = bad, rv.ACCEPT
+        assert rv.decide(units, listed, rows)[0] is None
+    rows = rv.export_rows(units, listed)
+    article = next(r for r in rows if r["단위"].startswith("article:"))
+    article["시행일"], article["결정"] = "2030-01-01", rv.ACCEPT
+    entries, errors = rv.decide(units, listed, rows)
+    assert entries is None and "별표 행" in errors[0]
+    rows = rv.export_rows(units, listed)
+    stale_free = next(r for r in rows if r["시행일"])
+    stale_free["시행일"] = "2031-01-01"                                      # 결정 없이 고친 시행일은 조용히 버리지 않는다
+    assert rv.decide(units, listed, rows)[0] is None
+
+
+def cli_setup(tmp_path, monkeypatch):
+    import argparse
+    from scripts.core.relations import cli
+    db = make_db()
+    monkeypatch.setattr(cli, "_db", lambda: db)
+    listing = tmp_path / "list.json"
+
+    def export(out):
+        return cli.cmd_penalty_review_export(argparse.Namespace(owner="001872", out=str(out), list=str(listing)))
+
+    def accept(path):
+        return cli.cmd_penalty_accept(argparse.Namespace(owner="001872", file=str(path), list=str(listing)))
+    return db, listing, export, accept
+
+
+def fill(path, decision=rv.ACCEPT):
+    import csv
+    with open(path, newline="", encoding="utf-8-sig") as handle:
+        rows = list(csv.DictReader(handle))
+    for row in rows:
+        if row["상태"] == rv.UNREVIEWED:
+            row["결정"] = decision
+    with open(path, "w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=rv.COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def test_example_4_text_changed_after_export_is_refused_and_the_list_file_is_untouched(tmp_path, monkeypatch, capsys):
+    db, listing, export, accept = cli_setup(tmp_path, monkeypatch)
+    out = tmp_path / "review.csv"
+    assert export(out) == 0
+    fill(out)
+    assert accept(out) == 0
+    first = listing.read_bytes()
+    assert export(out) == 0
+    fill(out)
+    for row in db["law"].docs:                                       # 내보낸 뒤 조문 글이 바뀐다
+        if row.get("article_number") == "109":
+            assert "3년" in row["content"]
+            row["content"] = row["content"].replace("3년", "4년", 1)
+    export2 = tmp_path / "later.csv"
+    assert export(export2) == 0
+    import csv
+    with open(out, newline="", encoding="utf-8-sig") as handle:
+        stale_file = list(csv.DictReader(handle))
+    for row in stale_file:
+        if row["단위"].startswith("article:109"):
+            row["결정"] = rv.ACCEPT
+            row["상태"] = rv.UNREVIEWED
+    with open(out, "w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=rv.COLUMNS)
+        writer.writeheader()
+        writer.writerows(stale_file)
+    assert accept(out) == 2 and listing.read_bytes() == first
+    assert "내보낸 뒤 글이 바뀌었" in capsys.readouterr().err
+
+
+def test_example_5_accepting_an_unchanged_law_leaves_the_list_file_as_it_is(tmp_path, monkeypatch, capsys):
+    db, listing, export, accept = cli_setup(tmp_path, monkeypatch)
+    out = tmp_path / "review.csv"
+    assert export(out) == 0
+    fill(out)
+    assert accept(out) == 0
+    first, stamp = listing.read_bytes(), listing.stat().st_mtime_ns
+    assert export(out) == 0 and accept(out) == 0                     # 결정 칸이 모두 빈칸
+    assert listing.read_bytes() == first and listing.stat().st_mtime_ns == stamp
+    assert "바뀐 것이 없습니다" in capsys.readouterr().out
+
+
+def test_j6_the_list_is_replaced_in_one_step_so_a_failed_write_keeps_the_old_file(tmp_path, monkeypatch):
+    db, listing, export, accept = cli_setup(tmp_path, monkeypatch)
+    out = tmp_path / "review.csv"
+    export(out)
+    fill(out)
+    assert accept(out) == 0
+    before = listing.read_bytes()
+    entries = json.loads(before)["laws"]
+    entries["001872"]["units"] = entries["001872"]["units"][:-1]
+    listing.write_text(json.dumps({"version": 1, "laws": entries}, ensure_ascii=False), encoding="utf-8")
+    broken = listing.read_bytes()
+    export(out)
+    fill(out)
+    monkeypatch.setattr(os, "replace", lambda *a: (_ for _ in ()).throw(OSError("디스크")))
+    with pytest.raises(OSError):
+        accept(out)
+    assert listing.read_bytes() == broken

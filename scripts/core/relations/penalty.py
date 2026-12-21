@@ -494,7 +494,7 @@ def csv_rows(document: dict) -> List[List[str]]:
         rows.append([name, edge["type"], source, _article(to), _clause(to, with_article=False), sanction,
                      text[:200], " / ".join(n for n in notes if n), edge.get("review", ""), edge.get("head", ""),
                      document.get("hold_reason", "")])
-    for unit in document.get("unreviewed") or []:   # H9: `penalty-accept --unit` 이 받는 단위와 같은 목록
+    for unit in document.get("unreviewed") or []:   # H9: 검수 파일(`penalty-review-export`)의 단위와 같은 목록
         rows.append([name, "검수 전 단위", unit["unit"], "", "", "", str(unit.get("text", ""))[:200], f"단위 {unit['id']}", "검수 전", "",
                      document.get("hold_reason", "")])
     return rows

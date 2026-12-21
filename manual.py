@@ -79,8 +79,10 @@ TASKS = [
          "주인(현행 법령)이 없어진 관계 문서 정리(--apply 로 삭제)", ("prune",)),
     Task("relation:change-candidates", "scripts.core.relations.cli", "법령 관계 정보", READ_ONLY,
          "대법원 전원합의체 판례 변경 표시 후보 목록(CSV, --out 경로, 읽기 전용·저장 없음)", ("change-candidates",)),
+    Task("relation:penalty-review-export", "scripts.core.relations.cli", "법령 관계 정보", READ_ONLY,
+         "벌칙 검수 파일(CSV) 내보내기: 그 법의 검수 단위 전부와 목록에만 남은 옛 줄(--owner --out, 읽기만)", ("penalty-review-export",)),
     Task("relation:penalty-accept", "scripts.core.relations.cli", "법령 관계 정보", READ_ONLY,
-         "벌칙 검수 목록(penalty_reviewed.json)에 사람이 원문과 대조한 글의 해시 더하기(--owner --unit --effective, 파일만 고침·DB 쓰기 없음)", ("penalty-accept",)),
+         "사람이 '결정' 칸을 채운 벌칙 검수 파일을 받아 검수 목록(penalty_reviewed.json)을 고침(--owner --file, 목록 파일만 고침·DB 쓰기 없음)", ("penalty-accept",)),
     Task("relation:report", "scripts.core.relations.cli", "법령 관계 정보", READ_ONLY,
          "검수용 CSV: 해석 못 한 위임 대상 목록", ("report",)),
 

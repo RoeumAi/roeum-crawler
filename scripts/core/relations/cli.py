@@ -8,7 +8,7 @@ import sys
 from collections import Counter
 
 from scripts.core.relations import doc
-from scripts.core.relations import body_citation, penalty, penalty_reviewed
+from scripts.core.relations import body_citation, penalty, penalty_review, penalty_reviewed
 from scripts.core.relations.case_citation import KIND, run_case_sync, stale_case_documents
 from scripts.core.relations.store import RelationStore
 from scripts.core.relations.decision_citation import run_decision_sync, stale_decision_documents
@@ -106,87 +106,65 @@ def cmd_sync_penalty(args) -> int:
     return 1 if summary.failed_targets else 0
 
 
-def cmd_penalty_accept(args) -> int:
-    """검수 목록(`penalty_reviewed.json`)에 지금 글의 해시를 더한다. **파일만 고친다**(DB 는 읽기만, 쓰기 없음).
-    법령 원문과 `relation:sync --kind penalty --csv` 결과를 사람이 대조한 뒤에만 쓴다. 바뀐 파일은 PR 로 검토한다."""
+def _penalty_units(args):
+    """검수 단위 계산에 필요한 읽기(DB 는 읽기만): (법, 지금 단위들, 목록 줄들, 전체 목록). 못 찾으면 (None, …)."""
     from scripts.core.relations.sync import build_resolver
-    if args.effective and not penalty_reviewed.valid_date(args.effective):
-        print(f"--effective 는 YYYY-MM-DD(달력에 있는 날)만 됩니다: {args.effective!r}", file=sys.stderr)
-        return 2
-    if (args.effective or args.condition or args.clear_effective) and not args.unit:
-        print("--effective·--condition·--clear-effective 는 --unit 과 함께 써야 합니다", file=sys.stderr)
-        return 2
-    if args.clear_effective and (args.effective or args.condition):
-        print("--clear-effective 는 --effective·--condition 과 함께 쓸 수 없습니다", file=sys.stderr)
-        return 2
     database = _db()
-    everyone = load_owners(database, "all")
-    by_id = {o.law_id: o for o in everyone}
-    resolver = build_resolver(everyone)
-    owners = [o for o in load_owners(database, "all") if o.level == "법률" and o.law_id == args.owner]
-    if not owners:
+    owners = load_owners(database, "all")
+    by_id = {o.law_id: o for o in owners}
+    found = [o for o in owners if o.level == "법률" and o.law_id == args.owner]
+    if not found:
         print(f"현행 법률 {args.owner!r} 을 찾지 못했습니다 — 법령ID(예: 001766)로 지정하세요", file=sys.stderr)
-        return 2
-    owner = owners[0]
-    decree = penalty._decree_of(owner, resolver, by_id)
-    articles, annexes, known, _skipped, incomplete = penalty._read(database, owner, decree)
+        return None, None, None, None
+    owner = found[0]
+    articles, annexes, known, _skipped, incomplete = penalty._read(database, owner, penalty._decree_of(owner, build_resolver(owners), by_id))
     if incomplete:
         print("저장이 덜 끝난 행이 있어 검수 단위를 만들 수 없습니다", file=sys.stderr)
+        return None, None, None, None
+    path = args.list or penalty_reviewed.PATH
+    laws = penalty_reviewed.load_raw(path)
+    return owner, penalty.review_units(owner.law_id, articles, annexes, known), (laws.get(owner.law_id) or {}).get("units") or [], laws
+
+
+def cmd_penalty_review_export(args) -> int:
+    """그 법의 검수 단위 전부와 목록에만 남은 옛 줄을 검수 파일(CSV)로 내보낸다. 읽기만 한다(DB·목록 파일 쓰기 없음)."""
+    owner, units, listed, _laws = _penalty_units(args)
+    if owner is None:
         return 2
-    all_units = penalty.review_units(owner.law_id, articles, annexes, known)
-    units = all_units
-    laws = penalty_reviewed.load_raw(args.file or penalty_reviewed.PATH)
-    listed = (laws.get(owner.law_id) or {}).get("units") or []
-    now_keys = {penalty_reviewed.entry_key(u) for u in all_units}
-    stale_ids = {e["unit"] for e in listed if penalty_reviewed.entry_key(e) not in now_keys}      # 글이 바뀌었거나 없어져 목록에만 남은 줄
-    wanted = set(args.unit or [])
-    removing = set()
-    if wanted:
-        missing = wanted - {u["unit"] for u in units}
-        removing = {w for w in missing if w in stale_ids and args.clear_effective}      # 목록에만 남은 줄은 --clear-effective 로 지운다
-        if missing - removing:
-            print(f"없는 단위: {sorted(missing - removing)}", file=sys.stderr)
-            return 2
-        units = [u for u in units if u["unit"] in wanted]
-    # H10: 시행일·조건이 적힌 줄이 바뀌거나 없어지는데 사람이 알고 하는 것이 아니면 멈춘다
-    scope = {u["unit"] for u in units} if wanted else None
-    lost = [e for e in listed if (e.get("effective") or e.get("condition")) and e["unit"] in stale_ids
-            and (scope is None or e["unit"] in scope or e["unit"] in removing)
-            and e["unit"] not in removing]
-    if lost and not (args.effective or args.condition or args.clear_effective):
-        print("시행일·조건이 적힌 검수 줄이 바뀌거나 없어집니다 — 어떻게 할지 정해 주세요(--unit <단위> 와 --effective/--condition 또는 --clear-effective):", file=sys.stderr)
-        for e in lost:
-            print(f"  {e['unit']}  시행일 {e.get('effective')}  조건 {e.get('condition')}", file=sys.stderr)
+    rows = penalty_review.export_rows(units, listed)
+    with open(args.out, "w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=penalty_review.COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+    counts = Counter(r["상태"] for r in rows)
+    print(f"{owner.name}: {dict(counts)} → {args.out} (결정 칸에 '검수'·'삭제'를 적고 penalty-accept --file 로 받아들이세요)")
+    return 0
+
+
+def cmd_penalty_accept(args) -> int:
+    """사람이 채운 검수 파일을 그대로 받아들여 검수 목록(`penalty_reviewed.json`)을 고친다. **목록 파일만 고친다**(DB 는 읽기만).
+    글이 바뀌었거나 규칙에 어긋나면 아무것도 쓰지 않고 종료 코드 2 로 이유를 보인다. 저장은 임시 파일에 쓴 뒤 바꿔 끼워 전부 되거나 전혀 안 된다."""
+    owner, units, listed, laws = _penalty_units(args)
+    if owner is None:
         return 2
-    options = bool(args.effective or args.condition or args.clear_effective)
-    if options and not all(penalty_reviewed.annex_of(u["unit"]) is not None for u in units):
-        print("--effective·--condition·--clear-effective 는 별표 행 단위(--unit annex:<별표>:row:<번호>)에만 쓸 수 있습니다", file=sys.stderr)
+    with open(args.file, newline="", encoding="utf-8-sig") as handle:
+        rows = list(csv.DictReader(handle))
+    entries, errors = penalty_review.decide(units, listed, rows)
+    if errors:
+        print("검수를 받아들일 수 없습니다 — 아무것도 쓰지 않았습니다:", file=sys.stderr)
+        for error in errors:
+            print(f"  {error}", file=sys.stderr)
         return 2
-    current = {penalty_reviewed.entry_key(e): e for e in (laws.get(owner.law_id) or {}).get("units") or []}
-    wanted_fields = ("unit", "label", "hash", "effective", "condition")
-    changed, seen = [], set()
-    for u in units:   # 별표 행은 글(해시)로 맞추므로 번호만 밀린 행은 바뀐 것이 아니고, 같은 글의 행은 한 줄이면 된다
-        key = penalty_reviewed.entry_key(u)
-        old = current.get(key, {})
-        entry = {k: u[k] for k in ("unit", "label", "hash")}
-        if old.get("hash") == u["hash"] and not args.clear_effective:   # H3: 옵션이 없으면 사람이 적어 둔 시행일·조건을 지키지 않고 지워 버리지 않는다
-            for field in ("effective", "condition"):
-                if old.get(field) is not None:
-                    entry[field] = old[field]
-        if args.effective:
-            entry["effective"] = args.effective
-        if args.condition:
-            entry["condition"] = args.condition
-        if key in seen or (old.get("hash") == u["hash"] and all(old.get(f) == entry.get(f) for f in wanted_fields[3:])):
-            continue
-        seen.add(key)
-        changed.append(entry)
-    print(f"{owner.name}: 단위 {len(units)}개 중 새로 넣거나 바뀐 것 {len(changed)}개")
-    for unit in changed[:50]:
-        print(f"  {unit['unit']}  {unit['label']}" + (f"  (시행일 {unit['effective']})" if unit.get("effective") else ""))
-    penalty_reviewed.merge(laws, owner.law_id, owner.name, changed, sorted(removing))
-    penalty_reviewed.dump(laws, args.file or penalty_reviewed.PATH)
-    print(f"{args.file or penalty_reviewed.PATH} 를 고쳤습니다(DB 쓰기 없음). PR 로 검토하세요.")
+    path = args.list or penalty_reviewed.PATH
+    if entries == listed:
+        print(f"{owner.name}: 바뀐 것이 없습니다 — 목록 파일을 건드리지 않았습니다")
+        return 0
+    laws.setdefault(owner.law_id, {"name": owner.name, "units": []})
+    laws[owner.law_id]["name"] = owner.name
+    laws[owner.law_id]["units"] = entries
+    penalty_reviewed.dump(laws, path)      # 임시 파일에 쓰고 바꿔 끼운다
+    added = len(entries) - len(listed)
+    print(f"{owner.name}: 검수 목록 {len(listed)}줄 → {len(entries)}줄({'+' if added >= 0 else ''}{added}). {path} 를 고쳤습니다(DB 쓰기 없음). PR 로 검토하세요.")
     return 0
 
 
@@ -283,13 +261,15 @@ def main(argv=None) -> int:
     sync.add_argument("--force", action="store_true", help="판정·간선 급감 막이를 무시하고 다시 쓴다")
     sync.add_argument("--pause", type=float, default=1.0, help="Open API 호출 간격(초)")
     sync.set_defaults(func=cmd_sync)
-    accept = sub.add_parser("penalty-accept", help="벌칙 검수 목록에 사람이 대조한 글의 해시를 더함(파일만 고침, DB 쓰기 없음)")
+    export = sub.add_parser("penalty-review-export", help="벌칙 검수 파일(CSV) 내보내기(읽기만, 쓰기 없음)")
+    export.add_argument("--owner", required=True, help="법률 법령ID(예: 001766)")
+    export.add_argument("--out", required=True, help="내보낼 검수 파일 경로(CSV)")
+    export.add_argument("--list", default="", help="검수 목록 파일 경로(시험용, 비우면 scripts/core/relations/penalty_reviewed.json)")
+    export.set_defaults(func=cmd_penalty_review_export)
+    accept = sub.add_parser("penalty-accept", help="사람이 채운 벌칙 검수 파일을 받아들여 검수 목록을 고침(목록 파일만 고침, DB 쓰기 없음)")
     accept.add_argument("--owner", required=True, help="법률 법령ID(예: 001766)")
-    accept.add_argument("--unit", action="append", default=[], help="단위(예: article:110:1, annex:별표35:row33). 여러 번 가능, 비우면 그 법 전체")
-    accept.add_argument("--effective", default="", help="--unit 의 별표 행 시행일(YYYY-MM-DD). 그날 전에는 연결하지 않는다")
-    accept.add_argument("--condition", default="", help="--effective 와 함께 쓰는 시행 조건 문구(연결의 condition 에 실린다)")
-    accept.add_argument("--clear-effective", action="store_true", help="--unit 의 시행일·조건을 지운다(옵션이 없으면 기존 값을 지킨다)")
-    accept.add_argument("--file", default="", help="검수 목록 파일 경로(시험용, 비우면 scripts/core/relations/penalty_reviewed.json)")
+    accept.add_argument("--file", required=True, help="penalty-review-export 로 내보내 사람이 '결정' 칸을 채운 파일")
+    accept.add_argument("--list", default="", help="검수 목록 파일 경로(시험용, 비우면 scripts/core/relations/penalty_reviewed.json)")
     accept.set_defaults(func=cmd_penalty_accept)
     init = sub.add_parser("init-indexes", help="색인 생성(컬렉션도 이때 생긴다, 기본 미리 보기)")
     init.add_argument("--apply", action="store_true")

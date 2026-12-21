@@ -8,7 +8,7 @@ import sys
 from collections import Counter
 
 from scripts.core.relations import doc
-from scripts.core.relations import body_citation, penalty
+from scripts.core.relations import body_citation, penalty, penalty_reviewed
 from scripts.core.relations.case_citation import KIND, run_case_sync, stale_case_documents
 from scripts.core.relations.store import RelationStore
 from scripts.core.relations.decision_citation import run_decision_sync, stale_decision_documents
@@ -88,7 +88,8 @@ def cmd_sync_case_body(args) -> int:
 def cmd_sync_penalty(args) -> int:
     """벌칙·과태료 연결(기본 미리 보기, 외부 호출 없음). `--csv` 로 간선 한 줄씩 검수표를 남긴다."""
     owner_ids = [o for o in args.owner.split(",") if o] if args.owner else None
-    summary = penalty.run_penalty_sync(_db(), apply=args.apply, scope=args.scope, owner_ids=owner_ids, force=args.force)
+    summary = penalty.run_penalty_sync(_db(), apply=args.apply, scope=args.scope, owner_ids=owner_ids, force=args.force,
+                                       preview=bool(args.csv) and not args.apply)   # CSV 는 검수 전 글도 파서 결과를 보여 주고 '검수' 칸에 표시한다
     mode = "저장" if args.apply else "미리 보기(쓰기 없음)"
     print(f"[{mode}] {summary.as_dict()}")
     for found in summary.previews:
@@ -103,6 +104,50 @@ def cmd_sync_penalty(args) -> int:
                 writer.writerows(penalty.csv_rows(found))
         print(f"  검수 CSV: {args.csv}")
     return 1 if summary.failed_targets else 0
+
+
+def cmd_penalty_accept(args) -> int:
+    """검수 목록(`penalty_reviewed.json`)에 지금 글의 해시를 더한다. **파일만 고친다**(DB 는 읽기만, 쓰기 없음).
+    법령 원문과 `relation:sync --kind penalty --csv` 결과를 사람이 대조한 뒤에만 쓴다. 바뀐 파일은 PR 로 검토한다."""
+    from scripts.core.relations.sync import build_resolver
+    database = _db()
+    everyone = load_owners(database, "all")
+    by_id = {o.law_id: o for o in everyone}
+    resolver = build_resolver(everyone)
+    owners = [o for o in load_owners(database, "all") if o.level == "법률" and o.law_id == args.owner]
+    if not owners:
+        print(f"현행 법률 {args.owner!r} 을 찾지 못했습니다 — 법령ID(예: 001766)로 지정하세요", file=sys.stderr)
+        return 2
+    owner = owners[0]
+    decree = penalty._decree_of(owner, resolver, by_id)
+    articles, annexes, known, _skipped, incomplete = penalty._read(database, owner, decree)
+    if incomplete:
+        print("저장이 덜 끝난 행이 있어 검수 단위를 만들 수 없습니다", file=sys.stderr)
+        return 2
+    units = penalty.review_units(owner.law_id, articles, annexes, known)
+    wanted = set(args.unit or [])
+    if wanted:
+        missing = wanted - {u["unit"] for u in units}
+        if missing:
+            print(f"없는 단위: {sorted(missing)}", file=sys.stderr)
+            return 2
+        units = [u for u in units if u["unit"] in wanted]
+    if args.effective:
+        if not wanted:
+            print("--effective 는 --unit 과 함께 써야 합니다", file=sys.stderr)
+            return 2
+        units = [{**u, "effective": args.effective} for u in units]
+    laws = penalty_reviewed.load_raw()
+    current = {e["unit"]: e for e in (laws.get(owner.law_id) or {}).get("units") or []}
+    changed = [u for u in units if current.get(u["unit"], {}).get("hash") != u["hash"] or current.get(u["unit"], {}).get("effective") != u.get("effective")]
+    print(f"{owner.name}: 단위 {len(units)}개 중 새로 넣거나 바뀐 것 {len(changed)}개")
+    for unit in changed[:50]:
+        print(f"  {unit['unit']}  {unit['label']}" + (f"  (시행일 {unit['effective']})" if unit.get("effective") else ""))
+    entries = [{k: v for k, v in u.items() if k != "text"} for u in changed]
+    penalty_reviewed.merge(laws, owner.law_id, owner.name, entries)
+    penalty_reviewed.dump(laws)
+    print(f"{penalty_reviewed.PATH} 를 고쳤습니다(DB 쓰기 없음). PR 로 검토하세요.")
+    return 0
 
 
 def cmd_sync_decisions(args) -> int:
@@ -198,6 +243,11 @@ def main(argv=None) -> int:
     sync.add_argument("--force", action="store_true", help="판정·간선 급감 막이를 무시하고 다시 쓴다")
     sync.add_argument("--pause", type=float, default=1.0, help="Open API 호출 간격(초)")
     sync.set_defaults(func=cmd_sync)
+    accept = sub.add_parser("penalty-accept", help="벌칙 검수 목록에 사람이 대조한 글의 해시를 더함(파일만 고침, DB 쓰기 없음)")
+    accept.add_argument("--owner", required=True, help="법률 법령ID(예: 001766)")
+    accept.add_argument("--unit", action="append", default=[], help="단위(예: article:110:1, annex:별표35:row33). 여러 번 가능, 비우면 그 법 전체")
+    accept.add_argument("--effective", default="", help="--unit 의 별표 행 시행일(YYYY-MM-DD). 그날 전에는 연결하지 않는다")
+    accept.set_defaults(func=cmd_penalty_accept)
     init = sub.add_parser("init-indexes", help="색인 생성(컬렉션도 이때 생긴다, 기본 미리 보기)")
     init.add_argument("--apply", action="store_true")
     init.set_defaults(func=cmd_init_indexes)

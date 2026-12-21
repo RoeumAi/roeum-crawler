@@ -379,6 +379,8 @@ def _read(text: str, known: Optional[set], allow_law: bool, prior: Optional[List
     prefix = text[:first.start()]
     if allow_law:
         prefix = re.sub(r"(?:^|\s)법\s*$", " ", prefix)
+        if re.search(r"(?:같은|동)\s*$", prefix):
+            raise Unreadable("'같은 법'·'동법'은 어느 법인지 알 수 없다")
     if _prefix_other_law(prefix):
         raise Unreadable("대상 앞이 다른 법령 이름이다")
     if not _prefix_ok(prefix):
@@ -564,9 +566,66 @@ def _covering(origin: dict, refs: List[dict]) -> List[dict]:
             and (ref["item"] is None or ref["item"] == origin["item"])]
 
 
+def effective_lines(content: str) -> List[Tuple[str, Optional[List[dict]]]]:
+    """`[시행일…` 줄 전부(날짜가 지났든 아니든) → [(줄 글, 가리키는 곳들 또는 읽지 못하면 None)]. 검수 단위 해시에 쓴다."""
+    out = []
+    for line in str(content or "").splitlines():
+        text = " ".join(_ANGLE.sub(" ", line).split())
+        if "[시행일" not in text and "[ 시행일" not in text:
+            continue
+        match = _EFFECTIVE_LINE.match(text)
+        refs = None
+        if match:
+            try:
+                refs = parse_targets(match.group(2))
+            except Unreadable:
+                refs = None
+        out.append((text, refs))
+    return out
+
+
+def article_units(content: str) -> Dict[int, str]:
+    """조문 본문 → {항 번호(항이 없으면 0): 그 항의 글}. 검수 단위는 항 하나(머리글+호, 그 항을 덮는 시행일 줄 포함)다.
+    개정 표시·주석은 뗀 뒤 공백을 하나로 줄인 글이라 글자 하나가 달라지면 그 항만 달라진다."""
+    lines = effective_lines(content)
+    body = "\n".join(line for line in str(content or "").splitlines()
+                     if "[시행일" not in line and "[ 시행일" not in line)
+    texts: Dict[int, List[str]] = {}
+    for provision in split_provisions(body):
+        key = provision["paragraph"] or 0
+        bucket = texts.setdefault(key, [])
+        if not bucket:
+            bucket.append(provision["head"])
+        if provision["item"] is not None:
+            bucket.append(f"{provision['item']}. {provision['text']}")
+    for key, bucket in texts.items():
+        for text, refs in lines:
+            if refs is None or any(ref["paragraph"] is None or ref["paragraph"] == (key or None) for ref in refs):
+                bucket.append(text)
+    return {key: "\n".join(bucket) for key, bucket in texts.items()}
+
+
 def parse_penalties(content: str, today: Optional[str] = None, known: Optional[set] = None) -> List[dict]:
     """`parse_penalties_dated` 의 간선만."""
     return parse_penalties_dated(content, today, known)[0]
+
+
+_HEAD_SHAPE = re.compile(r"^(?:사업주가\s+)?다음\s*각\s*호의\s*어느\s*하나에\s*해당하는\s+(?P<subject>.+?)\s*(?:에게는|에는|는)$")
+_SUBJECT_MODIFIER = re.compile(r"(?:적인|^다시|^또|^반복(?:하여|적으로)?|^계속(?:하여|적으로)?)$")
+
+
+def head_shape_ok(head_before_sanction: str) -> bool:
+    """호가 딸린 항의 머리글(형량 앞)이 "다음 각 호의 어느 하나에 해당하는 [주체](에게는·는)" 전체 모양일 때만 맞다.
+    "제2호의 경우에는"·"상습적인 자" 같은 단서·추가 요건이 끼면 틀리다(G 규칙: 파서 규칙을 늘리지 않고 좁게 읽는다)."""
+    match = _HEAD_SHAPE.match(" ".join(head_before_sanction.split()))
+    if not match:
+        return False
+    subject = match.group("subject")
+    if re.search(r"\d|제\s*\d", subject):
+        return False
+    if subject == "위반행위를 한 경우":
+        return True
+    return not any(_SUBJECT_MODIFIER.search(word) for word in subject.replace(",", " ").replace("ㆍ", " ").split())
 
 
 def _after_sanction(text: str, start: int) -> str:
@@ -614,6 +673,9 @@ def parse_penalties_dated(content: str, today: Optional[str] = None, known: Opti
             head = provision["head"]
             if _ARTICLE_MENTION.search(head[:start]):
                 edges.append(_unparsed(origin, text, "머리글에 조문 번호가 있다"))
+                continue
+            if not head_shape_ok(head[:start]):
+                edges.append(_unparsed(origin, text, "머리글이 '다음 각 호의 어느 하나에 해당하는 …' 전체 모양이 아니다"))
                 continue
             if _SANCTION.search(_after_sanction(head, start)):
                 edges.append(_unparsed(origin, text, "머리글 형량 뒤에 다른 형량이 있다"))
@@ -780,9 +842,18 @@ def parse_fine_schedule(blocks: List[dict], known: Optional[set] = None) -> Dict
     heads_total = tables = skipped = 0
     table_no = -1
     before_text = ""
+    effective_parts: List[str] = []
+    collecting = False
     for block in blocks or []:
         if block.get("kind") != "table" or not block.get("cells"):
             text = " ".join(str(block.get("text") or "").split())
+            if "[시행일" in text or "[ 시행일" in text:
+                collecting = True
+                effective_parts.append(text)
+            elif collecting and re.match(r"^\d+\.\s", text):
+                effective_parts.append(text)
+            else:
+                collecting = False
             if table_no >= 0 and re.match(r"^(?:[가-힣](?:의\d+)?\s*\.|\d+\s*\))\s", text):
                 unread.append({"reason": "표 밖으로 나온 행", "text": text[:200]})
             elif "단위" in text:
@@ -806,7 +877,8 @@ def parse_fine_schedule(blocks: List[dict], known: Optional[set] = None) -> Dict
         rows += table_rows
         unread += table_unread
         heads_total += len(kinds["head"])
-    return {"rows": rows, "unread": unread, "heads": heads_total, "tables": tables, "skipped_tables": skipped}
+    return {"rows": rows, "unread": unread, "heads": heads_total, "tables": tables, "skipped_tables": skipped,
+            "effective_text": "\n".join(effective_parts)}
 
 
 def count_rows(kinds: Dict[str, list]) -> Optional[str]:
@@ -907,6 +979,8 @@ def _table_rows(grid: Dict[tuple, dict], header: dict, table_no: int, known: Opt
                 unread.append({"reason": "금액 칸이 비어 있음", "text": f"{rec['vtext']} {rec['dtext']}".strip()[:200], "row": rowid})
             continue
         kinds["row"].append(r)
+        unit_text = " | ".join([rec["group"]["text"] if rec["group"] else "", rec["vtext"], rec["dtext"], rec["btext"], *rec["raw"]])   # 검수 단위(행)의 글
+        first_out = len(out)
         vraw = str(rec["vcell"].get("text") or "")
         if "\n" in vraw and len(header["amounts"]) == 1:
             packed = _split_packed(vraw, str((rec["bcell"] or {}).get("text") or ""), str(grid.get((r, header["amounts"][0]), {}).get("text") or ""))
@@ -917,12 +991,15 @@ def _table_rows(grid: Dict[tuple, dict], header: dict, table_no: int, known: Opt
                 continue
             for sub, (head_text, basis_text, amount) in enumerate(packed):
                 out.append(_build_row(rowid, head_text, read_target(head_text, known), basis_text, [amount], header, sub))
+            for built in out[first_out:]:
+                built["unit_text"] = unit_text
             continue
         group_text = rec["group"]["text"] if rec["group"] else None
         refs_reason = _read_row_target(rec["own"], rec["level"], group_text, known) if rec["level"] else read_target(rec["vtext"], known)
         display = f"{group_text} {rec['vtext']}" if (rec["level"] and rec["own"] == rec["vtext"] and group_text) else rec["vtext"]
         basis_text = rec["btext"] or (rec["group"]["basis"] if (rec["group"] and rec["level"]) else "")
         out.append(_build_row(rowid, " ".join(f"{display} {rec['dtext']}".split()), refs_reason, basis_text, rec["raw"], header, None))
+        out[-1]["unit_text"] = unit_text
     return out, unread, kinds
 
 

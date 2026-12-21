@@ -10,6 +10,13 @@ import pytest
 
 from scripts.core.relations import penalty_text as pt
 
+
+@pytest.fixture(autouse=True)
+def accept_all_reviewed(monkeypatch):
+    """검수 목록 시험은 `test_relation_penalty_review.py` 에서 한다. 여기서는 모든 글을 검수한 것으로 본다."""
+    from scripts.core.relations import penalty_reviewed
+    monkeypatch.setattr(penalty_reviewed, "load", lambda path=penalty_reviewed.PATH: penalty_reviewed.ACCEPT_ALL)
+
 FIX = os.path.join(os.path.dirname(__file__), "fixtures", "relation")
 TODAY = "2026-12-22"
 
@@ -147,6 +154,8 @@ def test_fine_annexes_never_disagree_with_the_hand_written_answers():
                         if kind == "L" and got is not None:
                             assert got == links, (law["name"], table, k)
                             checked += 1
+                        elif kind == "P":
+                            continue                         # 시행 전 행: 검수 목록의 effective 가 막는다(G4, 아래 G5 시험)
                         elif kind != "L":
                             assert got is None, (law["name"], table, k)
 

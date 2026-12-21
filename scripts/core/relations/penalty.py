@@ -11,7 +11,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from scripts.core.relations import doc, keys, penalty_text
+from scripts.core.relations import doc, keys, penalty_reviewed, penalty_text
 from scripts.core.relations.name_resolver import strip_abbreviation
 from scripts.core.relations.store import RelationStore
 from scripts.core.relations.sync import CURRENT_FILTER, Owner, build_resolver, load_owners
@@ -22,7 +22,7 @@ KIND = "penalty"
 ARTICLE_PROJECTION = {"doc_id": 1, "article_number": 1, "article_title": 1, "content": 1, "content_hash": 1,
                       "metadata.law_id": 1, "metadata.save_incomplete": 1}
 ANNEX_PROJECTION = {**ARTICLE_PROJECTION, "metadata.document_blocks": 1, "title": 1}
-CSV_COLUMNS = ["법령", "종류", "벌칙·과태료 조문", "대상 조문", "대상 항·호", "형량·금액", "원문 일부", "비고"]   # 비고: relation·조건·unparsed 이유
+CSV_COLUMNS = ["법령", "종류", "벌칙·과태료 조문", "대상 조문", "대상 항·호", "형량·금액", "원문 일부", "비고", "검수"]   # 비고: relation·조건·unparsed 이유
 
 
 @dataclass
@@ -32,6 +32,7 @@ class PenaltySummary:
     failed_targets: List[str] = field(default_factory=list)
     held_targets: List[str] = field(default_factory=list)
     skipped: Counter = field(default_factory=Counter)
+    review_needed: List[dict] = field(default_factory=list)      # G2: 검수 전이라 연결하지 못한 글(법령·조·항 또는 별표·행)
     bytes: int = 0
 
     def as_dict(self) -> dict:
@@ -39,7 +40,7 @@ class PenaltySummary:
                 "held": len(self.held_targets), "failed": len(self.failed_targets), "failed_targets": self.failed_targets,
                 "held_targets": self.held_targets, "skipped": dict(self.skipped), "documents": self.counts["documents"],
                 "edges": self.counts["edges"], "unparsed": self.counts["unparsed"],
-                "annexes_unread": self.counts["annexes_unread"], "annexes_skipped": self.counts["annexes_skipped"], "bytes": self.bytes}
+                "annexes_unread": self.counts["annexes_unread"], "annexes_skipped": self.counts["annexes_skipped"], "review_needed": self.review_needed, "bytes": self.bytes}
 
 
 def _title_of(article_title: str) -> str:
@@ -98,31 +99,72 @@ def _ref(law_id: str, ref: dict) -> dict:
             "item": ref["item"], "part": ref["part"]}
 
 
-def article_edges(law_id: str, row: dict, known: set, today: Optional[str] = None) -> tuple:
+def _label(number: str, paragraph: Optional[int] = None) -> str:
+    main, _, branch = str(number).partition(".")
+    return f"제{main}조" + (f"의{branch}" if branch else "") + (f" 제{paragraph}항" if paragraph else "")
+
+
+def article_edges(law_id: str, row: dict, known: set, today: Optional[str] = None, reviewed=None, needed: Optional[list] = None, preview: bool = False) -> tuple:
     """벌칙·과태료 조문 한 개 → (간선, 시행 전이라 뺀 항·호의 가장 이른 시행일). 현행 법령에 없는 조를 가리키면 연결을 만들지 않고 unparsed 로 남긴다.
 
-    "제43조부터 제45조까지" 같은 범위는 그 법의 현행 조문 목록(`known`)으로 편다."""
+    "제43조부터 제45조까지" 같은 범위는 그 법의 현행 조문 목록(`known`)으로 편다. 검수 목록(`reviewed`)에 없는 항(글이 바뀐 항 포함)은
+    파서가 읽어도 연결하지 않고 항·호마다 unparsed("검수 전 글") 하나로 저장하며 `needed` 에 싣는다(G2)."""
+    reviewed = reviewed or penalty_reviewed.load()
     number = str(row["article_number"])
     edges = []
     parsed, pending = penalty_text.parse_penalties_dated(str(row.get("content") or ""), today, known)
+    units = penalty_text.article_units(str(row.get("content") or ""))
+    unreviewed = {key for key, text in units.items() if reviewed.check(law_id, penalty_reviewed.article_unit(number, key), text) is None}
+    flagged = set()
     for edge in parsed:
         origin = {**edge["from"], "article": number}
+        key = edge["from"]["paragraph"] or 0
         if edge["type"] == "unparsed":
-            edges.append({**edge, "from": origin})
+            built = {**edge, "from": origin}
         elif edge["to"]["article"] not in known:
-            edges.append({"type": "unparsed", "from": origin, "reason": "대상 조가 현행 법령에 없음",
-                          "text": f"대상 제{edge['to']['article']}조가 현행 법령에 없음: {edge.get('sanction') or ''}"[:200]})
+            built = {"type": "unparsed", "from": origin, "reason": "대상 조가 현행 법령에 없음",
+                     "text": f"대상 제{edge['to']['article']}조가 현행 법령에 없음: {edge.get('sanction') or ''}"[:200]}
         else:
-            edges.append({**edge, "from": origin, "to": _ref(law_id, edge["to"])})
+            built = {**edge, "from": origin, "to": _ref(law_id, edge["to"])}
+        if key in unreviewed:
+            if needed is not None and (number, key) not in {(n["article"], n["paragraph"]) for n in needed if n.get("law_id") == law_id}:
+                needed.append({"law_id": law_id, "unit": _label(number, key or None), "article": number, "paragraph": key})
+            if preview:
+                built["review"] = "검수 전"
+            elif built["type"] != "unparsed":
+                marker = (origin["paragraph"], origin["item"])
+                if marker in flagged:
+                    continue
+                flagged.add(marker)
+                built = {"type": "unparsed", "from": origin, "reason": "검수 전 글", "text": str(edge.get("text") or "")[:200]}
+        elif preview:
+            built["review"] = "검수함"
+        edges.append(built)
     return edges, pending
 
 
-def annex_edges(law_id: str, decree_id: str, row: dict, known: set) -> tuple:
-    """시행령 과태료 별표 한 개 → (간선, 읽은 표 수, 못 읽은 표 수, 별표 전체를 못 읽었는지).
+def annex_edges(law_id: str, decree_id: str, row: dict, known: set, today: Optional[str] = None, reviewed=None,
+                needed: Optional[list] = None, preview: bool = False) -> tuple:
+    """시행령 과태료 별표 한 개 → (간선, 읽은 표 수, 못 읽은 표 수, 별표 전체를 못 읽었는지, 시행 전이라 뺀 행의 가장 이른 시행일).
+
+    검수 목록(`reviewed`)에 없는 행은 파서가 읽어도 unparsed("검수 전 글"), 검수한 행에 `effective` 가 있고 그날 전이면 unparsed("시행 전").
+    별표에 `[시행일…` 글이 있는데 검수하지 않았으면 그 별표 전체가 unparsed(G4).
 
     읽은 행이 하나도 없으면 별표 전체를 unparsed 하나로 남긴다(S2). 못 읽은 표·표 밖의 행·대상이나 근거를 못 읽은 행도 각각 unparsed(S4 포함)."""
-    annex_key = keys.article_key(decree_id, str(row["article_number"]))
+    reviewed = reviewed or penalty_reviewed.load()
+    today = today or penalty_text.kst_today()
+    annex = str(row["article_number"])
+    annex_key = keys.article_key(decree_id, annex)
     result = penalty_text.parse_fine_schedule((row.get("metadata") or {}).get("document_blocks") or [], known)
+    effective_text = result.get("effective_text") or ""
+    effective_unreviewed = bool(effective_text) and reviewed.check(law_id, penalty_reviewed.annex_effective_unit(annex), effective_text) is None
+    if effective_unreviewed and not preview:
+        if needed is not None:
+            needed.append({"law_id": law_id, "unit": f"{annex} 시행일 글", "annex": annex, "row": None})
+        return ([{"type": "unparsed", "from": {"key": annex_key, "row": None}, "text": effective_text[:200], "reason": "검수하지 않은 시행일 글"}],
+                result["tables"], result["skipped_tables"], True, None)
+    pending: Optional[str] = None
+    flagged = set()
     edges: List[dict] = []
     for item in result["unread"]:
         edges.append({"type": "unparsed", "from": {"key": annex_key, "row": item.get("row")}, "text": item["text"], "reason": item["reason"]})
@@ -138,6 +180,19 @@ def annex_edges(law_id: str, decree_id: str, row: dict, known: set) -> tuple:
             edges.append({"type": "unparsed", "from": origin, "reason": "근거 조가 현행 법령에 없음",
                           "text": f"근거 제{line['basis']['article']}조가 현행 법령에 없음: {line['text']}"[:200]})
             continue
+        entry = reviewed.check(law_id, penalty_reviewed.annex_row_unit(annex, line["row"]), line.get("unit_text", line["text"]))
+        if entry is None:
+            if needed is not None and line["row"] not in flagged:
+                needed.append({"law_id": law_id, "unit": f"{annex} 행{line['row'] % 1000}", "annex": annex, "row": line["row"]})
+            flagged.add(line["row"])
+            if not preview:
+                edges.append({"type": "unparsed", "from": origin, "reason": "검수 전 글", "text": line["text"][:200]})
+                continue
+        tag = {"review": "검수함" if entry is not None else "검수 전"} if preview else {}
+        if entry and entry.get("effective") and entry["effective"] > today:
+            edges.append({"type": "unparsed", "from": origin, "reason": "시행 전", "text": f"{entry['effective']} 시행: {line['text']}"[:200], **tag})
+            pending = entry["effective"] if pending is None or entry["effective"] < pending else pending
+            continue
         base = {"type": "과태료기준", "from": origin, "basis": line["basis"], "text": line["text"],
                 "amount_text": line["amount_text"], "amounts": line["amounts"], "unit": line["unit"]}
         for relation, ref in line["refs"]:
@@ -145,7 +200,7 @@ def annex_edges(law_id: str, decree_id: str, row: dict, known: set) -> tuple:
                 edges.append({"type": "unparsed", "from": origin, "reason": "대상 조가 현행 법령에 없음",
                               "text": f"대상 제{ref['article']}조가 현행 법령에 없음: {line['text']}"[:200]})
                 continue
-            edge = {**base, "relation": relation, "to": _ref(law_id, ref)}
+            edge = {**base, "relation": relation, "to": _ref(law_id, ref), **tag}
             if ref.get("condition"):
                 edge["condition"] = ref["condition"]
             edges.append(edge)
@@ -153,19 +208,45 @@ def annex_edges(law_id: str, decree_id: str, row: dict, known: set) -> tuple:
     if whole:
         edges.append({"type": "unparsed", "from": {"key": annex_key, "row": None}, "text": "과태료 별표에서 읽은 행이 없음",
                       "reason": "읽은 행이 없음"})
-    return edges, result["tables"], result["skipped_tables"], whole
+    return edges, result["tables"], result["skipped_tables"], whole, pending
+
+
+def review_units(law_id: str, articles: List[dict], annexes: List[dict], known: set) -> List[dict]:
+    """지금 글에서 만들 수 있는 검수 단위 전부 → [{"unit", "label", "text", "hash"}]. `penalty-accept` 와 처음 목록 만들기에 쓴다(읽기만 한다).
+    조문은 항, 별표는 행과 시행일 글이다. 머리글만 있고 연결을 만들 수 없는 항도 단위로 센다."""
+    out: List[dict] = []
+    for row in sorted(articles, key=lambda r: _number(r["article_number"])):
+        number = str(row["article_number"])
+        for key, text in sorted(penalty_text.article_units(str(row.get("content") or "")).items()):
+            out.append({"unit": penalty_reviewed.article_unit(number, key), "label": _label(number, key or None), "text": text})
+    for row in annexes:
+        annex = str(row["article_number"])
+        result = penalty_text.parse_fine_schedule((row.get("metadata") or {}).get("document_blocks") or row.get("document_blocks") or [], known)
+        if result.get("effective_text"):
+            out.append({"unit": penalty_reviewed.annex_effective_unit(annex), "label": f"{annex} 시행일 글", "text": result["effective_text"]})
+        seen = set()
+        for line in result["rows"]:
+            if line["row"] in seen:
+                continue
+            seen.add(line["row"])
+            out.append({"unit": penalty_reviewed.annex_row_unit(annex, line["row"]),
+                        "label": f"{annex} 행{line['row'] % 1000}(표 {line['row'] // 1000}) {line['text'][:40]}",
+                        "text": line.get("unit_text", line["text"])})
+    for unit in out:
+        unit["hash"] = penalty_reviewed.text_hash(unit["text"])
+    return out
 
 
 def build_penalty_doc(owner: Owner, articles: List[dict], annexes: List[dict], decree: Optional[Owner], known: set,
                       now: Optional[str] = None, today: Optional[str] = None, allow_empty: bool = False,
-                      annexes_skipped: Optional[List[dict]] = None) -> Optional[dict]:
+                      annexes_skipped: Optional[List[dict]] = None, reviewed=None, needed: Optional[list] = None, preview: bool = False) -> Optional[dict]:
     """법률 하나의 벌칙 문서. 벌칙·과태료 조문이 없으면 None(`allow_empty` 는 `--force` 로 비울 때만: 간선 없는 문서)."""
     if not articles and not allow_empty:
         return None
     edges: List[dict] = []
     pending: Optional[str] = None
     for row in sorted(articles, key=lambda r: str(r["article_number"])):
-        found, later = article_edges(owner.law_id, row, known, today)
+        found, later = article_edges(owner.law_id, row, known, today, reviewed, needed, preview)
         edges += found
         pending = later if pending is None or (later and later < pending) else pending
     tables = skipped = unread_annexes = 0
@@ -176,14 +257,16 @@ def build_penalty_doc(owner: Owner, articles: List[dict], annexes: List[dict], d
     if decree:
         depends_on[decree.key] = decree.mst
         for row in annexes:
-            more, read, unread, whole = annex_edges(owner.law_id, decree.law_id, row, known)
+            more, read, unread, whole, later = annex_edges(owner.law_id, decree.law_id, row, known, today, reviewed, needed, preview)
+            pending = later if pending is None or (later and later < pending) else pending
             unread_annexes += 1 if whole else 0
             edges += more
             tables += read
             skipped += unread
             depends_on[keys.article_key(decree.law_id, str(row["article_number"]))] = annex_hash(row)
     source = {"type": "parsed", "mst": owner.mst, "hash": source_hash(articles), "depends_on": depends_on,
-              "penalty_parser": penalty_text.PENALTY_PARSER_VERSION, "articles_hash": known_hash(known)}
+              "penalty_parser": penalty_text.PENALTY_PARSER_VERSION, "articles_hash": known_hash(known),
+              "reviewed_hash": (reviewed or penalty_reviewed.load()).signature(owner.law_id)}
     if annexes_skipped:   # C5: 과태료가 든 별표를 건너뛰었으면 이유와 함께 남긴다
         source["annexes_skipped"] = annexes_skipped
     if pending:   # S1: 시행 전이라 뺀 항·호가 있으면 그날(KST)이 되면 다시 계산한다
@@ -197,7 +280,7 @@ def build_penalty_doc(owner: Owner, articles: List[dict], annexes: List[dict], d
 
 
 def is_current(existing: Optional[dict], owner: Owner, articles: List[dict], depends_on: Dict[str, str],
-               today: Optional[str] = None, known: Optional[set] = None) -> bool:
+               today: Optional[str] = None, known: Optional[set] = None, reviewed=None) -> bool:
     """판본·시행령·별표 해시·조문 글·파서 판이 모두 같고, 뺀 항·호의 시행일(`pending_effective`)이 오지 않았으면 다시 계산하지 않는다."""
     if not existing:
         return False
@@ -208,7 +291,8 @@ def is_current(existing: Optional[dict], owner: Owner, articles: List[dict], dep
             and (existing.get("owner") or {}).get("doc_id") == owner.doc_id
             and source.get("mst") == owner.mst and source.get("hash") == source_hash(articles)
             and (source.get("depends_on") or {}) == depends_on
-            and (known is None or source.get("articles_hash") == known_hash(known)))
+            and (known is None or source.get("articles_hash") == known_hash(known))
+            and (reviewed is None or source.get("reviewed_hash") == reviewed.signature(owner.law_id)))
 
 
 def _decree_of(owner: Owner, resolver, by_id: Dict[str, Owner]) -> Optional[Owner]:
@@ -241,14 +325,17 @@ def _fine_edges(document: Optional[dict]) -> int:
 
 
 def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: Optional[List[str]] = None,
-                     force: bool = False, today: Optional[str] = None) -> PenaltySummary:
+                     force: bool = False, today: Optional[str] = None, reviewed=None, preview: bool = False) -> PenaltySummary:
     """법률마다 벌칙 문서를 계산해 쓴다(`apply=False` 면 쓰지 않는다). 실패는 그 법령만 건너뛰고 옛 문서를 유지한다.
 
     삭제 확인 보류(`hold_removals`)는 쓰지 않는다 — 외부 응답이 흔들릴 일이 없고, `edge_ident` 가 항을 구분하지 않는다.
     보류(`--force` 로만 반영): 간선이 절반 아래로 줄 때 / 저장된 문서가 있는데 벌칙·과태료 조문이 없어졌을 때 /
     저장된 과태료기준 간선이 있었는데 별표에서 읽은 행이 하나도 없을 때.
     `today`(YYYY-MM-DD, 기본 오늘 KST)는 시행 전 항·호를 빼는 기준이고, 뺀 항·호의 시행일이 되면 `is_current` 가 다시 계산하게 한다."""
+    if preview and apply:
+        raise ValueError("검수 표시 미리 보기(preview)는 저장과 함께 쓸 수 없다")
     summary = PenaltySummary()
+    reviewed = reviewed or penalty_reviewed.load()
     today = today or penalty_text.kst_today()
     everyone = load_owners(database, "all")
     by_id = {o.law_id: o for o in everyone}
@@ -278,10 +365,12 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
                 continue
             depends_on = {decree.key: decree.mst, **{keys.article_key(decree.law_id, str(r["article_number"])): annex_hash(r)
                                                       for r in annexes}} if decree else {}
-            if not force and is_current(existing, owner, articles, depends_on, today, known):
+            if not force and not preview and is_current(existing, owner, articles, depends_on, today, known, reviewed):
                 summary.counts["unchanged"] += 1
                 continue
-            new_doc = build_penalty_doc(owner, articles, annexes, decree, known, today=today, allow_empty=force, annexes_skipped=annexes_skipped)
+            needed: list = []
+            new_doc = build_penalty_doc(owner, articles, annexes, decree, known, today=today, allow_empty=force,
+                                        annexes_skipped=annexes_skipped, reviewed=reviewed, needed=needed, preview=preview)
             if not force and _links(existing) and _links(new_doc) * 2 < _links(existing):   # R11: unparsed 를 뺀 실제 연결 수로 견줌
                 logger.warning("실제 연결이 급감해 저장 보류: %s", target)
                 summary.held_targets.append(target)
@@ -290,11 +379,12 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
                 logger.warning("과태료 별표에서 읽은 행이 없어 저장 보류: %s", target)
                 summary.held_targets.append(target)
                 continue
-            decision = store.write(new_doc, existing, apply=apply, force=force, hold_removals=False)
+            decision = store.write(new_doc, existing, apply=apply, force=True, hold_removals=False)   # 급감 검사는 위에서 실제 연결 수로 이미 했다(unparsed 포함 수로 다시 막지 않는다)
         except Exception as exc:  # noqa: BLE001 - 그 법령만 건너뛰고 옛 문서를 유지한다
             logger.warning("벌칙 계산 실패 %s: %s: %s", target, type(exc).__name__, exc)
             summary.failed_targets.append(target)
             continue
+        summary.review_needed += [{k: v for k, v in n.items() if k != "law_id"} | {"law": owner.name} for n in needed]
         summary.counts["annexes_unread"] += new_doc["counts"].get("annexes_unread", 0)
         summary.counts["annexes_skipped"] += new_doc["counts"].get("annexes_skipped", 0)
         if decision.verdict == "held":
@@ -367,5 +457,5 @@ def csv_rows(document: dict) -> List[List[str]]:
         if edge.get("condition"):
             notes.append(f"조건: {edge['condition']}")
         rows.append([name, edge["type"], source, _article(to), _clause(to, with_article=False), sanction,
-                     text[:200], " / ".join(n for n in notes if n)])
+                     text[:200], " / ".join(n for n in notes if n), edge.get("review", "")])
     return rows

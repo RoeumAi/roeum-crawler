@@ -215,7 +215,11 @@ def relation_line(relation: dict | None) -> tuple[str | None, bool]:
     skipped = sum((relation.get("skipped") or {}).values())
     if skipped:
         line += f" · 키 없는 대상 {skipped:,}건 제외"
-    return line, bool(held or failed or removed or _n(relation, "pending_new") or relation.get("stopped_early"))
+    review = relation.get("review_needed") or []
+    if review:
+        shown = ", ".join(f"{r.get('law', '')} {r.get('unit', '')}" for r in review[:3])
+        line += f" · ⚠️ 벌칙 검수 전 글 {len(review)}건 연결 안 함({shown}{' 외' if len(review) > 3 else ''})"
+    return line, bool(held or failed or removed or review or _n(relation, "pending_new") or relation.get("stopped_early"))
 
 
 DATAGOKR_NAMES = {"rulings": "산재 판결문", "disease": "질병판정서", "review": "심사결정서"}

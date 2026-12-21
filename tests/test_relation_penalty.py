@@ -11,6 +11,13 @@ from scripts.core.relations import cli, daily, doc, penalty, penalty_text, store
 from scripts.core.relations.store import RelationStore
 from tests.fakes import FakeDB
 
+
+@pytest.fixture(autouse=True)
+def accept_all_reviewed(monkeypatch):
+    """검수 목록 시험은 `test_relation_penalty_review.py` 에서 한다. 여기서는 모든 글을 검수한 것으로 본다."""
+    from scripts.core.relations import penalty_reviewed
+    monkeypatch.setattr(penalty_reviewed, "load", lambda path=penalty_reviewed.PATH: penalty_reviewed.ACCEPT_ALL)
+
 FIX = os.path.join(os.path.dirname(__file__), "fixtures", "relation")
 
 

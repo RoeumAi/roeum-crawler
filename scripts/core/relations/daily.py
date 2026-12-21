@@ -24,7 +24,10 @@ def _with_penalty(result: dict, database) -> dict:
     except Exception as exc:  # noqa: BLE001
         logger.warning("벌칙 단계 실패: %s", type(exc).__name__)
         found = {"updated": {}, "held": 0, "failed": 1, "failed_targets": ["relation:penalty"]}
-    return {**result, "updated": {**(result.get("updated") or {}), **(found.get("updated") or {})},
+    review = found.get("review_needed") or []
+    if review:   # G2: 검수 전 글은 연결하지 않고 unparsed 로 저장했다 — 일일 요약이 WARN 으로 알린다
+        logger.warning("벌칙 검수 전 글 %d건(연결하지 않음): %s", len(review), ", ".join(f"{r['law']} {r['unit']}" for r in review[:10]))
+    return {**result, "review_needed": review, "updated": {**(result.get("updated") or {}), **(found.get("updated") or {})},
             "held": int(result.get("held") or 0) + int(found.get("held") or 0),
             "failed": int(result.get("failed") or 0) + int(found.get("failed") or 0),
             "failed_targets": [*(result.get("failed_targets") or []), *(found.get("failed_targets") or [])],

@@ -690,6 +690,9 @@ def parse_penalties_dated(content: str, today: Optional[str] = None, known: Opti
             if _SANCTION.search(tail):
                 edges.append(_unparsed(origin, text, "머리글 형량 뒤에 다른 형량이 있다"))
                 continue
+            if "그러하지 아니하다" in tail:   # K5: 형량 뒤 글에 "그러하지 아니하다"가 있으면 어느 호가 빠지는지 몰라 그 항 전체를 읽지 않는다
+                edges.append(_unparsed(origin, text, "머리글 형량 뒤에 '그러하지 아니하다' 단서가 있다"))
+                continue
             sentence = text
         else:
             if _after_sanction(text, start) and (_ARTICLE_MENTION.search(_after_sanction(text, start)) or _SANCTION.search(_after_sanction(text, start))):

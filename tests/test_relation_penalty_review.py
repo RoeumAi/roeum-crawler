@@ -752,3 +752,13 @@ def test_k6_unmarked_article_in_the_detail_cell_makes_the_row_unparsed():
               {"row": 2, "column": 2, "text": "그 밖의 경우"}, {"row": 2, "column": 3, "text": "10"}, {"row": 2, "column": 4, "text": "20"}, {"row": 2, "column": 5, "text": "30"}]
     rows = {r["row"]: r for r in pt.parse_fine_schedule([{"kind": "table", "cells": cells}], {"3", "5", "175"})["rows"]}
     assert rows[1]["refs"] is None and "표식 없이" in rows[1]["reason"]
+
+
+def test_k5_a_paragraph_with_a_not_so_proviso_after_the_sanction_is_unparsed_as_a_whole():
+    content = ("제5조(벌칙) ① 다음 각 호의 어느 하나에 해당하는 자는 1년 이하의 징역에 처한다. 다만, 제2호의 경우에는 그러하지 아니하다.\n"
+               "1. 제3조를 위반한 자\n2. 제4조를 위반한 자")
+    edges = pt.parse_penalties(content, TODAY, {"3", "4", "5"})
+    assert edges and all(e["type"] == "unparsed" for e in edges)
+    law, articles, _annexes, known = six("근로자퇴직급여 보장법")
+    found = [e for e in penalty.article_edges(law["law_id"], next(a for a in articles if a["article_number"] == "43"), known, TODAY)[0]]
+    assert {e["from"]["item"] for e in found if e["type"] != "unparsed"} == {1, 2, 3}         # 공소 제기 단서는 연결을 막지 않는다

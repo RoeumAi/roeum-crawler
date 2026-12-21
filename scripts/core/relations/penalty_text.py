@@ -63,8 +63,16 @@ def _tokens(text: str) -> List[tuple]:
     return out
 
 
-def _expand(tokens: List[tuple]) -> List[tuple]:
-    """`X 부터 Y` 범위를 낱개로 푼다. 풀 수 없으면 Unreadable."""
+def _order(article: str) -> tuple:
+    main, _, branch = str(article).partition(".")
+    return (int(main), int(branch) if branch else 0)
+
+
+def _expand(tokens: List[tuple], known: Optional[set] = None) -> List[tuple]:
+    """`X 부터 Y` 범위를 낱개로 푼다. 풀 수 없으면 Unreadable.
+
+    `known`(그 법의 현행 조 번호 집합)을 주면 조 범위는 그 목록으로 편다: 시작 조와 그 가지 조(제43조의2 …)를 포함하고 끝 조의
+    가지 조(제45조의2)는 넣지 않는다. 시작·끝 조가 목록에 없으면 풀지 않는다."""
     out: List[tuple] = []
     index = 0
     while index < len(tokens):
@@ -78,7 +86,15 @@ def _expand(tokens: List[tuple]) -> List[tuple]:
         (a_kind, a), (b_kind, b) = out[-1], tokens[index + 1]
         if a_kind != b_kind or a_kind not in ("art", "para"):
             raise Unreadable("항·조가 아닌 범위")
-        if a_kind == "art":
+        if a_kind == "art" and known is not None:
+            low, high = keys.article_number(a[0], a[1]), keys.article_number(b[0], b[1])
+            if low not in known or high not in known or _order(high) <= _order(low):
+                raise Unreadable("범위의 시작·끝 조가 현행 조문에 없다")
+            span = sorted((n for n in known if _order(low) < _order(n) <= _order(high)), key=_order)
+            if len(span) > _MAX_RANGE:
+                raise Unreadable("큰 범위")
+            out += [("art", (_order(n)[0], _order(n)[1] or None)) for n in span]
+        elif a_kind == "art":
             if a[1] or b[1] or b[0] <= a[0] or b[0] - a[0] > _MAX_RANGE:
                 raise Unreadable("가지 조·큰 범위")
             out += [("art", (n, None)) for n in range(a[0] + 1, b[0] + 1)]
@@ -90,7 +106,7 @@ def _expand(tokens: List[tuple]) -> List[tuple]:
     return out
 
 
-def parse_targets(text: str) -> List[dict]:
+def parse_targets(text: str, known: Optional[set] = None) -> List[dict]:
     """"제53조제1항ㆍ제2항, 같은 조 제4항 본문ㆍ제7항" → [{article, paragraph, item, part}]. 하나도 못 읽으면 빈 목록.
 
     범위("제78조부터 제80조까지"·"제74조제1항부터 제5항까지")·"ㆍ"·"및"·"같은 조"·본문/단서를 푼다."""
@@ -103,7 +119,7 @@ def parse_targets(text: str) -> List[dict]:
             for entry in entries or [{"paragraph": None, "item": None, "part": None}]:
                 refs.append({"article": article, **entry})
 
-    for kind, value in _expand(_tokens(text)):
+    for kind, value in _expand(_tokens(text), known):
         if kind in ("art", "same"):
             close()
             if kind == "art":
@@ -213,9 +229,9 @@ def before_last_violation(text: str) -> str:
     return text if index < 0 else text[:index]
 
 
-def _split_effective_lines(content: str, today: str) -> Tuple[str, List[dict], bool]:
-    """P4: `[시행일: 날짜] 조문` 줄을 본문에서 떼고 (본문, 아직 시행 전인 줄이 가리키는 곳들, 읽지 못함 여부)."""
-    kept, pending, unreadable = [], [], False
+def _split_effective_lines(content: str, today: str) -> Tuple[str, List[dict], bool, Optional[str]]:
+    """P4: `[시행일: 날짜] 조문` 줄을 본문에서 떼고 (본문, 아직 시행 전인 줄이 가리키는 곳들, 읽지 못함 여부, 그중 가장 이른 시행일)."""
+    kept, pending, unreadable, earliest = [], [], False, None
     heading = _HEADING_NUMBER.match(content.lstrip())
     article = f"{int(heading.group(1))}" + (f".{int(heading.group(2))}" if heading.group(2) else "") if heading else None
     for line in str(content or "").splitlines():
@@ -237,7 +253,8 @@ def _split_effective_lines(content: str, today: str) -> Tuple[str, List[dict], b
         if not refs or (article is not None and any(r["article"] != article for r in refs)):
             unreadable = True
         pending += refs
-    return "\n".join(kept), pending, unreadable
+        earliest = day if earliest is None or day < earliest else earliest
+    return "\n".join(kept), pending, unreadable, earliest
 
 
 def _covered(origin: dict, refs: List[dict]) -> bool:
@@ -245,17 +262,22 @@ def _covered(origin: dict, refs: List[dict]) -> bool:
                and (ref["item"] is None or ref["item"] == origin["item"]) for ref in refs)
 
 
-def parse_penalties(content: str, today: Optional[str] = None) -> List[dict]:
+def parse_penalties(content: str, today: Optional[str] = None, known: Optional[set] = None) -> List[dict]:
+    """`parse_penalties_dated` 의 간선만."""
+    return parse_penalties_dated(content, today, known)[0]
+
+
+def parse_penalties_dated(content: str, today: Optional[str] = None, known: Optional[set] = None) -> Tuple[List[dict], Optional[str]]:
     """벌칙·과태료 조문 본문 → 간선(`from`·`to`·`sanction`). 조문 키(`to.key`)는 호출한 쪽이 붙인다(`to.article` 만 둔다).
 
     `today`(YYYY-MM-DD, 기본 오늘 KST)는 `[시행일: …]` 줄이 아직 시행 전인지 가리는 기준이다.
     규칙: P1 괄호 속 글은 대상 판정에서 뺀다(괄호 속 "준용"은 unparsed). P2 "위반"이 있으면 마지막 "위반" 앞의 조문만 대상.
     P3 호가 없고 형량이 없는 절차 항(부과·징수·이의·법원 통보·공소 제기)은 결과에 없다. P4 시행 전 `[시행일]` 줄이 가리키는 곳은 간선이 없다."""
     today = today or kst_today()
-    body, pending, unreadable = _split_effective_lines(content, today)
+    body, pending, unreadable, earliest = _split_effective_lines(content, today)
     if unreadable:
         return [{"type": "unparsed", "from": {"article": None, "paragraph": None, "item": None},
-                 "text": "시행일 줄이 가리키는 곳을 읽지 못함"}]
+                 "text": "시행일 줄이 가리키는 곳을 읽지 못함"}], earliest
     edges: List[dict] = []
     for provision in split_provisions(body):
         origin = {"article": None, "paragraph": provision["paragraph"], "item": provision["item"]}
@@ -275,7 +297,7 @@ def parse_penalties(content: str, today: Optional[str] = None) -> List[dict]:
             edges.append({"type": "unparsed", "from": origin, "text": text[:200]})
             continue
         try:
-            refs = parse_targets(before_last_violation(strip_parentheses(target_text)))
+            refs = parse_targets(before_last_violation(strip_parentheses(target_text)), known)
         except Unreadable:
             edges.append({"type": "unparsed", "from": origin, "text": text[:200]})
             continue
@@ -289,7 +311,7 @@ def parse_penalties(content: str, today: Optional[str] = None) -> List[dict]:
                 continue
             seen.add(ident)
             edges.append({"type": kind, "from": origin, "to": {"key": None, **ref}, "sanction": found})
-    return edges
+    return edges, earliest
 
 
 # ------------------------------------------------------------------ 시행령 과태료 별표 표

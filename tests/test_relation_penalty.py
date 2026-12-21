@@ -480,3 +480,103 @@ def test_fine_schedule_applies_parenthesis_and_last_violation_rules():
     row = next(r for r in penalty_text.parse_fine_schedule(mutate(change))["rows"] if r["row"] == 5)
     assert [t["article"] for t in row["targets"]] == ["14"]                 # 마지막 "위반" 앞만
     assert [t["article"] for t in penalty_text.parse_fine_schedule(BLOCKS)["rows"][0]["targets"]] == ["13"]   # 별표7 실제 행은 그대로
+
+
+# ---------------------------------------------------------------- 저장·동기화 보강 S1~S5 (계획서 "벌칙 연결 재설계 판단")
+def with_116(db, text):
+    """근로기준법 제116조 행의 본문을 바꾼다(합성이 아닌 실제 본문을 바탕으로)."""
+    for row in db["law"].docs:
+        if row.get("article_number") == "116" and not row["metadata"].get("is_upcoming"):
+            row["content"] = text
+
+
+def real_db():
+    db = make_db()
+    db["law"].docs = [r for r in db["law"].docs if r.get("article_number") not in {"109", "110", "111", "116"}
+                      or r["metadata"].get("is_upcoming")]
+    real = REAL["근로기준법", "116"]
+    db["law"].docs.append(law_row("001872", "근로기준법", "285279", "116", real["article_title"], real["content"]))
+    db["law"].docs += [law_row("001872", "근로기준법", "285279", n) for n in ("44.4", "76.2", "13", "14", "39", "41", "42", "48", "66",
+                                                                              "74", "76.3", "91", "93", "98", "99", "51.2")]
+    return db
+
+
+def test_s1_pending_effective_is_recorded_and_the_document_is_recomputed_when_the_day_comes():
+    db = real_db()
+    penalty.run_penalty_sync(db, apply=True, owner_ids=["001872"], today="2026-12-21")
+    stored = db["law_relation"].docs[0]
+    assert stored["source"]["pending_effective"] == "2027-01-01"
+    assert not [e for e in stored["edges"] if e["from"].get("paragraph") == 1 and e["from"].get("item") == 2]
+    calls = counting(db)
+    same_day = penalty.run_penalty_sync(db, apply=True, owner_ids=["001872"], today="2026-12-31")
+    assert same_day.counts["unchanged"] == 1 and calls["replace"] == 0                    # 시행일 전에는 다시 계산하지 않는다
+    arrived = penalty.run_penalty_sync(db, apply=True, owner_ids=["001872"], today="2027-01-01")
+    after = db["law_relation"].docs[0]
+    assert arrived.counts["updated"] == 1 and "pending_effective" not in after["source"]
+    assert [(e["to"]["key"], e["to"]["paragraph"]) for e in after["edges"]
+            if e["from"].get("paragraph") == 1 and e["from"].get("item") == 2] == [("law:001872:44.4", 6)]
+
+
+def test_s2_unreadable_fine_annex_is_unparsed_per_annex_counted_and_never_wipes_stored_fines():
+    db = make_db()
+    penalty.run_penalty_sync(db, apply=True, owner_ids=["001872"])
+    before = copy.deepcopy(db["law_relation"].docs[0])
+    assert any(e["type"] == "과태료기준" for e in before["edges"])
+    annex = next(r for r in db["law"].docs if r.get("article_number") == "별표7")
+    annex["content_hash"] = "h-new"
+    annex["metadata"]["document_blocks"] = [{"kind": "text", "text": "표 없음"}]
+    calls = counting(db)
+    held = penalty.run_penalty_sync(db, apply=True, owner_ids=["001872"])
+    assert held.held_targets == ["relation:penalty:law:001872"] and calls["replace"] == 0 and db["law_relation"].docs[0] == before
+    forced = penalty.run_penalty_sync(db, apply=True, owner_ids=["001872"], force=True)
+    stored = db["law_relation"].docs[0]
+    unread = [e for e in stored["edges"] if e["type"] == "unparsed" and e["from"].get("key") == "law:003058:별표7"]
+    assert len(unread) == 1 and unread[0]["from"]["row"] is None and stored["counts"]["annexes_unread"] == 1
+    assert forced.counts["annexes_unread"] == 1 and forced.as_dict()["annexes_unread"] == 1
+
+
+def test_s2_first_time_unreadable_annex_is_saved_with_the_unparsed_edge():
+    db = make_db(blocks=[{"kind": "text", "text": "표 없음"}])
+    summary = penalty.run_penalty_sync(db, apply=True, owner_ids=["001872"])
+    assert summary.as_dict()["annexes_unread"] == 1 and summary.held_targets == []
+    assert sum(1 for e in db["law_relation"].docs[0]["edges"]
+               if e["type"] == "unparsed" and e["from"].get("key") == "law:003058:별표7" and e["from"].get("row") is None) == 1
+
+
+def test_s3_vanished_penalty_articles_hold_the_stored_document_until_forced():
+    db = make_db()
+    penalty.run_penalty_sync(db, apply=True, owner_ids=["001872"])
+    before = copy.deepcopy(db["law_relation"].docs[0])
+    db["law"].docs = [r for r in db["law"].docs if not (r.get("article_number") in {"109", "110", "116", "111"})]
+    calls = counting(db)
+    held = penalty.run_penalty_sync(db, apply=True, owner_ids=["001872"])
+    assert held.held_targets == ["relation:penalty:law:001872"] and calls["replace"] == 0 and db["law_relation"].docs[0] == before
+    forced = penalty.run_penalty_sync(db, apply=True, owner_ids=["001872"], force=True)
+    assert forced.counts["updated"] == 1 and db["law_relation"].docs[0]["edges"] == []
+    assert not forced.held_targets
+
+
+def test_s3_a_law_that_never_had_penalty_articles_is_not_written_even_when_forced():
+    db = make_db()
+    db["law"].docs = [r for r in db["law"].docs if not (r.get("article_number") in {"109", "110", "116", "111"})]
+    summary = penalty.run_penalty_sync(db, apply=True, owner_ids=["001872"], force=True)
+    assert db["law_relation"].docs == [] and summary.skipped["no_penalty_articles"] == 1
+
+
+def test_s4_fine_row_pointing_at_an_article_that_is_not_current_leaves_an_unparsed_edge():
+    db = make_db()
+    db["law"].docs = [r for r in db["law"].docs if r.get("article_number") != "14"]
+    penalty.run_penalty_sync(db, apply=True, owner_ids=["001872"])
+    edges = db["law_relation"].docs[0]["edges"]
+    assert any(e["type"] == "unparsed" and e["from"].get("row") == 5 and "제14조" in e["text"] for e in edges)
+    assert not any(e["type"] == "과태료기준" and e["from"].get("row") == 5 for e in edges)
+
+
+def test_s5_range_over_branch_articles_expands_with_the_current_article_list():
+    known = {"42", "43", "43.2", "43.3", "44", "45", "45.2", "46"}
+    refs = penalty_text.parse_targets("제43조부터 제45조까지", known)
+    assert [r["article"] for r in refs] == ["43", "43.2", "43.3", "44", "45"]           # 시작 조의 가지 조 포함, 끝 조의 가지 조(45의2)는 제외
+    assert [r["article"] for r in penalty_text.parse_targets("제43조의2부터 제45조까지", known)] == ["43.2", "43.3", "44", "45"]
+    with pytest.raises(penalty_text.Unreadable):
+        penalty_text.parse_targets("제43조부터 제50조까지", known)                        # 끝 조가 현행 조문에 없다
+    assert [r["article"] for r in penalty_text.parse_targets("제43조부터 제45조까지")] == ["43", "44", "45"]   # 목록이 없으면 옛 방식(정수 조만)

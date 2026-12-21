@@ -128,7 +128,9 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
     """법령 하나의 시행본별 행(사슬 연결 포함)과 센 값."""
     rows = list_history(law["law_id"], get=get)
     versions, list_stats = lh.plan_versions(rows, law["law_id"], args.since_year)
+    after_cut = None   # --limit-versions 로 자르기 전 목록의 다음 판본: 마지막 판본의 종료일·다음 판본은 이것을 따른다
     if args.limit_versions:
+        after_cut = versions[args.limit_versions] if len(versions) > args.limit_versions else None
         versions = versions[:args.limit_versions]
     live_next = next_live(collection, law["law_id"], versions[-1].effective) if versions and collection is not None else None
     cache_dir = Path(args.cache_dir) if args.cache_dir else None
@@ -144,7 +146,7 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
         plan["failed"].append(f"연혁 목록에서 시행일·일련번호를 읽지 못한 행 {list_stats['unreadable_rows']}개")
     # 겹침을 먼저 모두 확인한다. 뒤 시행본이 다른 doc_id 로 이미 있으면 앞 시행본의 superseded_by 는 그 실제 doc_id 를 가리켜야 한다.
     overlaps: Dict[str, Optional[str]] = {}
-    for version in versions:
+    for version in versions + ([after_cut] if after_cut else []):
         try:
             overlaps[version.doc_id] = overlap(collection, version) if collection is not None else None
         except Exception as exc:  # noqa: BLE001 - 확인하지 못한 시행본은 실패로 센다
@@ -154,7 +156,7 @@ def plan_law(law: dict, args, collection, get=None, out=print) -> dict:
     unlinked: List[tuple] = []  # (순번, 설명) — 저장됐으나 본체 없이 와 사슬 자리를 되살리지 못한 시행본
     for i, version in enumerate(versions):
         item = {"version": version, "rows": [], "new_rows": [], "overlap": overlaps.get(version.doc_id), "stats": {}}
-        nxt = versions[i + 1] if i + 1 < len(versions) else None
+        nxt = versions[i + 1] if i + 1 < len(versions) else after_cut
         try:
             if item["overlap"]:
                 plan["versions"].append(item)
@@ -226,25 +228,26 @@ def stored_history_rows(collection, law_id: str) -> List[dict]:
                                 chain.STORED_PROJECTION))
 
 def plan_chain_step(plan: dict, law: dict, collection, out=print) -> None:
-    """저장된 연혁 행 + 이번 행을 한 사슬로 다시 세워 사슬을 다시 이을 저장 행(plan["relink"])을 정하고 I1~I6 으로 검사한다."""
+    """저장된 연혁 행 + 이번에 넣을 행(new_rows)을 한 사슬로 다시 세워 사슬을 다시 이을 저장 행(plan["relink"])을 정하고 I1~I5·I7 로 검사한다.
+
+    사슬에 넣는 행은 이 둘뿐이다. DB 에 있는 다른 행(매일 수집이 넣은 현행·보관 행)은 후보도 저장 쪽도 아니다 —
+    넣을 때 `relink_law` 가 다시 읽는 집합(저장된 연혁 행)과 같아야 계획과 적용이 어긋나지 않는다."""
     plan["relink"] = []
-    candidates = [r for item in plan["versions"] if not item["overlap"] for r in item["rows"]]
-    if collection is None or plan["failed"] or not candidates:
+    built = [r for item in plan["versions"] if not item["overlap"] for r in item["rows"]]
+    candidates = [r for item in plan["versions"] if not item["overlap"] for r in item["new_rows"]]
+    if collection is None or plan["failed"] or not built:
         return
     try:
         stored = stored_history_rows(collection, law["law_id"])
         plan["stored_snapshot"] = stored_snapshot(stored)   # 넣기 직전에 그대로인지 대조한다(stored_changed_since_plan)
-        stored_ids = {str(r["_id"]) for r in stored}
         new, relink = chain.plan_chain(stored, candidates)
-        new_ids = {r["_id"] for r in new}
+        for row in new:   # 미리 보기·넣는 행의 사슬 칸을 저장 연혁 행까지 포함해 다시 센 값으로 맞춘다(둘이 어긋나면 넣을 때 틀린 사슬이 저장된다)
+            target = next(c for c in candidates if str(c["_id"]) == str(row["_id"]))
+            target["metadata"].update(chain.chain_of(row))
         problems = []
         if new and any(not isinstance(r["metadata"].get("version"), int) for r in stored):
             problems.append("저장 연혁 행 중 정수 version 이 없는 행이 있다")
-        planned = {str(r["_id"]): r for r in candidates}
-        problems += [f"I6 {r['doc_id']} {r['article_number']}: 미리 보기 사슬 {chain.chain_of(planned[str(r['_id'])])} ≠ "
-                     f"다시 계산 {chain.chain_of(r)}" for r in new
-                     if str(r["_id"]) in planned and chain.chain_of(planned[str(r["_id"])]) != chain.chain_of(r)]
-        problems += chain.check(chain.link(stored + [r for r in candidates if str(r["_id"]) not in stored_ids]), new_ids)
+        problems += chain.check(chain.link(stored + candidates), {r["_id"] for r in candidates})
         if problems:
             plan["failed"].append(f"사슬 검사 위반 {len(problems)}: " + " / ".join(problems[:3]))
             out(f"  ⚠ {law['name']} 사슬 검사 위반 {len(problems)}: {' / '.join(problems[:3])}")

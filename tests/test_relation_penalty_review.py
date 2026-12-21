@@ -113,7 +113,8 @@ def test_g2_a_changed_reviewed_list_recomputes_even_when_the_law_text_is_the_sam
     penalty.run_penalty_sync(db, apply=True, reviewed=pr.ACCEPT_ALL)
     assert penalty.run_penalty_sync(db, apply=True, reviewed=pr.ACCEPT_ALL).counts["unchanged"] == 1
     again = penalty.run_penalty_sync(db, apply=True, reviewed=pr.Reviewed({"001872": {"units": []}}))
-    assert again.counts["unchanged"] == 0 and again.held_targets == ["relation:penalty:law:001872"]   # 실제 연결이 전부 사라져 급감 보류
+    assert again.counts["unchanged"] == 0 and again.held_targets == [] and again.counts["updated"] == 1    # M2: 검수 전이라 빠진 연결은 급감 보류가 아니다
+    assert again.review_needed and penalty._links(db["law_relation"].docs[0]) == 0
 
 
 def test_links_10_plus_unparsed_30_to_links_15_without_unparsed_is_saved(monkeypatch):
@@ -249,7 +250,7 @@ def test_h1_effective_line_added_to_an_article_is_a_review_needed_unit():
     assert {n["article"] for n in found} == {"168"}
 
 
-def test_h1_changed_annex_effective_text_is_reported_even_though_the_law_is_held():
+def test_h1_changed_annex_effective_text_is_reported_even_though_the_law_is_held(monkeypatch):
     law, articles, annexes, known = six("산업안전보건법")
     blocks = copy.deepcopy(annexes[0]["metadata"]["document_blocks"])
     blocks[2]["text"] = blocks[2]["text"].replace("2027년 1월 1일", "2027년 7월 1일")
@@ -257,7 +258,13 @@ def test_h1_changed_annex_effective_text_is_reported_even_though_the_law_is_held
     assert [n["unit"] for n in found] == ["별표35 시행일 글"] + [f"별표35 행{r}" for r in (33, 34, 35, 36, 37, 38)]      # K3: 시행일이 적힌 줄도 검수 전
     db = make_db()
     penalty.run_penalty_sync(db, apply=True, reviewed=pr.ACCEPT_ALL)
-    held = penalty.run_penalty_sync(db, apply=True, reviewed=pr.Reviewed({"001872": {"units": []}}))      # 실제 연결이 사라져 보류
+    real = pt.parse_penalties_dated
+    monkeypatch.setattr(pt, "parse_penalties_dated", lambda c, t=None, k=None: ([{"type": "unparsed", "from": e["from"], "text": "", "reason": "시험"} for e in real(c, t, k)[0]], None))
+    for row in db["law"].docs:                       # 글이 달라져야 다시 계산한다
+        if row.get("article_number") in {"109", "110", "116"}:
+            row["content"] += " "
+            row.pop("content_hash", None)
+    held = penalty.run_penalty_sync(db, apply=True, reviewed=pr.Reviewed({"001872": {"units": []}}))      # 파서가 못 읽어 줄어든 것은 보류
     assert held.held_targets and held.review_needed
 
 
@@ -293,9 +300,15 @@ def test_h4_a_hand_edited_bad_effective_makes_that_law_fail_and_is_not_trusted()
     assert summary.failed_targets == ["relation:penalty:law:001872"]
 
 
-def test_h5_preview_includes_held_laws_with_reason_and_head_column():
+def test_h5_preview_includes_held_laws_with_reason_and_head_column(monkeypatch):
     db = make_db()
     penalty.run_penalty_sync(db, apply=True, reviewed=pr.ACCEPT_ALL)
+    real = pt.parse_penalties_dated
+    monkeypatch.setattr(pt, "parse_penalties_dated", lambda c, t=None, k=None: ([{"type": "unparsed", "from": e["from"], "text": e.get("text", "시험"), "reason": "시험"} for e in real(c, t, k)[0]], None))
+    for row in db["law"].docs:
+        if row.get("article_number") in {"109", "110", "116"}:
+            row["content"] += " "
+            row.pop("content_hash", None)
     summary = penalty.run_penalty_sync(db, apply=False, preview=True, reviewed=pr.Reviewed({"001872": {"units": []}}))
     assert summary.held_targets and summary.previews and summary.previews[0].get("hold_reason")
     rows = penalty.csv_rows(summary.previews[0])
@@ -762,3 +775,82 @@ def test_k5_a_paragraph_with_a_not_so_proviso_after_the_sanction_is_unparsed_as_
     law, articles, _annexes, known = six("근로자퇴직급여 보장법")
     found = [e for e in penalty.article_edges(law["law_id"], next(a for a in articles if a["article_number"] == "43"), known, TODAY)[0]]
     assert {e["from"]["item"] for e in found if e["type"] != "unparsed"} == {1, 2, 3}         # 공소 제기 단서는 연결을 막지 않는다
+
+
+# ---------------------------------------------------------------- 리뷰 9차 M1~M3
+def fake_reviewed(db, skip=lambda unit: False, law_id="001872"):
+    """가짜 DB 의 지금 단위를 모두(skip 이 아닌 것만) 검수한 목록 — 사람이 검수 파일을 채운 결과와 같다."""
+    from scripts.core.relations.sync import build_resolver, load_owners
+    owners = load_owners(db, "all")
+    owner = next(o for o in owners if o.law_id == law_id)
+    articles, annexes, known, _s, _i = penalty._read(db, owner, penalty._decree_of(owner, build_resolver(owners), {o.law_id: o for o in owners}))
+    entries = [{"unit": u["unit"], "label": u["label"], "hash": u["hash"]} for u in penalty.review_units(law_id, articles, annexes, known) if not skip(u["unit"])]
+    return pr.Reviewed({law_id: {"name": owner.name, "units": entries}})
+
+
+def test_m1_signature_changes_when_only_the_hash_of_a_unit_changes():
+    one = pr.Reviewed({"L": {"units": [{"unit": "article:107:1", "hash": "sha256:a"}, {"unit": "annex:별표7:effective", "hash": "sha256:e1"}]}})
+    two = pr.Reviewed({"L": {"units": [{"unit": "article:107:1", "hash": "sha256:b"}, {"unit": "annex:별표7:effective", "hash": "sha256:e1"}]}})
+    three = pr.Reviewed({"L": {"units": [{"unit": "article:107:1", "hash": "sha256:a"}, {"unit": "annex:별표7:effective", "hash": "sha256:e2"}]}})
+    assert len({one.signature("L"), two.signature("L"), three.signature("L")}) == 3
+
+
+def test_m1_flow_saved_then_text_changed_then_reviewed_then_the_next_run_recomputes_and_links():
+    db = make_db()
+    reviewed = fake_reviewed(db)
+    assert penalty.run_penalty_sync(db, apply=True, reviewed=reviewed).counts["updated"] == 1
+    assert penalty.run_penalty_sync(db, apply=True, reviewed=reviewed).counts["unchanged"] == 1
+    for row in db["law"].docs:                                        # 제109조 글이 바뀐다
+        if row.get("article_number") == "109":
+            row["content"] = row["content"].replace("3년", "4년", 1)
+            row.pop("content_hash", None)
+    day2 = penalty.run_penalty_sync(db, apply=True, reviewed=reviewed)
+    assert day2.counts["updated"] == 1 and day2.review_needed
+    stored = db["law_relation"].docs[0]
+    assert [e for e in stored["edges"] if e["from"].get("article") == "109" and e["type"] != "unparsed"] == []      # 검수 전으로 저장
+    from scripts.core.relations.sync import build_resolver, load_owners
+    owners = load_owners(db, "all")
+    owner = next(o for o in owners if o.law_id == "001872")
+    articles, annexes, known, _s, _i = penalty._read(db, owner, penalty._decree_of(owner, build_resolver(owners), {o.law_id: o for o in owners}))
+    units = penalty.review_units("001872", articles, annexes, known)
+    entries, errors = rv.decide(units, reviewed.laws["001872"]["units"], file_rows(units, reviewed.laws["001872"]["units"],
+                                accept={u["unit"] for u in units if u.get("article") == "109"}, delete={"article:109:1"}))
+    assert errors == []
+    reviewed2 = pr.Reviewed({"001872": {"units": entries}})
+    day3 = penalty.run_penalty_sync(db, apply=True, reviewed=reviewed2)
+    assert day3.counts["unchanged"] == 0 and day3.counts["updated"] == 1 and day3.review_needed == []
+    assert [e for e in db["law_relation"].docs[0]["edges"] if e["from"].get("article") == "109" and e["type"] != "unparsed"]       # 연결이 생김
+    assert penalty.run_penalty_sync(db, apply=True, reviewed=reviewed2).counts["unchanged"] == 1
+
+
+def test_m2_header_change_is_saved_not_held_and_old_annex_links_are_gone():
+    db = make_db()
+    reviewed = fake_reviewed(db)
+    penalty.run_penalty_sync(db, apply=True, reviewed=reviewed)
+    before = db["law_relation"].docs[0]
+    assert any(e["type"] == "과태료기준" for e in before["edges"])
+    for row in db["law"].docs:
+        for block in (row.get("metadata") or {}).get("document_blocks", []) or []:
+            for cell in block.get("cells", []):
+                if cell["row"] == 0 and "만원" in cell["text"]:
+                    cell["text"] = cell["text"].replace("만원", "천원")
+        if row.get("article_number") == "109":                       # 다른 항의 새 연결도 있다
+            row["content"] = row["content"].replace("3년", "4년", 1)
+            row.pop("content_hash", None)
+    newer = fake_reviewed(db, skip=lambda unit: unit.startswith("annex:") and ":row:" in unit)
+    summary = penalty.run_penalty_sync(db, apply=True, reviewed=newer)
+    assert summary.held_targets == [] and summary.counts["updated"] == 1 and summary.review_needed
+    stored = db["law_relation"].docs[0]
+    assert not [e for e in stored["edges"] if e["type"] == "과태료기준"]                                  # 옛 금액·옛 연결 0건
+    assert [e for e in stored["edges"] if e["from"].get("article") == "109" and e["type"] != "unparsed"]  # 다른 항의 새 연결은 저장
+
+
+def test_m3_effective_line_that_matches_no_paragraph_makes_the_article_unparsed_and_changes_the_unit_text():
+    plain = "제1조(벌칙) 제5조를 위반한 자는 3년 이하의 징역에 처한다."
+    dated = plain + "\n[시행일: 2027. 1. 1.] 제1조제1항"
+    assert [e["type"] for e in pt.parse_penalties(plain, TODAY, {"1", "5"})] == ["형벌"]
+    assert [e["type"] for e in pt.parse_penalties(dated, TODAY, {"1", "5"})] == ["unparsed"]
+    assert "[시행일: 2027. 1. 1.] 제1조제1항" in pt.article_units(dated)[0]
+    assert pr.text_hash(pt.article_units(dated)[0]) != pr.text_hash(pt.article_units(plain)[0])
+    edges = penalty.article_edges("L", {"article_number": "1", "content": dated}, {"1", "5"}, TODAY, pr.ACCEPT_ALL)[0]
+    assert [e["type"] for e in edges] == ["unparsed"]

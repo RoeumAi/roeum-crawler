@@ -417,11 +417,21 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
                 continue
             checked = build_penalty_doc(owner, articles, annexes, decree, known, today=today, allow_empty=force,
                                         annexes_skipped=annexes_skipped, reviewed=reviewed) if preview else new_doc   # 미리 보기도 실제로 저장될 문서로 보류를 가린다
-            if hold_reason is None and not force and _links(existing) and _links(checked) * 2 < _links(existing):   # R11: unparsed 를 뺀 실제 연결 수로 견줌
+            # M2: 급감 보류는 파서가 읽은 연결 수로 견준다 — 검수 전이라 빠진 연결은 급감이 아니다(글이 바뀐 항·행만 "검수 전 글"이 되고 옛 연결은 남지 않는다)
+            parsed = None
+
+            def parser_view():
+                nonlocal parsed
+                if parsed is None:
+                    parsed = build_penalty_doc(owner, articles, annexes, decree, known, today=today, allow_empty=force,
+                                               annexes_skipped=annexes_skipped, reviewed=penalty_reviewed.ACCEPT_ALL)
+                return parsed
+            if hold_reason is None and not force and _links(existing) and _links(checked) * 2 < _links(existing) \
+                    and _links(parser_view()) * 2 < _links(existing):
                 logger.warning("실제 연결이 급감해 저장 보류: %s", target)
                 summary.held_targets.append(target)
                 hold_reason = "실제 연결이 절반 아래로 줄어듦"
-            elif hold_reason is None and not force and _fine_edges(existing) and not _fine_edges(checked):   # S2: 별표를 읽지 못해 과태료기준이 모두 사라짐
+            elif hold_reason is None and not force and _fine_edges(existing) and not _fine_edges(checked) and not _fine_edges(parser_view()):   # S2
                 logger.warning("과태료 별표에서 읽은 행이 없어 저장 보류: %s", target)
                 summary.held_targets.append(target)
                 hold_reason = "별표에서 읽은 과태료기준 행이 없음"

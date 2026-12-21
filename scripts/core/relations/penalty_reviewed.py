@@ -88,10 +88,10 @@ class Reviewed:
         return bad
 
     def signature(self, law_id: str) -> str:
-        """그 법령의 검수 줄 전체의 해시. 목록이 바뀌면 저장 문서를 다시 계산하게 한다."""
+        """그 법령의 검수 줄 전체(단위·해시·시행일·조건)의 해시. 목록 내용이 한 글자라도 바뀌면 저장 문서를 다시 계산하게 한다."""
         if self.accept_all:
             return "accept_all"
-        units = sorted((entry_key(e), e.get("effective") or "", e.get("condition") or "") for e in (self.laws.get(law_id) or {}).get("units") or [])
+        units = sorted((e.get("unit", ""), e.get("hash", ""), e.get("effective") or "", e.get("condition") or "") for e in (self.laws.get(law_id) or {}).get("units") or [])
         return text_hash(json.dumps(units, ensure_ascii=False))
 
 

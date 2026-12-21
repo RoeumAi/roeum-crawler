@@ -588,19 +588,31 @@ def effective_lines(content: str) -> List[Tuple[str, Optional[List[dict]]]]:
     return out
 
 
-def article_units(content: str) -> Dict[int, str]:
-    """조문 본문 → {항 번호(항이 없으면 0): 그 항의 글}. 검수 단위는 항 하나(머리글+호, 그 항을 덮는 시행일 줄 포함)다.
-    개정 표시·주석은 뗀 뒤 공백을 하나로 줄인 글이라 글자 하나가 달라지면 그 항만 달라진다."""
-    lines = effective_lines(content)
+def _body_without_effective(content: str) -> str:
     kept = []
     for line in str(content or "").splitlines():
         if "[시행일" not in line and "[ 시행일" not in line:
             kept.append(line)
         elif not _EFFECTIVE_LINE.match(" ".join(_ANGLE.sub(" ", line).split())):
-            rest = _INLINE_EFFECTIVE.sub(" ", line)       # K1: 조문 줄 안에 섞인 시행일 괄호만 떼고 나머지 글은 항 단위에 남긴다
+            rest = _INLINE_EFFECTIVE.sub(" ", line)
             if rest.strip():
                 kept.append(rest)
-    body = "\n".join(kept)
+    return "\n".join(kept)
+
+
+def unmatched_effective_lines(content: str) -> List[str]:
+    """M3: 대상(`제N조제M항…`)을 읽었는데 그 조의 항·호 어디에도 맞지 않는 시행일 줄들."""
+    origins = [{"paragraph": p["paragraph"], "item": p["item"]} for p in split_provisions(_body_without_effective(content))]
+    return [text for text, refs in effective_lines(content)
+            if refs and not any(_covering(o, [ref]) for ref in refs for o in origins)]
+
+
+def article_units(content: str) -> Dict[int, str]:
+    """조문 본문 → {항 번호(항이 없으면 0): 그 항의 글}. 검수 단위는 항 하나(머리글+호, 그 항을 덮는 시행일 줄 포함)다.
+    개정 표시·주석은 뗀 뒤 공백을 하나로 줄인 글이라 글자 하나가 달라지면 그 항만 달라진다."""
+    lines = effective_lines(content)
+    body = _body_without_effective(content)
+    unmatched = set(unmatched_effective_lines(content))
     texts: Dict[int, List[str]] = {}
     for provision in split_provisions(body):
         key = provision["paragraph"] or 0
@@ -611,8 +623,8 @@ def article_units(content: str) -> Dict[int, str]:
             bucket.append(f"{provision['item']}. {provision['text']}")
     for key, bucket in texts.items():
         for text, refs in lines:
-            if refs is None or any(ref["paragraph"] is None or ref["paragraph"] == (key or None) for ref in refs):
-                bucket.append(text)
+            if refs is None or text in unmatched or any(ref["paragraph"] is None or ref["paragraph"] == (key or None) for ref in refs):
+                bucket.append(text)      # M3: 어느 항에도 맞지 않는 시행일 줄은 조의 모든 단위 글에 더한다
     return {key: "\n".join(bucket) for key, bucket in texts.items()}
 
 
@@ -657,6 +669,8 @@ def parse_penalties_dated(content: str, today: Optional[str] = None, known: Opti
     body, pending, unreadable, earliest = _split_effective_lines(content, today)
     if unreadable:
         return [_unparsed({"article": None, "paragraph": None, "item": None}, "", "시행일 줄이 가리키는 곳을 읽지 못함")], earliest
+    if unmatched_effective_lines(content):   # M3: 대상이 조의 항·호 어디에도 맞지 않으면 조 전체를 읽지 않는다
+        return [_unparsed({"article": None, "paragraph": None, "item": None}, "", "시행일 줄의 대상이 조의 항·호에 맞지 않음")], earliest
     edges: List[dict] = []
     for provision in split_provisions(body):
         origin = {"article": None, "paragraph": provision["paragraph"], "item": provision["item"]}

@@ -4,8 +4,10 @@ import unittest
 from scripts.core import law_history_chain as chain
 
 
-def r(_id, doc, eff, art="1", law="L", version=None, prev=None, history=True):
+def r(_id, doc, eff, art="1", law="L", version=None, prev=None, history=True, to=None):
     meta = {"law_id": law, "effective": eff, "history": history}
+    if to:
+        meta["effective_to"] = to
     if version is not None:
         meta.update(version=version, current_version=version, previous_version_id=prev)
     return {"_id": _id, "doc_id": doc, "chunk_id": f"{doc}:{art}", "article_number": art, "metadata": meta}
@@ -53,16 +55,46 @@ class ChainTest(unittest.TestCase):
         rows = chain.link([r("a", "d1", "2014-01-01", law="A"), r("b", "d2", "2018-01-01", law="B")])
         self.assertEqual([x["metadata"]["version"] for x in rows], [1, 1])
 
-    def test_check_flags_between_insert_but_allows_append_and_same_doc_fill(self):
-        stored = [r("s14", "d14", "2014-01-01", version=1), r("s18", "d18", "2018-01-01", version=2, prev="s14")]
+    def test_check_i5_between_insert_and_front_attach_and_same_doc_fill(self):
+        stored = [r("s14", "d14", "2014-01-01", version=1, to="2017-12-31"),
+                  r("s18", "d18", "2018-01-01", version=2, prev="s14", to="2019-12-31")]
         between = chain.link(stored + [r("n16", "d16", "2016-01-01")])
         self.assertTrue(any(v.startswith("I5") for v in chain.check(between, {"n16"})))
         front = chain.link(stored + [r("n10", "d10", "2010-01-01")])
         self.assertEqual(chain.check(front, {"n10"}), [])
-        append = chain.link(stored + [r("n20", "d20", "2020-01-01")])
-        self.assertEqual(chain.check(append, {"n20"}), [])
         fill = chain.link(stored + [r("n14b", "d14", "2014-01-01", art="2")])
         self.assertEqual(chain.check(fill, {"n14b"}), [])
+
+    def test_check_i7_passes_front_attach_resume_and_consecutive_new_versions(self):
+        """통과해야 할 경우: 앞 붙이기, 이어 하기(앞 판본 종료일 = 새 판본 시행일 전날), 연이은 새 판본."""
+        stored = [r("s14", "d14", "2014-01-01", version=1, to="2017-12-31"),
+                  r("s18", "d18", "2018-01-01", version=2, prev="s14", to="2019-12-31")]
+        for new in ([r("n10", "d10", "2010-01-01")],                                          # 앞 붙이기
+                    [r("n20", "d20", "2020-01-01")],                                          # 이어 하기
+                    [r("n20", "d20", "2020-01-01"), r("n21", "d21", "2021-06-01")]):          # 연이은 새 판본
+            rows = chain.link(stored + new)
+            self.assertEqual(chain.check(rows, {x["_id"] for x in new}), [], new)
+
+    def test_check_i7_ignores_versions_already_in_the_database(self):
+        """겹친·이미 저장된 판본은 새 판본이 아니다 — new_ids 에 없으면 I5·I7 이 보지 않는다."""
+        stored = [r("s16", "d16", "2016-01-01", version=1, to="2018-03-19"), r("x19", "d19", "2019-01-01", version=2, prev="s16")]
+        rows = chain.link(stored)
+        self.assertEqual(chain.check(rows, set()), [])
+
+    def test_check_i7_blocks_inside_a_stored_period(self):
+        """막아야 할 경우: 연혁 둘 사이 / 마지막 연혁과 현행 사이 / 마지막 연혁과 겹친 판본 사이 / 종료일이 비어 있는 판본 뒤."""
+        two = [r("s14", "d14", "2014-01-01", version=1, to="2017-12-31"), r("s18", "d18", "2018-01-01", version=2, prev="s14", to="2019-12-31")]
+        last_live = [r("s18", "d18", "2018-01-01", version=1, to="2020-12-31")]           # 다음은 2021-01-01 현행
+        last_overlap = [r("s18", "d18", "2018-01-01", version=1, to="2019-03-19")]        # 다음은 2019-03-20 겹친 판본
+        open_end = [r("s18", "d18", "2018-01-01", version=1)]
+        cases = [(two, "2016-01-01", "d14"), (last_live, "2019-06-01", "d18"), (last_overlap, "2019-01-01", "d18"),
+                 (open_end, "2022-01-01", "d18")]
+        for stored, eff, victim in cases:
+            rows = chain.link(stored + [r("new", "dn", eff)])
+            found = [v for v in chain.check(rows, {"new"}) if v.startswith("I7")]
+            self.assertEqual(len(found), 1, (eff, found))
+            self.assertIn(victim, found[0])
+            self.assertIn("dn", found[0])
 
     def test_check_flags_i1_i2_i3_i4(self):
         rows = [r("a", "d1", "2014-01-01", version=1), r("b", "d2", "2018-01-01", version=3, prev="zzz", history=False)]

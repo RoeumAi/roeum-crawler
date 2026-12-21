@@ -19,7 +19,7 @@ def fixture(name):
         return json.load(handle)
 
 
-ARTICLES = fixture("penalty_articles_001872.json")["rows"]
+ARTICLES = fixture("penalty_articles_synthetic.json")["rows"]
 BLOCKS = fixture("annex7_blocks_001872.json")
 CONTENT = {r["article_number"]: r["content"] for r in ARTICLES}
 
@@ -359,3 +359,124 @@ def test_penalty_failure_never_breaks_the_relation_step(monkeypatch):
     monkeypatch.setattr("scripts.core.relations.penalty.run_penalty_sync", boom)
     result = daily.run()
     assert result["updated"] == {"delegation": 1} and result["failed"] == 1 and result["failed_targets"] == ["relation:penalty"]
+
+
+# ---------------------------------------------------------------- 실제 조문 10개(우리 법률 DB의 2026-12 현행 본문) — 기대값은 원문을 읽고 손으로 적었다
+REAL = {(r["law"], r["article_number"]): r for r in fixture("penalty_articles_real_2026-12.json")["rows"]}
+TODAY = "2026-12-21"
+
+
+def real_edges(law, number, today=TODAY):
+    return penalty_text.parse_penalties(REAL[law, number]["content"], today=today)
+
+
+def shape(edges):
+    """(항, 호, 대상 조, 항, 호, 부분) 목록 — 정렬해 비교한다."""
+    return sorted(((e["from"]["paragraph"] or 0, e["from"]["item"] or 0, e["to"]["article"], e["to"]["paragraph"] or 0,
+                    e["to"]["item"] or 0, e["to"]["part"] or "") for e in edges if e["type"] != "unparsed" and e["to"]))
+
+
+def plain(items, para=0, item=0):
+    """조 번호 문자열 목록 → 항·호가 없는 대상."""
+    return [(para, item, n, 0, 0, "") for n in items]
+
+
+def test_real_107_article_has_thirteen_targets_and_the_procedure_paragraph_is_absent():
+    edges = real_edges("근로기준법", "107")
+    expected = plain(["7", "8", "9", "36", "40", "43", "44", "44.2", "46", "51.3", "56"], para=1) + [
+        (1, 0, "23", 2, 0, ""), (1, 0, "52", 2, 2, "")]
+    assert shape(edges) == sorted(expected) and len(edges) == 13                 # ② 공소 제기 항은 간선도 unparsed 도 없다
+    assert {e["sanction"] for e in edges} == {"5년 이하의 징역 또는 5천만원 이하의 벌금"} and {e["type"] for e in edges} == {"형벌"}
+
+
+def test_real_108_labour_inspector_has_no_article_target_and_trimmed_text():
+    [edge] = real_edges("근로기준법", "108")
+    assert (edge["type"], edge["to"], edge["sanction"]) == ("형벌", None, "3년 이하의 징역 또는 5년 이하의 자격정지")
+    assert edge["target_text"] == "노동감독관이 이 법을" == edge["target_text"].strip()
+
+
+def test_real_109_and_113_and_111():
+    assert shape(real_edges("근로기준법", "109")) == sorted([(1, 0, "65", 0, 0, ""), (1, 0, "72", 0, 0, ""), (1, 0, "76.3", 6, 0, "")])
+    assert shape(real_edges("근로기준법", "113")) == [(0, 0, "45", 0, 0, "")]
+    [edge] = real_edges("근로기준법", "111")      # "위반"이 없는 글은 앞 조문 전체가 대상이다
+    assert (edge["to"]["article"], edge["to"]["paragraph"], edge["sanction"]) == ("31", 3, "1년 이하의 징역 또는 1천만원 이하의 벌금")
+
+
+def test_real_110_item_1_has_thirty_four_targets_and_item_2_one():
+    edges = real_edges("근로기준법", "110")
+    item1 = plain(["10", "26", "50", "54", "55", "69", "71", "75", "78", "79", "80", "82", "83", "104"], item=1) + [
+        (0, 1, "22", 1, 0, ""), (0, 1, "51.2", 2, 0, ""), (0, 1, "52", 2, 1, ""),
+        (0, 1, "53", 1, 0, ""), (0, 1, "53", 2, 0, ""), (0, 1, "53", 4, 0, "본문"), (0, 1, "53", 7, 0, ""),
+        (0, 1, "59", 2, 0, ""), (0, 1, "60", 1, 0, ""), (0, 1, "60", 2, 0, ""), (0, 1, "60", 4, 0, ""), (0, 1, "60", 5, 0, ""),
+        (0, 1, "64", 1, 0, ""), (0, 1, "70", 1, 0, ""), (0, 1, "70", 2, 0, "")] + [(0, 1, "74", n, 0, "") for n in range(1, 6)]
+    assert shape(edges) == sorted(item1 + [(0, 2, "53", 5, 0, "")]) and len(edges) == 35
+
+
+def test_real_114_item_1_has_seventeen_targets_and_item_2_one():
+    edges = real_edges("근로기준법", "114")
+    item1 = plain(["6", "16", "17", "20", "21", "47", "70", "73", "77", "94", "95", "100"], item=1)
+    item1 += [(0, 1, "22", 2, 0, ""), (0, 1, "53", 4, 0, "단서"), (0, 1, "67", 1, 0, ""), (0, 1, "67", 3, 0, ""), (0, 1, "74", 6, 0, "")]
+    item1[item1.index((0, 1, "70", 0, 0, ""))] = (0, 1, "70", 3, 0, "")
+    assert shape(edges) == sorted(item1 + [(0, 2, "96", 2, 0, "")]) and len(edges) == 18 and {e["sanction"] for e in edges} == {"500만원 이하의 벌금"}
+
+
+def test_real_116_parenthesis_last_violation_procedure_and_effective_date_line():
+    edges = real_edges("근로기준법", "116")
+    assert not [e for e in edges if e["type"] == "unparsed"] and {e["type"] for e in edges} == {"과태료"}
+    [first] = [e for e in edges if (e["from"]["paragraph"], e["from"]["item"]) == (1, 1)]        # P1: 괄호 속 「민법」·친족을 뺀다
+    assert (first["to"]["article"], first["to"]["paragraph"], first["sanction"]) == ("76.2", None, "1천만원 이하의 과태료")
+    assert not [e for e in edges if (e["from"]["paragraph"], e["from"]["item"]) == (1, 2)]       # P4: 2027-01-01 시행 전
+    assert not [e for e in edges if e["from"]["paragraph"] in (3, 4, 5)]                         # P3: ③ 부과·징수, ④⑤ 삭제
+    second = plain(["13", "14", "39", "41", "42", "48", "66", "91", "93", "99"], para=2)
+    second = [(2, 1, "13", 0, 0, "")] + [(2, 2) + t[2:] for t in second[1:]] + [
+        (2, 2, "74", 7, 0, ""), (2, 2, "74", 9, 0, ""), (2, 2, "76.3", 2, 0, ""), (2, 2, "76.3", 4, 0, ""),
+        (2, 2, "76.3", 5, 0, ""), (2, 2, "76.3", 7, 0, ""), (2, 2, "98", 2, 0, ""), (2, 3, "51.2", 5, 0, "")]
+    assert shape(edges) == sorted([(1, 1, "76.2", 0, 0, "")] + second) and len(edges) == 19
+
+
+def test_real_116_item_2_appears_once_the_effective_date_has_arrived_and_only_for_paragraph_6():
+    edges = real_edges("근로기준법", "116", today="2027-01-01")
+    [added] = [e for e in edges if (e["from"]["paragraph"], e["from"]["item"]) == (1, 2)]
+    assert (added["to"]["article"], added["to"]["paragraph"], added["to"]["item"]) == ("44.4", 6, None)   # P2: 뒤의 "같은 조 제1항"은 아니다
+    assert len(edges) == 20
+
+
+def test_effective_date_line_with_an_unreadable_target_makes_the_whole_article_unparsed():
+    content = REAL["근로기준법", "116"]["content"].replace("[시행일: 2027. 1. 1.] 제116조제1항제2호", "[시행일: 2027. 1. 1.] 이 조의 일부")
+    [edge] = penalty_text.parse_penalties(content, today=TODAY)
+    assert edge["type"] == "unparsed"
+    assert penalty_text.parse_penalties(content, today="2027-01-01")      # 이미 시행된 줄은 그냥 뗀다
+    assert penalty_text.kst_today() == doc.now_iso()[:10]
+
+
+def test_real_minimum_wage_articles():
+    assert shape(real_edges("최저임금법", "28")) == sorted([(1, 0, "6", 1, 0, ""), (1, 0, "6", 2, 0, ""), (2, 0, "6", 7, 0, ""), (3, 0, "6.2", 0, 0, "")])
+    sanctions = {(e["from"]["paragraph"]): e["sanction"] for e in real_edges("최저임금법", "28")}
+    assert sanctions == {1: "3년 이하의 징역 또는 2천만원 이하의 벌금", 2: "2년 이하의 징역 또는 1천만원 이하의 벌금", 3: "500만원 이하의 벌금"}
+    fines = real_edges("최저임금법", "31")           # ②~⑤는 부과·징수·이의·법원 통보·징수 절차 항
+    assert shape(fines) == sorted([(1, 1, "11", 0, 0, ""), (1, 2, "25", 0, 0, ""), (1, 3, "26", 2, 0, "")]) and len(fines) == 3
+
+
+def test_real_articles_have_no_unparsed_edges_and_no_padded_text():
+    for (law, number), row in REAL.items():
+        for edge in penalty_text.parse_penalties(row["content"], today=TODAY):
+            assert edge["type"] != "unparsed", (law, number, edge)
+            if edge.get("to") is None:
+                assert edge["target_text"] == edge["target_text"].strip()
+
+
+def test_synthetic_parenthesis_with_junyong_stays_unparsed_and_procedure_paragraph_is_skipped():
+    """합성 경계 문구(법제처 원문 아님)."""
+    [edge] = penalty_text.parse_penalties("제9조(벌칙) 제3조(제5조를 준용한다)를 위반한 자는 1년 이하의 징역에 처한다.", today=TODAY)
+    assert edge["type"] == "unparsed"
+    edges = penalty_text.parse_penalties("제9조(과태료)\n① 제3조를 위반한 자에게는 100만원 이하의 과태료를 부과한다.\n② 제1항의 과태료는 부과한다.", today=TODAY)
+    assert [e["type"] for e in edges] == ["과태료", "unparsed"]   # 절차어("부과ㆍ징수" 등)가 없는 형량 없는 ②항은 계속 unparsed
+
+
+def test_fine_schedule_applies_parenthesis_and_last_violation_rules():
+    def change(cells):
+        next(c for c in cells if c["row"] == 5 and c["column"] == 0)["text"] = (
+            "나. 사용자(「민법」 제767조에 따른 친족을 포함한다)가 법 제14조를 위반하여 법 제15조에 따른 게시를 하지 않은 경우")
+    row = next(r for r in penalty_text.parse_fine_schedule(mutate(change))["rows"] if r["row"] == 5)
+    assert [t["article"] for t in row["targets"]] == ["14"]                 # 마지막 "위반" 앞만
+    assert [t["article"] for t in penalty_text.parse_fine_schedule(BLOCKS)["rows"][0]["targets"]] == ["13"]   # 별표7 실제 행은 그대로

@@ -1,7 +1,14 @@
-"""벌칙·과태료 조문 글과 시행령 과태료 부과기준 별표 표를 읽는다(설계 5-4 C, 2026-12-21 계획 3-5). 모두 순수 함수다.
+"""벌칙·과태료 조문 글과 시행령 과태료 부과기준 별표 표를 읽는다(설계 5-4 C, 2026-12-22 벌칙 파서 규칙). 모두 순수 함수다.
 
-확정하지 못하는 연결은 만들지 않는다. 조문 대상을 읽지 못한 호는 `to: None` + `target_text`, 글을 읽지 못하면
-`type: "unparsed"` 로 남긴다. 판례 인용용 `citation_text` 는 쓰지 않는다(같은 조 항 나열을 읽지 못하고, 고치면 판례 문서를 다시 계산한다).
+**항·호의 글 전체가 아는 문장 모양에 처음부터 끝까지 맞을 때만 연결을 만든다.** 남는 글이 있으면 그 항·호는 `unparsed` 하나다.
+조문 번호를 문장에서 골라내지 않는다. 조문과 별표는 같은 함수(`read_sentence`)로 대상을 읽는다.
+
+문장 모양(대상 = 조문 표기만 이어진 것: ㆍ·쉼표·및·또는·부터~까지·같은 조·같은 항, 표기마다 붙은 괄호 하나):
+  M1  `대상`을/를 위반하여·위반한 + 뒷글      → `violation`
+  M2  M1 + (거나·또는) + M1                   → 각각 `violation`
+  M3  `대상`에 따른·에 따라 + 조문 번호·자격 말 없는 글 + 하지 아니한·이행하지 아니한·거부·방해·기피·위반한 → `basis`
+그 밖(자격 설명 "…로서·위탁받은·선임된", 제N장, 호 범위, 가중 규정, 대통령령·부령이 `대상` 안에 있음)은 연결하지 않는다.
+
 읽는 규칙이 바뀌면 `PENALTY_PARSER_VERSION` 을 올린다(공용 `doc.PARSER_VERSION` 은 올리지 않는다).
 """
 import re
@@ -9,147 +16,360 @@ from typing import Dict, List, Optional, Tuple
 
 from scripts.core.relations import keys
 
-PENALTY_PARSER_VERSION = 2   # 2: 괄호·마지막 위반·절차 항·시행일 줄(P1~P4)
+PENALTY_PARSER_VERSION = 3   # 3: 전체 일치(M1~M3)·relation·condition·별표 B1~B8
 PENALTY_TITLES = ("벌칙", "과태료")   # "양벌규정"은 위반 조문을 가리키므로 뺀다
 _MAX_RANGE = 30
 
-_HEADING_NUMBER = re.compile(r"^제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*\(")
-_HEADING = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*\(([^)]*)\)\s*")
-_ANNOTATION = re.compile(r"[<＜][^<>＜＞]*(?:개정|신설|삭제|본조신설|전문개정|제목개정|종전)[^<>＜＞]*[>＞]|\[[^\[\]]*(?:전문개정|본조신설|신설)[^\[\]]*\]")
-_ITEM_LINE = re.compile(r"^(\d+)(?:\s*의\s*(\d+))?\s*\.\s*(.*)$")
-_CIRCLED = re.compile(r"[①-⑳㉑-㉟㊱-㊿]")
-_SANCTION_START = re.compile(r"(?:\d+\s*(?:년|개월)|\d+(?:\s*(?:천|백))?\s*(?:만|억)?\s*원)\s*(?:이하|이상)")
-_SANCTION_END = re.compile(r"(?:에\s*처한다|에\s*처함|을\s*부과한다|를\s*부과한다|을\s*부과함|를\s*부과함)")
-_SANCTION_KINDS = ("징역", "벌금", "구류", "과태료")
-_PUNISH = ("징역", "벌금", "구류")
-_PAREN = re.compile(r"[(（][^()（）]*[)）]")
-_PROCEDURE = re.compile(r"부과ㆍ징수|징수한다|이의를\s*제기|법원에\s*[^.]*통보|공소를\s*제기")   # P3: 벌칙이 아닌 절차 항
-_EFFECTIVE_LINE = re.compile(r"^\s*\[\s*시행일\s*[:：]\s*([^\]]*)\]\s*(.*)$")                   # P4
-_DATE = re.compile(r"^\s*(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})\s*\.?\s*$")
-_UNSAFE = re.compile(r"준용|「|」|같은\s*법|시행령|대통령령|부령|조례")
-
-_TOKEN = re.compile(r"""
-  (?P<art>제\s*(?P<an>\d+)\s*조(?:\s*의\s*(?P<ab>\d+))?)
- |(?P<para>제\s*(?P<pn>\d+)\s*항)
- |(?P<item>제\s*(?P<in>\d+)\s*호(?:\s*의\s*(?P<ib>\d+))?)
- |(?P<mok>제?\s*[가-하]\s*목)
- |(?P<same>(?:같은|동)\s*조)
- |(?P<part>본문|단서)
- |(?P<range>부터|내지|~|∼|～)
-""", re.X)
-
 
 class Unreadable(Exception):
-    """글을 확정해 읽지 못했다(호출한 쪽이 unparsed 로 남긴다)."""
+    """글이 아는 모양에 전부 맞지 않는다(호출한 쪽이 unparsed 로 남긴다)."""
 
 
-# ------------------------------------------------------------------ 조문 대상 읽기
-def _tokens(text: str) -> List[tuple]:
-    out = []
-    for match in _TOKEN.finditer(text):
-        if match.group("art"):
-            out.append(("art", (int(match.group("an")), match.group("ab") and int(match.group("ab")))))
-        elif match.group("para"):
-            out.append(("para", int(match.group("pn"))))
-        elif match.group("item"):
-            branch = match.group("ib")
-            out.append(("item", f"{int(match.group('in'))}.{int(branch)}" if branch else int(match.group("in"))))
-        elif match.group("same"):
-            out.append(("same", None))
-        elif match.group("part"):
-            out.append(("part", match.group("part")))
-        elif match.group("range"):
-            out.append(("range", None))
-    return out
+# ------------------------------------------------------------------ 글 다듬기 (T1)
+_HEADING_NUMBER = re.compile(r"^제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*\(")
+_HEADING = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*\(([^)]*)\)\s*")
+_BRACKET = re.compile(r"\[(?!\s*시행일)[^\[\]]*\]")                 # 시행일 줄만 남기고 대괄호 주석은 모두 뗀다
+_ANGLE = re.compile(r"[<＜][^<>＜＞]*[>＞]")
+_EFFECTIVE_LINE = re.compile(r"^\s*\[\s*시행일\s*[:：]\s*([^\]]*)\]\s*(.*)$")
+_DATE = re.compile(r"^\s*(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})\s*\.?\s*$")
+_ITEM_LINE = re.compile(r"^(\d+)(?:\s*의\s*(\d+))?\s*\.\s*(.*)$")
+_CIRCLED = re.compile(r"[①-⑳㉑-㉟㊱-㊿]")
+_PROCEDURE = re.compile(r"부과ㆍ징수|징수한다|이의를\s*제기|법원에\s*[^.]*통보|공소를\s*제기")   # P3: 벌칙이 아닌 절차 항
 
 
-def _order(article: str) -> tuple:
+def clean_text(text: str) -> str:
+    """T1: `<…>`·`＜…＞` 개정 표시와 `[…]` 주석(시행일 줄 제외)을 모두 떼고 공백을 하나로 모은다."""
+    previous = None
+    text = text or ""
+    while previous != text:
+        previous = text
+        text = _ANGLE.sub(" ", _BRACKET.sub(" ", text))
+    return " ".join(text.split())
+
+
+# ------------------------------------------------------------------ 대상(조문 표기) 읽기
+_TOKEN = re.compile(r"""
+  (?P<law>(?<![가-힣])법\s*(?=제))
+ |(?P<art>제\s*(?P<an>\d+)\s*조(?:\s*의\s*(?P<ab>\d+))?)
+ |(?P<para>제\s*(?P<pn>\d+)\s*항)
+ |(?P<item>제\s*(?P<in>\d+)\s*호(?:\s*의\s*(?P<ib>\d+))?)
+ |(?P<part>각\s*호\s*외의\s*부분|본문|단서|전단|후단)
+ |(?P<same>같은\s*(?P<sk>조|항))
+ |(?P<range>부터|내지)
+ |(?P<end>까지(?:\s*의\s*규정)?)
+ |(?P<sep>[ㆍ·,]|및|또는)
+""", re.X)
+_FIRST_REF = re.compile(r"제\s*\d+\s*(?P<unit>조|항|호|장|편|절)|같은\s*(?:조|항)")
+_ARTICLE_MENTION = re.compile(r"제\s*\d+\s*(?:조|항|호)|같은\s*(?:조|항)")
+_QUALIFIER = re.compile(r"로서|위탁받은|선임된|지정받은|지정된|임명된")        # 자격 설명
+_VIOLATE = re.compile(r"^\s*(?:을|를)\s*위반(?:하여|한|하는|하였)")
+_FOLLOW = re.compile(r"^\s*에\s*따(?:른|라)")
+_BASIS_END = re.compile(r"하지\s*(?:아니|않)|이행하지|따르지\s*(?:아니|않)|거부|방해|기피|위반")
+_CONTINUATION = re.compile(r"(?:또는|거나)\s+(?=같은\s*(?:조|항)|(?:법\s*)?제\s*\d+\s*조)")
+_NAMES = ("law", "art", "para", "item", "part", "same", "range", "end", "sep")
+
+
+def _match_paren(text: str, start: int) -> int:
+    """`(` 의 짝 `)` 바로 뒤 위치. 짝이 없으면 -1."""
+    depth = 0
+    for index in range(start, len(text)):
+        if text[index] in "(（":
+            depth += 1
+        elif text[index] in ")）":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return -1
+
+
+def article_order(article: str) -> tuple:
     main, _, branch = str(article).partition(".")
     return (int(main), int(branch) if branch else 0)
 
 
-def _expand(tokens: List[tuple], known: Optional[set] = None) -> List[tuple]:
-    """`X 부터 Y` 범위를 낱개로 푼다. 풀 수 없으면 Unreadable.
+def scan_refs(text: str, pos: int = 0, known: Optional[set] = None, allow_law: bool = False,
+              prior: Optional[List[dict]] = None) -> Tuple[List[dict], int]:
+    """`text[pos:]` 에서 조문 표기만 이어진 만큼 읽어 (낱개 표기들, 끝 위치).
 
-    `known`(그 법의 현행 조 번호 집합)을 주면 조 범위는 그 목록으로 편다: 시작 조와 그 가지 조(제43조의2 …)를 포함하고 끝 조의
-    가지 조(제45조의2)는 넣지 않는다. 시작·끝 조가 목록에 없으면 풀지 않는다."""
-    out: List[tuple] = []
+    표기 = {article, paragraph, item, part[, condition]}. 표기 뒤 괄호 글은 그 조(제N조… 한 덩어리) 표기들에 `condition` 으로
+    붙는다(해석하지 않고 그대로). 조 범위("제43조부터 제45조까지")는 그 법의 현행 조문 목록(`known`)으로 펼친다(시작 조의 가지 조 포함,
+    끝 조의 가지 조 제외). 항 범위는 숫자로 펼친다. 호 범위·알 수 없는 범위는 Unreadable. "같은 조/같은 항"은 앞 표기(없으면 `prior`)를 따른다."""
+    toks: List[tuple] = []
+    last = pos
+    index = pos
+    length = len(text)
+    while index < length:
+        j = index
+        while j < length and text[j].isspace():
+            j += 1
+        if j >= length:
+            break
+        if text[j] in "(（":
+            close = _match_paren(text, j)
+            if close < 0 or not any(t[0] not in ("sep", "law") for t in toks):
+                break
+            toks.append(("cond", " ".join(text[j + 1:close - 1].split()), close))
+            last = close
+            index = close
+            continue
+        match = _TOKEN.match(text, j)
+        if not match:
+            break
+        kind = next(name for name in _NAMES if match.group(name) is not None)
+        if kind == "law" and not allow_law:
+            break
+        if kind == "art":
+            value = (int(match.group("an")), int(match.group("ab")) if match.group("ab") else None)
+        elif kind == "para":
+            value = int(match.group("pn"))
+        elif kind == "item":
+            branch = match.group("ib")
+            value = f"{int(match.group('in'))}.{int(branch)}" if branch else int(match.group("in"))
+        elif kind == "part":
+            value = " ".join(match.group("part").split())
+        elif kind == "same":
+            value = match.group("sk")
+        else:
+            value = None
+        toks.append((kind, value, match.end()))
+        if kind not in ("sep", "law"):
+            last = match.end()
+        index = match.end()
+    toks = [t for t in toks if t[2] <= last]
+    while toks and toks[-1][0] in ("sep", "law"):
+        toks.pop()
+    return _build_refs(toks, known, prior), last
+
+
+def _build_refs(toks: List[tuple], known: Optional[set], prior: Optional[List[dict]]) -> List[dict]:
+    refs: List[dict] = []
+    state = {"article": None, "entries": [], "emitted": False, "cond_start": 0}
+
+    def flush() -> None:
+        if state["article"] is None:
+            return
+        if state["entries"]:
+            for entry in state["entries"]:
+                refs.append({"article": state["article"], **entry})
+        elif not state["emitted"]:
+            refs.append({"article": state["article"], "paragraph": None, "item": None, "part": None})
+        state["emitted"] = True
+        state["entries"] = []
+
+    def begin(article: str, entries: Optional[list] = None) -> None:
+        flush()
+        state.update(article=article, entries=entries or [], emitted=False, cond_start=len(refs))
+
+    def previous_ref() -> dict:
+        if state["entries"]:
+            return {"article": state["article"], **state["entries"][-1]}
+        if state["article"] is not None and refs:
+            return refs[-1]
+        if prior:
+            return prior[-1]
+        raise Unreadable("같은 조·항의 앞 표기가 없다")
+
     index = 0
-    while index < len(tokens):
-        kind, value = tokens[index]
-        if kind != "range":
-            out.append(tokens[index])
+    while index < len(toks):
+        kind, value = toks[index][0], toks[index][1]
+        if kind in ("law", "sep"):
             index += 1
             continue
-        if not out or index + 1 >= len(tokens):
-            raise Unreadable("범위의 앞뒤가 없다")
-        (a_kind, a), (b_kind, b) = out[-1], tokens[index + 1]
-        if a_kind != b_kind or a_kind not in ("art", "para"):
-            raise Unreadable("항·조가 아닌 범위")
-        if a_kind == "art" and known is not None:
-            low, high = keys.article_number(a[0], a[1]), keys.article_number(b[0], b[1])
-            if low not in known or high not in known or _order(high) <= _order(low):
-                raise Unreadable("범위의 시작·끝 조가 현행 조문에 없다")
-            span = sorted((n for n in known if _order(low) < _order(n) <= _order(high)), key=_order)
-            if len(span) > _MAX_RANGE:
-                raise Unreadable("큰 범위")
-            out += [("art", (_order(n)[0], _order(n)[1] or None)) for n in span]
-        elif a_kind == "art":
-            if a[1] or b[1] or b[0] <= a[0] or b[0] - a[0] > _MAX_RANGE:
-                raise Unreadable("가지 조·큰 범위")
-            out += [("art", (n, None)) for n in range(a[0] + 1, b[0] + 1)]
-        else:
-            if b <= a or b - a > _MAX_RANGE:
-                raise Unreadable("항 범위")
-            out += [("para", n) for n in range(a + 1, b + 1)]
-        index += 2
-    return out
-
-
-def parse_targets(text: str, known: Optional[set] = None) -> List[dict]:
-    """"제53조제1항ㆍ제2항, 같은 조 제4항 본문ㆍ제7항" → [{article, paragraph, item, part}]. 하나도 못 읽으면 빈 목록.
-
-    범위("제78조부터 제80조까지"·"제74조제1항부터 제5항까지")·"ㆍ"·"및"·"같은 조"·본문/단서를 푼다."""
-    refs: List[dict] = []
-    article: Optional[str] = None
-    entries: Optional[List[dict]] = None
-
-    def close() -> None:
-        if article is not None:
-            for entry in entries or [{"paragraph": None, "item": None, "part": None}]:
-                refs.append({"article": article, **entry})
-
-    for kind, value in _expand(_tokens(text), known):
-        if kind in ("art", "same"):
-            close()
-            if kind == "art":
-                article = keys.article_number(value[0], value[1])
-            elif article is None:
-                raise Unreadable("같은 조의 앞 조가 없다")
-            entries = []
-        elif article is None:
-            continue
+        if kind == "art":
+            begin(keys.article_number(value[0], value[1]))
+        elif kind == "same":
+            ref = previous_ref()
+            if value == "조":
+                begin(ref["article"])
+            else:
+                if ref["paragraph"] is None:
+                    raise Unreadable("같은 항의 앞 표기에 항이 없다")
+                begin(ref["article"], [{"paragraph": ref["paragraph"], "item": None, "part": None}])
+        elif kind == "cond":
+            flush()
+            applied = refs[state["cond_start"]:]
+            if not applied:
+                raise Unreadable("괄호가 붙을 표기가 없다")
+            for ref in applied:
+                ref["condition"] = value
+            state["cond_start"] = len(refs)
+        elif state["article"] is None:
+            raise Unreadable("조 없이 항·호·부분이 나온다")
         elif kind == "para":
-            entries.append({"paragraph": value, "item": None, "part": None})
+            state["entries"].append({"paragraph": value, "item": None, "part": None})
         elif kind == "item":
-            if entries and entries[-1]["item"] is None:
+            entries = state["entries"]
+            if entries and entries[-1]["item"] is None and entries[-1]["part"] is None:
                 entries[-1]["item"] = value
             else:
                 entries.append({"paragraph": entries[-1]["paragraph"] if entries else None, "item": value, "part": None})
         elif kind == "part":
-            if entries:
-                entries[-1]["part"] = value
-            else:
+            entries = state["entries"]
+            if not entries:
                 entries.append({"paragraph": None, "item": None, "part": value})
-    close()
+            elif entries[-1]["part"] is None:
+                entries[-1]["part"] = value
+            elif entries[-1]["part"] == "각 호 외의 부분":
+                entries[-1]["part"] = f"각 호 외의 부분 {value}"
+            else:
+                entries.append({**entries[-1], "part": value})
+        elif kind == "range":
+            index = _expand_range(toks, index, state, begin, known, refs)
+            continue
+        elif kind == "end":
+            raise Unreadable("범위 없는 '까지'")
+        index += 1
+    flush()
     return refs
 
 
+def _expand_range(toks: List[tuple], index: int, state: dict, begin, known: Optional[set], refs: List[dict]) -> int:
+    """`X 부터 Y 까지` 를 푼다. 풀 수 없으면 Unreadable. 다음에 읽을 토큰 위치를 돌려준다."""
+    if index + 2 >= len(toks) or toks[index + 2][0] != "end":
+        raise Unreadable("범위의 끝('까지')이 없다")
+    nxt = toks[index + 1]
+    entries = state["entries"]
+    if nxt[0] == "art":
+        if entries or state["emitted"]:
+            raise Unreadable("조 범위의 시작이 조가 아니다")
+        low = state["article"]
+        high = keys.article_number(nxt[1][0], nxt[1][1])
+        if known is not None:
+            if low not in known or high not in known or article_order(high) <= article_order(low):
+                raise Unreadable("범위의 시작·끝 조가 현행 조문에 없다")
+            span = sorted((n for n in known if article_order(low) < article_order(n) <= article_order(high)), key=article_order)
+        else:
+            if "." in low or "." in high or article_order(high) <= article_order(low):
+                raise Unreadable("가지 조가 낀 범위를 조문 목록 없이 풀 수 없다")
+            span = [str(n) for n in range(article_order(low)[0] + 1, article_order(high)[0] + 1)]
+        if len(span) > _MAX_RANGE:
+            raise Unreadable("큰 범위")
+        start = state["cond_start"]
+        for number in span:
+            begin(number)
+        state["cond_start"] = start
+        return index + 3
+    if nxt[0] == "para":
+        if not entries or entries[-1]["item"] is not None or entries[-1]["part"] is not None or entries[-1]["paragraph"] is None:
+            raise Unreadable("항 범위의 시작이 항이 아니다")
+        low, high = entries[-1]["paragraph"], nxt[1]
+        if high <= low or high - low > _MAX_RANGE:
+            raise Unreadable("항 범위")
+        entries += [{"paragraph": n, "item": None, "part": None} for n in range(low + 1, high + 1)]
+        return index + 3
+    raise Unreadable("호 범위 등 풀지 않는 범위")
+
+
+def parse_targets(text: str, known: Optional[set] = None, allow_law: bool = False,
+                  prior: Optional[List[dict]] = None) -> List[dict]:
+    """글 전체가 조문 표기일 때만 읽는다("제116조제1항제2호"·"법 제116조제2항제1호"). 남는 글이 있으면 Unreadable."""
+    text = " ".join((text or "").split())
+    refs, end = scan_refs(text, 0, known, allow_law, prior)
+    if not refs or text[end:].strip():
+        raise Unreadable("조문 표기가 아닌 글이 남는다")
+    return _dedupe(refs)
+
+
+def _dedupe(refs: List[dict]) -> List[dict]:
+    seen, out = set(), []
+    for ref in refs:
+        ident = (ref["article"], ref["paragraph"], ref["item"], ref["part"], ref.get("condition"))
+        if ident not in seen:
+            seen.add(ident)
+            out.append(ref)
+    return out
+
+
+# ------------------------------------------------------------------ 문장 한 개 읽기 (M1~M3)
+def text_without_parens(text: str) -> str:
+    previous = None
+    while previous != text:
+        previous = text
+        text = re.sub(r"[(（][^()（）]*[)）]", " ", text)
+    return " ".join(text.split())
+
+
+def _prefix_ok(prefix: str) -> bool:
+    """대상 앞 글: 숫자도 자격 설명도 없는 주어·상황 말만 허용(괄호 속 글은 주어 설명이라 본다)."""
+    bare = text_without_parens(prefix)
+    return not re.search(r"\d", bare) and not _QUALIFIER.search(bare)
+
+
+def read_sentence(text: str, known: Optional[set] = None, allow_law: bool = False,
+                  prior: Optional[List[dict]] = None) -> List[Tuple[str, dict]]:
+    """문장 한 개 → [(relation, 표기)]. 아는 모양에 전부 맞지 않으면 Unreadable."""
+    text = " ".join((text or "").split())
+    first = _FIRST_REF.search(text)
+    if not first:
+        raise Unreadable("조문 번호가 없다")
+    if first.group("unit") not in ("조", None):
+        raise Unreadable(f"조가 아닌 표기(제N{first.group('unit')})가 먼저 나온다")
+    prefix = text[:first.start()]
+    if allow_law:
+        prefix = re.sub(r"(?:^|\s)법\s*$", " ", prefix)
+    if not _prefix_ok(prefix):
+        raise Unreadable("대상 앞에 숫자나 자격 설명이 있다")
+    refs, end = scan_refs(text, first.start(), known, allow_law, prior)
+    if not refs:
+        raise Unreadable("대상을 읽지 못했다")
+    refs = _dedupe(refs)
+    rest = text[end:]
+    violate = _VIOLATE.match(rest)
+    if violate:
+        tail = rest[violate.end():]
+        found = [("violation", ref) for ref in refs]
+        cut = _CONTINUATION.search(tail)
+        if cut:
+            if _ARTICLE_MENTION.search(tail[:cut.start()]):
+                raise Unreadable("위반 뒷글에 조문 번호가 있다")
+            more = read_sentence(tail[cut.end():], known, allow_law, prior=refs)
+            if any(relation != "violation" for relation, _ in more):
+                raise Unreadable("위반 뒤에 위반이 아닌 문장이 이어진다")
+            return found + more
+        if _ARTICLE_MENTION.search(tail) and re.search(r"거나|또는", tail):
+            raise Unreadable("위반 뒷글에 거나·또는과 조문 번호가 함께 있다")
+        return found
+    follow = _FOLLOW.match(rest)
+    if follow:
+        phrase = rest[follow.end():]
+        if _ARTICLE_MENTION.search(phrase) or _QUALIFIER.search(phrase) or not _BASIS_END.search(phrase):
+            raise Unreadable("'에 따른' 뒷글이 의무 불이행 모양이 아니다")
+        return [("basis", ref) for ref in refs]
+    raise Unreadable("대상 뒤가 '을/를 위반' 또는 '에 따른' 이 아니다")
+
+
+# ------------------------------------------------------------------ 형량 (T2)
+_AMOUNT = r"(?:\d[\d,]*\s*(?:억|천|백|만)*\s*)+원"
+_TERM = r"\d+\s*(?:년|개월)"
+_SANCTION = re.compile(rf"(?<![\d,])(?:{_AMOUNT}|{_TERM})\s*(?:이하|이상)\s*의?\s*(?:징역|금고|벌금|구류|과료|과태료)")
+_LEAD = re.compile(r"(?:(?:사형|무기)(?:징역|금고)?\s*(?:ㆍ|·|,|또는|이나)\s*)+$")
+_LEFTOVER = re.compile(rf"(?:{_AMOUNT}|{_TERM})(?:\s*(?:이하|이상))?\s*의?[,ㆍ·또는\s]*$|(?:사형|무기)[,ㆍ·또는\s]*$")
+_SANCTION_END = re.compile(r"(?:에\s*처한다|에\s*처함|을\s*부과한다|를\s*부과한다|을\s*부과함|를\s*부과함)")
+_PUNISH = ("징역", "금고", "벌금", "구류", "과료")
+
+
+def find_sanction(text: str) -> Optional[Tuple[str, int, str]]:
+    """형량 전체 글과 시작 위치, 종류(형벌/과태료). 형량 앞에 숫자·단위·무기·사형이 남으면 Unreadable, 형량이 없으면 None."""
+    match = _SANCTION.search(text)
+    if not match:
+        return None
+    start = match.start()
+    lead = _LEAD.search(text[:start])
+    if lead:
+        start = lead.start()
+    if _LEFTOVER.search(text[:start].rstrip()):
+        raise Unreadable("형량 앞에 숫자·단위·무기·사형이 남는다")
+    end = _SANCTION_END.search(text, match.start())
+    found = text[start:end.start() if end else len(text)].strip(" ,.")
+    return found, start, ("형벌" if any(word in found for word in _PUNISH) else "과태료")
+
+
+def kst_today() -> str:
+    from scripts.core.relations import doc
+    return doc.now_iso()[:10]
+
+
 # ------------------------------------------------------------------ 조문 → 항·호
-def _clean(text: str) -> str:
-    return " ".join(_ANNOTATION.sub(" ", text or "").split())
-
-
 def _circled_number(char: str) -> int:
     code = ord(char)
     if 0x2460 <= code <= 0x2473:
@@ -159,14 +379,18 @@ def _circled_number(char: str) -> int:
     return code - 0x32B1 + 36
 
 
+def _is_deleted(text: str) -> bool:
+    return bool(re.match(r"^삭제(?![가-힣])", text.strip())) or not text.strip()
+
+
 def split_provisions(content: str) -> List[dict]:
-    """조문 본문 → [{paragraph, item, text, head}]. 삭제된 항·호는 건너뛴다.
+    """조문 본문 → [{paragraph, item, text, head}]. 삭제된 항·호는 건너뛴다. 개정 표시·주석(T1)은 먼저 뗀다.
 
     `head` 는 그 항의 글(호가 딸린 항이면 형량이 적힌 머리글). 호가 없는 항은 자기 글이 대상이자 머리글이다."""
     paragraphs: List[dict] = []
     for raw in str(content or "").splitlines():
         line = _HEADING.sub("", raw, count=1) if not paragraphs else raw
-        line = line.strip()
+        line = clean_text(line)
         if not line:
             continue
         item = _ITEM_LINE.match(line)
@@ -178,16 +402,16 @@ def split_provisions(content: str) -> List[dict]:
             parts = [p for p in re.split(r"(?=[①-⑳㉑-㉟㊱-㊿])", line) if p.strip()]
             for part in parts:
                 number = _circled_number(part[0]) if _CIRCLED.match(part) else None
-                paragraphs.append({"paragraph": number, "text": part[1:] if number else part, "items": []})
+                paragraphs.append({"paragraph": number, "text": part[1:].strip() if number else part, "items": []})
             continue
         target = paragraphs[-1]["items"][-1] if paragraphs[-1]["items"] else paragraphs[-1]   # 목(가. 나.)·이어진 줄
         target["text"] = f"{target['text']} {line}"
     out = []
     for paragraph in paragraphs:
-        head = _clean(paragraph["text"])
+        head = " ".join(paragraph["text"].split())
         if _is_deleted(head) and not paragraph["items"]:
             continue
-        items = [{"item": i["item"], "text": _clean(i["text"])} for i in paragraph["items"]]
+        items = [{"item": i["item"], "text": " ".join(i["text"].split())} for i in paragraph["items"]]
         items = [i for i in items if not _is_deleted(i["text"])]
         if paragraph["items"] and items:
             out += [{"paragraph": paragraph["paragraph"], "item": i["item"], "text": i["text"], "head": head} for i in items]
@@ -196,46 +420,13 @@ def split_provisions(content: str) -> List[dict]:
     return out
 
 
-def _is_deleted(text: str) -> bool:
-    return bool(re.match(r"^삭제(?![가-힣])", text.strip())) or not text.strip()
-
-
-def _sanction(text: str) -> Optional[Tuple[str, int]]:
-    """형량·과태료 글과 그 시작 위치. 읽지 못하면 None."""
-    start = _SANCTION_START.search(text)
-    if not start:
-        return None
-    end = _SANCTION_END.search(text, start.start())
-    found = text[start.start():end.start() if end else len(text)].strip(" ,.")
-    return (found, start.start()) if any(kind in found for kind in _SANCTION_KINDS) else None
-
-
-def kst_today() -> str:
-    from scripts.core.relations import doc
-    return doc.now_iso()[:10]
-
-
-def strip_parentheses(text: str) -> str:
-    """P1: 괄호 안 글을 뺀다(중첩 포함). 괄호 속 "준용"은 호출한 쪽이 먼저 따로 본다."""
-    previous = None
-    while previous != text:
-        previous, text = text, _PAREN.sub(" ", text)
-    return " ".join(text.split())
-
-
-def before_last_violation(text: str) -> str:
-    """P2: 글에 "위반"이 있으면 마지막 "위반" 앞만(뒤는 위반의 내용·부수 조문이다)."""
-    index = text.rfind("위반")
-    return text if index < 0 else text[:index]
-
-
 def _split_effective_lines(content: str, today: str) -> Tuple[str, List[dict], bool, Optional[str]]:
     """P4: `[시행일: 날짜] 조문` 줄을 본문에서 떼고 (본문, 아직 시행 전인 줄이 가리키는 곳들, 읽지 못함 여부, 그중 가장 이른 시행일)."""
     kept, pending, unreadable, earliest = [], [], False, None
-    heading = _HEADING_NUMBER.match(content.lstrip())
+    heading = _HEADING_NUMBER.match(str(content or "").lstrip())
     article = f"{int(heading.group(1))}" + (f".{int(heading.group(2))}" if heading.group(2) else "") if heading else None
     for line in str(content or "").splitlines():
-        match = _EFFECTIVE_LINE.match(line)
+        match = _EFFECTIVE_LINE.match(" ".join(_ANGLE.sub(" ", line).split()))
         if not match:
             kept.append(line)
             continue
@@ -267,60 +458,68 @@ def parse_penalties(content: str, today: Optional[str] = None, known: Optional[s
     return parse_penalties_dated(content, today, known)[0]
 
 
-def parse_penalties_dated(content: str, today: Optional[str] = None, known: Optional[set] = None) -> Tuple[List[dict], Optional[str]]:
-    """벌칙·과태료 조문 본문 → 간선(`from`·`to`·`sanction`). 조문 키(`to.key`)는 호출한 쪽이 붙인다(`to.article` 만 둔다).
+def _unparsed(origin: dict, text: str, reason: str) -> dict:
+    return {"type": "unparsed", "from": origin, "text": text[:200], "reason": reason}
 
-    `today`(YYYY-MM-DD, 기본 오늘 KST)는 `[시행일: …]` 줄이 아직 시행 전인지 가리는 기준이다.
-    규칙: P1 괄호 속 글은 대상 판정에서 뺀다(괄호 속 "준용"은 unparsed). P2 "위반"이 있으면 마지막 "위반" 앞의 조문만 대상.
-    P3 호가 없고 형량이 없는 절차 항(부과·징수·이의·법원 통보·공소 제기)은 결과에 없다. P4 시행 전 `[시행일]` 줄이 가리키는 곳은 간선이 없다."""
+
+def parse_penalties_dated(content: str, today: Optional[str] = None, known: Optional[set] = None) -> Tuple[List[dict], Optional[str]]:
+    """벌칙·과태료 조문 본문 → (간선, 시행 전이라 뺀 항·호의 가장 이른 시행일). 조문 키(`to.key`)는 호출한 쪽이 붙인다.
+
+    항·호마다 글 전체가 M1~M3 에 맞으면 `형벌`/`과태료` 간선(`relation`·`to`·`sanction`[·`condition`])을 만들고 아니면 `unparsed` 하나.
+    T3: 호가 있는 항의 머리글(형량 앞)에 조문 번호가 있으면 그 항의 모든 호를 unparsed. 절차 항·삭제 항은 결과에 없다.
+    `today`(YYYY-MM-DD, 기본 오늘 KST)는 `[시행일: …]` 줄이 아직 시행 전인지 가리는 기준이다."""
     today = today or kst_today()
     body, pending, unreadable, earliest = _split_effective_lines(content, today)
     if unreadable:
-        return [{"type": "unparsed", "from": {"article": None, "paragraph": None, "item": None},
-                 "text": "시행일 줄이 가리키는 곳을 읽지 못함"}], earliest
+        return [_unparsed({"article": None, "paragraph": None, "item": None}, "", "시행일 줄이 가리키는 곳을 읽지 못함")], earliest
     edges: List[dict] = []
     for provision in split_provisions(body):
         origin = {"article": None, "paragraph": provision["paragraph"], "item": provision["item"]}
         if pending and _covered(origin, pending):
             continue
         text = provision["text"]
-        sanction = _sanction(provision["head"] if provision["item"] is not None else text)
-        if not sanction:
-            if provision["item"] is None and _PROCEDURE.search(text):
-                continue
-            edges.append({"type": "unparsed", "from": origin, "text": text[:200]})
-            continue
-        found, start = sanction
-        kind = "형벌" if any(word in found for word in _PUNISH) else "과태료"
-        target_text = text if provision["item"] is not None else text[:start]
-        if any("준용" in inner for inner in _PAREN.findall(target_text)) or _UNSAFE.search(strip_parentheses(target_text)):
-            edges.append({"type": "unparsed", "from": origin, "text": text[:200]})
-            continue
+        is_item = provision["item"] is not None
         try:
-            refs = parse_targets(before_last_violation(strip_parentheses(target_text)), known)
-        except Unreadable:
-            edges.append({"type": "unparsed", "from": origin, "text": text[:200]})
+            sanction = find_sanction(provision["head"] if is_item else text)
+        except Unreadable as exc:
+            edges.append(_unparsed(origin, text, str(exc)))
             continue
-        if not refs:   # 명령 위반·"~한 자"처럼 조문을 가리키지 않는 호
-            edges.append({"type": kind, "from": origin, "to": None, "target_text": target_text[:200].strip(), "sanction": found})
-            continue
-        seen = set()
-        for ref in refs:
-            ident = (ref["article"], ref["paragraph"], ref["item"], ref["part"])
-            if ident in seen:
+        if sanction is None:
+            if not is_item and _PROCEDURE.search(text):
                 continue
-            seen.add(ident)
-            edges.append({"type": kind, "from": origin, "to": {"key": None, **ref}, "sanction": found})
+            edges.append(_unparsed(origin, text, "형량을 읽지 못함"))
+            continue
+        found, start, kind = sanction
+        if is_item:
+            if _ARTICLE_MENTION.search(provision["head"][:start]):
+                edges.append(_unparsed(origin, text, "머리글에 조문 번호가 있다"))
+                continue
+            sentence = text
+        else:
+            sentence = text[:start]
+        try:
+            read = read_sentence(sentence, known)
+        except Unreadable as exc:
+            edges.append(_unparsed(origin, text, str(exc)))
+            continue
+        for relation, ref in read:
+            edge = {"type": kind, "relation": relation, "from": origin,
+                    "to": {"key": None, **{k: ref[k] for k in ("article", "paragraph", "item", "part")}}, "sanction": found}
+            if ref.get("condition"):
+                edge["condition"] = ref["condition"]
+            edges.append(edge)
     return edges, earliest
 
 
-# ------------------------------------------------------------------ 시행령 과태료 별표 표
-_AMOUNT = re.compile(r"^\d[\d,]*$")
-_GROUP_HEAD = re.compile(r"^[가-하]\s*\.\s")
+# ------------------------------------------------------------------ 시행령 과태료 별표 표 (B1~B8)
+_MARKER = re.compile(r"^\s*(?:[가-힣](?:의\d+)?\s*\.|\d+\s*\))\s*")
+_GROUP_HEAD = re.compile(r"^[가-힣](?:의\d+)?\s*\.\s")
 _SUB_HEAD = re.compile(r"^\d+\s*\)\s")
 _ORDINAL = re.compile(r"(\d)\s*차")
-_LAW_REF = re.compile(r"(?<![가-힣])법\s*((?:제\s*\d+\s*조(?:\s*의\s*\d+)?(?:\s*제\s*\d+\s*[항호](?:\s*의\s*\d+)?)*\s*(?:[ㆍ·,]|및|또는)?\s*)+)")
-_UNIT = re.compile(r"단위\s*[:：]\s*([^)）\s]+)")
+_UNIT_PAREN = re.compile(r"\(\s*(?:단위\s*[:：]\s*)?(만원|천원|억원|원)\s*\)|단위\s*[:：]\s*(만원|천원|억원|원)")
+_PLAIN_NUMBER = re.compile(r"^\d[\d,]*$")
+_INLINE_AMOUNT = re.compile(rf"^{_AMOUNT}$")
+_OWN_ARTICLE = re.compile(r"제\s*\d+\s*(?:조|항|호)")
 
 
 def _grid(cells: List[dict]) -> Dict[tuple, dict]:
@@ -337,108 +536,185 @@ def _text(cell: Optional[dict]) -> str:
     return " ".join(str((cell or {}).get("text") or "").split())
 
 
-def parse_fine_schedule(blocks: List[dict]) -> Dict[str, object]:
-    """과태료 부과기준 별표의 `document_blocks` → {"rows": [...], "tables": 읽은 표 수, "skipped_tables": 못 읽은 표 수}.
-
-    행(`row`)마다 위반행위·근거 법조문(basis)·대상 조문(targets)·차수별 금액. 금액 칸이 숫자가 아니면 그 행은 `amounts: None`
-    (호출한 쪽이 unparsed 로 남긴다). 표를 읽지 못하면 행을 만들지 않는다."""
-    rows: List[dict] = []
-    tables = skipped = 0
-    header: Optional[dict] = None
-    for block in blocks or []:
-        if block.get("kind") != "table" or not block.get("cells"):
-            continue
-        grid = _grid(block["cells"])
-        found = _find_header(block["cells"], grid)
-        if found:
-            header = found
-        elif header is None:
-            skipped += 1
-            continue
-        tables += 1
-        rows += _table_rows(grid, header, first=found["last_row"] + 1 if found else 0)
-    return {"rows": rows, "tables": tables, "skipped_tables": skipped}
+def _unit_of(text: str) -> Optional[str]:
+    match = _UNIT_PAREN.search(text or "")
+    return (match.group(1) or match.group(2)) if match else None
 
 
-def _find_header(cells: List[dict], grid: Dict[tuple, dict]) -> Optional[dict]:
-    violation = next((c for c in cells if "위반행위" in _text(c) and "횟수" not in _text(c)), None)
-    basis = next((c for c in cells if "근거" in _text(c)), None)
+def inline_won(text: str) -> Optional[int]:
+    """"100만원"·"1천만원"·"1억5천만원" → 원 단위 정수. 칸 안에 단위가 든 글이 아니면 None."""
+    text = " ".join((text or "").split())
+    if not _INLINE_AMOUNT.match(text):
+        return None
+    scale = {"억": 100000000, "천": 1000, "백": 100, "만": 10000}
+    total = section = 0
+    current: Optional[int] = None
+    for match in re.finditer(r"(\d[\d,]*)|(억|천|백|만)", text.replace("원", "")):
+        if match.group(1):
+            current = int(match.group(1).replace(",", ""))
+        elif match.group(2) in ("천", "백"):
+            section += (current or 1) * scale[match.group(2)]
+            current = None
+        else:
+            total += (section + (current or 0)) * scale[match.group(2)]
+            section, current = 0, None
+    return total + section + (current or 0)
+
+
+def _parse_amounts(raw: List[str], unit: Optional[str]) -> Tuple[Optional[List[str]], Optional[str]]:
+    """1·2·3차 칸이 모두 숫자와 단위로 읽힐 때만 (amounts, unit). 아니면 (None, None)."""
+    if len(raw) != 3 or not all(raw):
+        return None, None
+    if all(_PLAIN_NUMBER.match(a) for a in raw) and unit:
+        return [a.replace(",", "") for a in raw], unit
+    won = [inline_won(a) for a in raw]
+    if all(w is not None for w in won):
+        return [str(w) for w in won], "원"
+    return None, None
+
+
+def _find_header(cells: List[dict], before_text: str) -> Optional[dict]:
+    violation = next((c for c in cells if "위반행위" in _text(c) and "횟수" not in _text(c) and c["row"] <= 2), None)
+    basis = next((c for c in cells if "근거" in _text(c) and c["row"] <= 2), None)
     if not violation or not basis:
         return None
-    amounts: Dict[int, int] = {}
-    unit = "만원"
     last = max(violation["row"] + int(violation.get("row_span") or 1), basis["row"] + int(basis.get("row_span") or 1)) - 1
+    ordinals: Dict[int, int] = {}
+    detail = amount_col = unit = None
     for cell in cells:
         if cell["row"] > last + 1:
             continue
         text = _text(cell)
         ordinal = _ORDINAL.search(text)
-        if ordinal and cell["row"] <= last + 1 and "위반행위" not in text:
-            amounts.setdefault(int(ordinal.group(1)), cell["column"])
+        if ordinal and "위반행위" not in text:
+            ordinals.setdefault(int(ordinal.group(1)), cell["column"])
             last = max(last, cell["row"] + int(cell.get("row_span") or 1) - 1)
-        match = _UNIT.search(text)
-        if match:
-            unit = match.group(1)
-    if sorted(amounts) != [1, 2, 3]:
+        elif "세부" in text:
+            detail = cell["column"]
+        elif "금액" in text or text.startswith("과태료"):
+            amount_col = cell["column"]
+        unit = unit or _unit_of(text)
+    unit = unit or _unit_of(before_text)
+    if sorted(ordinals) == [1, 2, 3]:
+        return {"violation": violation["column"], "basis": basis["column"], "detail": detail,
+                "amounts": [ordinals[1], ordinals[2], ordinals[3]], "single": None, "unit": unit, "last_row": last}
+    if amount_col is not None:
+        return {"violation": violation["column"], "basis": basis["column"], "detail": detail, "amounts": [],
+                "single": amount_col, "unit": unit, "last_row": last}
+    return None
+
+
+def _split_packed(violation_raw: str, basis_raw: str, amount_raw: str) -> Optional[List[tuple]]:
+    """한 칸에 여러 행이 뭉친 표(B6): 위반행위·근거·금액의 묶음 수가 모두 같을 때만 [(위반행위, 근거, 금액)] 로 나눈다."""
+    lines = [line.strip() for line in violation_raw.splitlines() if line.strip()]
+    heads = [line for line in lines if _GROUP_HEAD.match(line)]
+    if len(heads) < 2 or len(heads) != len(lines):
         return None
-    return {"violation": violation["column"], "basis": basis["column"], "amounts": amounts, "unit": unit, "last_row": last}
+    bases = re.findall(r"법\s*제[^법]*?(?=\s*법\s*제|$)", " ".join(basis_raw.split()))
+    amounts = re.findall(_AMOUNT, " ".join(amount_raw.split()))
+    if not (len(heads) == len(bases) == len(amounts)):
+        return None
+    return list(zip(heads, [b.strip() for b in bases], amounts))
 
 
-def _table_rows(grid: Dict[tuple, dict], header: dict, first: int) -> List[dict]:
-    last_row = max(row for row, _ in grid)
-    lines = []
-    for row in range(first, last_row + 1):
-        cell = grid.get((row, header["violation"]))
-        if cell is None or cell["row"] != row:
-            continue   # 윗 행에서 이어진 칸
-        amounts = [_text(grid.get((row, header["amounts"][n]))) for n in (1, 2, 3)]
-        lines.append({"row": row, "violation": _text(cell), "basis": _text(grid.get((row, header["basis"]))), "amounts": amounts})
+def parse_fine_schedule(blocks: List[dict]) -> Dict[str, object]:
+    """과태료 부과기준 별표의 `document_blocks` → {"rows": [...], "unread": [...], "tables": 읽은 표 수, "skipped_tables": 못 읽은 표 수}.
+
+    행(`rows`)마다 위반행위·근거 법조문(`basis`)·대상(`refs` = [(relation, 표기)] 또는 None)·금액(`amount_text` 는 칸 글 그대로,
+    `amounts` 는 1·2·3차가 모두 숫자와 단위로 읽힐 때만)을 담는다. 못 읽은 표·표 밖으로 나온 행은 `unread` 에 이유와 함께 남는다."""
+    rows: List[dict] = []
+    unread: List[dict] = []
+    tables = skipped = 0
+    table_no = -1
+    before_text = ""
+    for block in blocks or []:
+        if block.get("kind") != "table" or not block.get("cells"):
+            text = " ".join(str(block.get("text") or "").split())
+            if table_no >= 0 and re.match(r"^(?:[가-힣](?:의\d+)?\s*\.|\d+\s*\))\s", text):
+                unread.append({"reason": "표 밖으로 나온 행", "text": text[:200]})
+            elif "단위" in text:
+                before_text = text
+            continue
+        table_no += 1
+        cells = block["cells"]
+        header = _find_header(cells, before_text)
+        before_text = ""
+        if not header:
+            skipped += 1
+            unread.append({"reason": "머리글 없는 표", "text": _text(min(cells, key=lambda c: (c["row"], c["column"])))[:200]})
+            continue
+        tables += 1
+        rows += _table_rows(_grid(cells), header, table_no, unread)
+    return {"rows": rows, "unread": unread, "tables": tables, "skipped_tables": skipped}
+
+
+def _table_rows(grid: Dict[tuple, dict], header: dict, table_no: int, unread: List[dict]) -> List[dict]:
     out: List[dict] = []
+    last_row = max(row for row, _ in grid)
     group: Optional[dict] = None
-    for position, line in enumerate(lines):
-        if _GROUP_HEAD.match(line["violation"]):
-            group = line
-            following = [x for x in lines[position + 1:position + 1 + 20]]
-            subs = []
-            for nxt in following:
-                if _GROUP_HEAD.match(nxt["violation"]):
-                    break
-                if _SUB_HEAD.match(nxt["violation"]):
-                    subs.append(nxt)
-            has_amounts = any(a for a in line["amounts"])
-            if has_amounts or not subs:
-                out.append(_row(line, line["violation"], line["basis"], header))
-        elif _SUB_HEAD.match(line["violation"]) and group:
-            out.append(_row(line, f"{group['violation']} {line['violation']}", group["basis"], header, group["violation"]))
-        elif line["violation"] or any(line["amounts"]):
-            out.append(_row(line, line["violation"], line["basis"], header))
+    for r in range(header["last_row"] + 1, last_row + 1):
+        vcell = grid.get((r, header["violation"]))
+        if vcell is None:
+            continue
+        vtext = _text(vcell)
+        bcell = grid.get((r, header["basis"]))
+        btext = _text(bcell)
+        dtext = _text(grid.get((r, header["detail"]))) if header["detail"] is not None else ""
+        if header["single"] is not None:
+            raw_amounts = [_text(grid.get((r, header["single"])))]
+        else:
+            raw_amounts = [_text(grid.get((r, c))) for c in header["amounts"]]
+        if vcell["row"] == r and not _SUB_HEAD.match(vtext):
+            group = {"text": vtext, "basis": btext}
+        if not any(raw_amounts):
+            continue
+        if re.match(r"^(?:[가-힣](?:의\d+)?\s*\.\s*)?삭제(?![가-힣])", vtext):
+            continue
+        rowid = table_no * 1000 + r
+        if "\n" in str(vcell.get("text") or "") and header["single"] is not None:
+            packed = _split_packed(str(vcell.get("text") or ""), str((bcell or {}).get("text") or ""),
+                                   str(grid.get((r, header["single"]), {}).get("text") or ""))
+            if packed is None:
+                unread.append({"reason": "한 칸에 여러 행이 뭉쳐 있어 나눌 수 없음", "text": vtext[:200]})
+                continue
+            for sub, (head, basis_text, amount) in enumerate(packed):
+                out.append(_build_row(rowid, head, head, None, basis_text, [amount], header["unit"], "", sub))
+            continue
+        if _SUB_HEAD.match(vtext) and group:
+            out.append(_build_row(rowid, f"{group['text']} {vtext}", vtext, group["text"], btext or group["basis"],
+                                  raw_amounts, header["unit"], dtext, None))
+        else:
+            out.append(_build_row(rowid, vtext, vtext, None, btext, raw_amounts, header["unit"], dtext, None))
     return out
 
 
-def _row(line: dict, violation: str, basis_text: str, header: dict, target_source: Optional[str] = None) -> dict:
-    amounts = line["amounts"]
-    readable = all(_AMOUNT.match(a) for a in amounts)
-    basis = None
-    if basis_text:
+def _build_row(rowid: int, display: str, sentence: str, fallback: Optional[str], basis_text: str, raw_amounts: List[str],
+               unit: Optional[str], detail: str, sub: Optional[int]) -> dict:
+    """B2: 하위 행은 자기 글에 조문이 있으면 그것을, 없을 때만 묶음 글을 읽는다. B3: 대상은 `read_sentence`(M1~M3)로만 읽는다."""
+    refs, reason = None, "대상을 읽지 못했다"
+    candidates = [sentence] + ([fallback] if fallback else [])
+    for position, text in enumerate(candidates):
+        free = _MARKER.sub("", text, count=1)
+        if position < len(candidates) - 1 and not _OWN_ARTICLE.search(free):
+            continue
         try:
-            refs = parse_targets(basis_text)
-        except Unreadable:
-            refs = []
-        basis = refs[0] if len(refs) == 1 else None
-    targets: List[dict] = []
-    unreadable_target = False
-    # P1·P2: 괄호 속 글을 빼고 마지막 "위반" 앞의 법 조문만 대상으로 한다. 대상은 그룹 머리글에서만 읽는다(하위 행 글의 "위반"이 앞 조문을 자르지 않게).
-    scope = before_last_violation(strip_parentheses(target_source if target_source is not None else violation))
-    law_refs = _LAW_REF.findall(scope)
-    if re.search(r"(?<![가-힣])영\s*제|시행령|규칙", scope):
-        unreadable_target = True   # 법이 아닌 하위 법령을 가리키는 행은 법률 조문에 잇지 않는다
-    for chunk in law_refs:
+            refs, reason = read_sentence(free, allow_law=True), None
+        except Unreadable as exc:
+            refs, reason = None, str(exc)
+        break
+    basis, basis_reason = None, None
+    if not basis_text:
+        basis_reason = "근거 법조문이 비어 있다"
+    else:
         try:
-            targets += parse_targets(chunk)
-        except Unreadable:
-            unreadable_target = True
-    unique = {(t["article"], t["paragraph"], t["item"], t["part"]): t for t in targets}
-    return {"row": line["row"], "violation": violation, "basis_text": basis_text, "basis": basis,
-            "targets": [] if unreadable_target else list(unique.values()),
-            "amounts": [a.replace(",", "") for a in amounts] if readable else None, "raw_amounts": amounts,
-            "unit": header["unit"]}
+            parsed = parse_targets(basis_text, allow_law=True)
+            if len(parsed) == 1:
+                basis = {k: parsed[0][k] for k in ("article", "paragraph", "item")}
+            else:
+                basis_reason = "근거 법조문이 둘 이상이다"
+        except Unreadable as exc:
+            basis_reason = f"근거 법조문을 읽지 못함({exc})"
+    amounts, amount_unit = _parse_amounts(raw_amounts, unit)
+    return {"row": rowid, "sub": sub, "violation": " ".join(f"{display} {detail}".split()), "basis_text": basis_text,
+            "basis": basis, "basis_reason": basis_reason, "refs": refs, "reason": reason, "amount_text": raw_amounts,
+            "amounts": amounts, "unit": amount_unit}

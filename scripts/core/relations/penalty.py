@@ -22,7 +22,7 @@ KIND = "penalty"
 ARTICLE_PROJECTION = {"doc_id": 1, "article_number": 1, "article_title": 1, "content": 1, "content_hash": 1,
                       "metadata.law_id": 1}
 ANNEX_PROJECTION = {**ARTICLE_PROJECTION, "metadata.document_blocks": 1, "title": 1}
-CSV_COLUMNS = ["법령", "종류", "벌칙·과태료 조문", "대상 조문", "대상 항·호", "형량·금액", "원문 일부", "비고"]
+CSV_COLUMNS = ["법령", "종류", "벌칙·과태료 조문", "대상 조문", "대상 항·호", "형량·금액", "원문 일부", "비고"]   # 비고: relation·조건·unparsed 이유
 
 
 @dataclass
@@ -95,10 +95,8 @@ def article_edges(law_id: str, row: dict, known: set, today: Optional[str] = Non
         origin = {**edge["from"], "article": number}
         if edge["type"] == "unparsed":
             edges.append({**edge, "from": origin})
-        elif edge["to"] is None:
-            edges.append({**edge, "from": origin})
         elif edge["to"]["article"] not in known:
-            edges.append({"type": "unparsed", "from": origin,
+            edges.append({"type": "unparsed", "from": origin, "reason": "대상 조가 현행 법령에 없음",
                           "text": f"대상 제{edge['to']['article']}조가 현행 법령에 없음: {edge.get('sanction') or ''}"[:200]})
         else:
             edges.append({**edge, "from": origin, "to": _ref(law_id, edge["to"])})
@@ -106,32 +104,42 @@ def article_edges(law_id: str, row: dict, known: set, today: Optional[str] = Non
 
 
 def annex_edges(law_id: str, decree_id: str, row: dict, known: set) -> tuple:
-    """시행령 과태료 별표 한 개 → (간선, 읽은 표 수, 못 읽은 표 수). 읽은 행이 하나도 없으면 별표 전체를 unparsed 하나로 남긴다(S2)."""
+    """시행령 과태료 별표 한 개 → (간선, 읽은 표 수, 못 읽은 표 수, 별표 전체를 못 읽었는지).
+
+    읽은 행이 하나도 없으면 별표 전체를 unparsed 하나로 남긴다(S2). 못 읽은 표·표 밖의 행·대상이나 근거를 못 읽은 행도 각각 unparsed(S4 포함)."""
     annex_key = keys.article_key(decree_id, str(row["article_number"]))
     result = penalty_text.parse_fine_schedule((row.get("metadata") or {}).get("document_blocks") or [])
-    edges = []
-    if not result["rows"]:
-        return [{"type": "unparsed", "from": {"key": annex_key, "row": None}, "text": "과태료 별표에서 읽은 행이 없음"}], \
-            result["tables"], result["skipped_tables"]
+    edges: List[dict] = []
+    for item in result["unread"]:
+        edges.append({"type": "unparsed", "from": {"key": annex_key, "row": None}, "text": item["text"], "reason": item["reason"]})
     for line in result["rows"]:
         origin = {"key": annex_key, "row": line["row"]}
-        basis = line["basis"]
-        if line["amounts"] is None or not basis or basis["article"] not in known:
-            reason = "금액 칸이 숫자가 아님" if line["amounts"] is None else "근거 법조문을 읽지 못함"
-            edges.append({"type": "unparsed", "from": origin, "text": f"{reason}: {line['violation']}"[:200]})
+        if line["sub"] is not None:
+            origin["sub"] = line["sub"]
+        if line["refs"] is None or line["basis"] is None:
+            reason = line["reason"] if line["refs"] is None else line["basis_reason"]
+            edges.append({"type": "unparsed", "from": origin, "reason": reason, "text": f"{reason}: {line['violation']}"[:200]})
             continue
-        base = {"type": "과태료기준", "from": origin,
-                "basis": {k: basis[k] for k in ("article", "paragraph", "item")},
-                "violation": line["violation"], "amounts": line["amounts"], "unit": line["unit"]}
-        found = [t for t in line["targets"] if t["article"] in known]
-        for lost in (t for t in line["targets"] if t["article"] not in known):   # S4: 조용히 버리지 않는다
-            edges.append({"type": "unparsed", "from": origin,
-                          "text": f"대상 제{lost['article']}조가 현행 법령에 없음: {line['violation']}"[:200]})
-        if found:
-            edges += [{**base, "to": _ref(law_id, t)} for t in found]
-        elif not line["targets"]:
-            edges.append({**base, "to": None})
-    return edges, result["tables"], result["skipped_tables"]
+        if line["basis"]["article"] not in known:
+            edges.append({"type": "unparsed", "from": origin, "reason": "근거 조가 현행 법령에 없음",
+                          "text": f"근거 제{line['basis']['article']}조가 현행 법령에 없음: {line['violation']}"[:200]})
+            continue
+        base = {"type": "과태료기준", "from": origin, "basis": line["basis"], "violation": line["violation"],
+                "amount_text": line["amount_text"], "amounts": line["amounts"], "unit": line["unit"]}
+        for relation, ref in line["refs"]:
+            if ref["article"] not in known:   # S4: 조용히 버리지 않는다
+                edges.append({"type": "unparsed", "from": origin, "reason": "대상 조가 현행 법령에 없음",
+                              "text": f"대상 제{ref['article']}조가 현행 법령에 없음: {line['violation']}"[:200]})
+                continue
+            edge = {**base, "relation": relation, "to": _ref(law_id, ref)}
+            if ref.get("condition"):
+                edge["condition"] = ref["condition"]
+            edges.append(edge)
+    whole = not result["rows"]
+    if whole:
+        edges.append({"type": "unparsed", "from": {"key": annex_key, "row": None}, "text": "과태료 별표에서 읽은 행이 없음",
+                      "reason": "읽은 행이 없음"})
+    return edges, result["tables"], result["skipped_tables"], whole
 
 
 def build_penalty_doc(owner: Owner, articles: List[dict], annexes: List[dict], decree: Optional[Owner], known: set,
@@ -153,8 +161,8 @@ def build_penalty_doc(owner: Owner, articles: List[dict], annexes: List[dict], d
     if decree:
         depends_on[decree.key] = decree.mst
         for row in annexes:
-            more, read, unread = annex_edges(owner.law_id, decree.law_id, row, known)
-            unread_annexes += sum(1 for e in more if e["type"] == "unparsed" and (e.get("from") or {}).get("row") is None)
+            more, read, unread, whole = annex_edges(owner.law_id, decree.law_id, row, known)
+            unread_annexes += 1 if whole else 0
             edges += more
             tables += read
             skipped += unread
@@ -307,15 +315,18 @@ def csv_rows(document: dict) -> List[List[str]]:
     for edge in sorted(document["edges"], key=_csv_order):
         origin = edge.get("from") or {}
         if edge["type"] == "과태료기준":
-            source = f"{origin.get('key')} 행{origin.get('row')}(근거 {_clause(edge.get('basis'))})"
-            sanction = "/".join(edge["amounts"]) + edge["unit"]
+            row = f"{origin.get('row')}" + (f"-{origin['sub']}" if origin.get("sub") is not None else "")
+            source = f"{origin.get('key')} 행{row}(근거 {_clause(edge.get('basis'))})"
+            sanction = ("/".join(edge["amounts"]) + edge["unit"]) if edge.get("amounts") else " / ".join(edge.get("amount_text") or [])
             text = edge["violation"]
         else:
             source = _clause(origin) if origin.get("key") is None else f"{origin.get('key')} 행{origin.get('row')}"
             sanction = edge.get("sanction", "")
-            text = edge.get("target_text") or edge.get("text") or ""
+            text = edge.get("text") or ""
         to = edge.get("to")
-        note = "unparsed" if edge["type"] == "unparsed" else ("대상 조문 없음" if to is None else "")
+        notes = [edge["reason"]] if edge["type"] == "unparsed" else [{"violation": "위반한 조", "basis": "에 따른 의무·명령 불이행"}.get(edge.get("relation"), "")]
+        if edge.get("condition"):
+            notes.append(f"조건: {edge['condition']}")
         rows.append([name, edge["type"], source, _article(to), _clause(to, with_article=False), sanction,
-                     text[:200], note])
+                     text[:200], " / ".join(n for n in notes if n)])
     return rows

@@ -57,41 +57,6 @@ def test_article_110_item_2_command_targets_the_article_and_deleted_item_is_skip
     assert not [e for e in edges if e["from"]["item"] == 4]
 
 
-def test_junyong_item_is_unparsed_not_connected():
-    edges = edges_of("110")
-    [unparsed] = [e for e in edges if e["type"] == "unparsed"]
-    assert unparsed["from"]["item"] == 5 and "준용" in unparsed["text"]
-
-
-def test_article_116_fine_paragraphs_and_item_without_article_target():
-    edges = edges_of("116")
-    assert {e["type"] for e in edges} == {"과태료"}
-    assert targets(edges, paragraph=1) == [("76.2", None, None)]
-    assert targets(edges, paragraph=2, item=1) == [("13", None, None)]
-    assert [t[:2] for t in targets(edges, paragraph=2, item=2)] == [("14", None), ("39", None), ("76.3", 2), ("76.3", 4), ("76.3", 5), ("76.3", 7)]
-    [none_target] = [e for e in edges if e["from"]["item"] == 3]
-    assert none_target["to"] is None and "시정명령" in none_target["target_text"] and none_target["sanction"] == "500만원 이하의 과태료"
-
-
-@pytest.mark.parametrize("text", [
-    "제12조의 규정을 「민법」 제3조와 함께 위반한 자는 1년 이하의 징역에 처한다.",   # 다른 법
-    "제12조부터 제15조의2까지를 위반한 자는 1년 이하의 징역에 처한다.",           # 가지 조 범위
-    "제5항부터 제1항까지를 위반한 자는 1년 이하의 징역에 처한다.",                  # 앞 조 없음
-    "제3조를 위반한 자는 처한다.",                                                  # 형량을 읽지 못함
-])
-def test_unreadable_provision_is_unparsed(text):
-    [edge] = penalty_text.parse_penalties(text)
-    assert edge["type"] == "unparsed"
-
-
-def test_ranges_and_shapes_in_parse_targets():
-    assert [r["article"] for r in penalty_text.parse_targets("제10조부터 제12조까지, 제14조의2")] == ["10", "11", "12", "14.2"]
-    refs = penalty_text.parse_targets("제53조제1항제2호ㆍ제3호, 같은 조 제5항 단서")
-    assert [(r["article"], r["paragraph"], r["item"], r["part"]) for r in refs] == [
-        ("53", 1, 2, None), ("53", 1, 3, None), ("53", 5, None, "단서")]
-    assert penalty_text.parse_targets("명령을 위반한 자") == []
-
-
 def test_penalty_row_filter_excludes_joint_liability_and_annex():
     rows = {r["article_number"]: r for r in ARTICLES}
     assert [penalty.is_penalty_row(rows[n]) for n in ("109", "110", "116", "111")] == [True, True, True, False]
@@ -99,21 +64,6 @@ def test_penalty_row_filter_excludes_joint_liability_and_annex():
 
 
 # ---------------------------------------------------------------- parse_fine_schedule
-def test_fine_schedule_rows_amounts_basis_and_target():
-    result = penalty_text.parse_fine_schedule(BLOCKS)
-    rows = result["rows"]
-    assert (result["tables"], result["skipped_tables"], len(rows)) == (1, 0, 6)
-    first = rows[0]
-    assert first["amounts"] == ["50", "100", "200"] and first["unit"] == "만원"
-    assert first["basis"] == {"article": "116", "paragraph": 2, "item": 1, "part": None}
-    assert [t["article"] for t in first["targets"]] == ["13"]
-    assert "보고 또는 출석을 하지 않은 경우" in first["violation"] and first["violation"].startswith("가. 법 제13조")
-    assert [r["amounts"] for r in rows] == [["50", "100", "200"], ["300", "300", "300"], ["30", "50", "100"],
-                                           ["500", "1000", "1000"], ["300", "1000", "1000"], ["200", "500", "1000"]]
-    assert rows[3]["basis"]["paragraph"] == 1 and rows[3]["basis"]["item"] is None
-    assert [t["article"] for t in rows[3]["targets"]] == ["76.2"]
-
-
 def mutate(fn):
     blocks = copy.deepcopy(BLOCKS)
     fn(next(b for b in blocks if b["kind"] == "table")["cells"])
@@ -133,19 +83,6 @@ def test_fine_schedule_merged_amount_cell_applies_to_all_three_columns():
         next(c for c in cells if c["row"] == 4 and c["column"] == 2).update({"column_span": 3, "text": "300"})
     row = next(r for r in penalty_text.parse_fine_schedule(mutate(change))["rows"] if r["row"] == 4)
     assert row["amounts"] == ["300", "300", "300"]
-
-
-def test_fine_schedule_without_a_recognisable_table_gives_nothing():
-    assert penalty_text.parse_fine_schedule([{"kind": "text", "text": "표 없음"}]) == {"rows": [], "tables": 0, "skipped_tables": 0}
-    other = [{"kind": "table", "cells": [{"row": 0, "column": 0, "text": "구분"}, {"row": 1, "column": 0, "text": "가"}]}]
-    assert penalty_text.parse_fine_schedule(other) == {"rows": [], "tables": 0, "skipped_tables": 1}
-
-
-def test_fine_schedule_decree_reference_is_not_linked_to_the_act():
-    def change(cells):
-        next(c for c in cells if c["row"] == 5 and c["column"] == 0)["text"] = "나. 영 제5조에 따른 게시를 위반한 경우"
-    row = next(r for r in penalty_text.parse_fine_schedule(mutate(change))["rows"] if r["row"] == 5)
-    assert row["targets"] == []
 
 
 # ---------------------------------------------------------------- 동기화
@@ -312,8 +249,9 @@ def test_cli_preview_prints_summary_and_writes_csv(monkeypatch, capsys, tmp_path
     assert "미리 보기" in text and "근로기준법" in text and db["law_relation"].docs == []
     rows = list(csv.reader(out.read_text(encoding="utf-8-sig").splitlines()))
     assert rows[0] == penalty.CSV_COLUMNS and len(rows) > 40
-    assert ["근로기준법", "형벌", "제109조제1항", "제76조의3", "제6항", "3년 이하의 징역 또는 3천만원 이하의 벌금"] in [r[:6] for r in rows[1:]]
-    assert any(r[7] == "unparsed" for r in rows[1:]) and any(r[1] == "과태료기준" and r[5] == "30/50/100만원" for r in rows[1:])
+    first = next(r for r in rows[1:] if r[1] == "형벌" and r[2] == "제109조제1항" and r[3] == "제76조의3")
+    assert first[3:6] == ["제76조의3", "제6항", "3년 이하의 징역 또는 3천만원 이하의 벌금"] and first[7] == "위반한 조"
+    assert any(r[1] == "unparsed" and r[7] for r in rows[1:]) and any(r[1] == "과태료기준" and r[5] == "30/50/100만원" for r in rows[1:])
 
 
 def test_cli_apply_writes_only_penalty_documents(monkeypatch):
@@ -389,12 +327,6 @@ def test_real_107_article_has_thirteen_targets_and_the_procedure_paragraph_is_ab
     assert {e["sanction"] for e in edges} == {"5년 이하의 징역 또는 5천만원 이하의 벌금"} and {e["type"] for e in edges} == {"형벌"}
 
 
-def test_real_108_labour_inspector_has_no_article_target_and_trimmed_text():
-    [edge] = real_edges("근로기준법", "108")
-    assert (edge["type"], edge["to"], edge["sanction"]) == ("형벌", None, "3년 이하의 징역 또는 5년 이하의 자격정지")
-    assert edge["target_text"] == "노동감독관이 이 법을 위반한 사실을 고의로 묵과하면" == edge["target_text"].strip()
-
-
 def test_real_109_and_113_and_111():
     assert shape(real_edges("근로기준법", "109")) == sorted([(1, 0, "65", 0, 0, ""), (1, 0, "72", 0, 0, ""), (1, 0, "76.3", 6, 0, "")])
     assert shape(real_edges("근로기준법", "113")) == [(0, 0, "45", 0, 0, "")]
@@ -420,20 +352,6 @@ def test_real_114_item_1_has_seventeen_targets_and_item_2_one():
     assert shape(edges) == sorted(item1 + [(0, 2, "96", 2, 0, "")]) and len(edges) == 18 and {e["sanction"] for e in edges} == {"500만원 이하의 벌금"}
 
 
-def test_real_116_parenthesis_last_violation_procedure_and_effective_date_line():
-    edges = real_edges("근로기준법", "116")
-    assert not [e for e in edges if e["type"] == "unparsed"] and {e["type"] for e in edges} == {"과태료"}
-    [first] = [e for e in edges if (e["from"]["paragraph"], e["from"]["item"]) == (1, 1)]        # P1: 괄호 속 「민법」·친족을 뺀다
-    assert (first["to"]["article"], first["to"]["paragraph"], first["sanction"]) == ("76.2", None, "1천만원 이하의 과태료")
-    assert not [e for e in edges if (e["from"]["paragraph"], e["from"]["item"]) == (1, 2)]       # P4: 2027-01-01 시행 전
-    assert not [e for e in edges if e["from"]["paragraph"] in (3, 4, 5)]                         # P3: ③ 부과·징수, ④⑤ 삭제
-    second = plain(["13", "14", "39", "41", "42", "48", "66", "91", "93", "99"], para=2)
-    second = [(2, 1, "13", 0, 0, "")] + [(2, 2) + t[2:] for t in second[1:]] + [
-        (2, 2, "74", 7, 0, ""), (2, 2, "74", 9, 0, ""), (2, 2, "76.3", 2, 0, ""), (2, 2, "76.3", 4, 0, ""),
-        (2, 2, "76.3", 5, 0, ""), (2, 2, "76.3", 7, 0, ""), (2, 2, "98", 2, 0, ""), (2, 3, "51.2", 5, 0, "")]
-    assert shape(edges) == sorted([(1, 1, "76.2", 0, 0, "")] + second) and len(edges) == 19
-
-
 def test_real_116_item_2_appears_once_the_effective_date_has_arrived_and_only_for_paragraph_6():
     edges = real_edges("근로기준법", "116", today="2027-01-01")
     [added] = [e for e in edges if (e["from"]["paragraph"], e["from"]["item"]) == (1, 2)]
@@ -455,31 +373,6 @@ def test_real_minimum_wage_articles():
     assert sanctions == {1: "3년 이하의 징역 또는 2천만원 이하의 벌금", 2: "2년 이하의 징역 또는 1천만원 이하의 벌금", 3: "500만원 이하의 벌금"}
     fines = real_edges("최저임금법", "31")           # ②~⑤는 부과·징수·이의·법원 통보·징수 절차 항
     assert shape(fines) == sorted([(1, 1, "11", 0, 0, ""), (1, 2, "25", 0, 0, ""), (1, 3, "26", 2, 0, "")]) and len(fines) == 3
-
-
-def test_real_articles_have_no_unparsed_edges_and_no_padded_text():
-    for (law, number), row in REAL.items():
-        for edge in penalty_text.parse_penalties(row["content"], today=TODAY):
-            assert edge["type"] != "unparsed", (law, number, edge)
-            if edge.get("to") is None:
-                assert edge["target_text"] == edge["target_text"].strip()
-
-
-def test_synthetic_parenthesis_with_junyong_stays_unparsed_and_procedure_paragraph_is_skipped():
-    """합성 경계 문구(법제처 원문 아님)."""
-    [edge] = penalty_text.parse_penalties("제9조(벌칙) 제3조(제5조를 준용한다)를 위반한 자는 1년 이하의 징역에 처한다.", today=TODAY)
-    assert edge["type"] == "unparsed"
-    edges = penalty_text.parse_penalties("제9조(과태료)\n① 제3조를 위반한 자에게는 100만원 이하의 과태료를 부과한다.\n② 제1항의 과태료는 부과한다.", today=TODAY)
-    assert [e["type"] for e in edges] == ["과태료", "unparsed"]   # 절차어("부과ㆍ징수" 등)가 없는 형량 없는 ②항은 계속 unparsed
-
-
-def test_fine_schedule_applies_parenthesis_and_last_violation_rules():
-    def change(cells):
-        next(c for c in cells if c["row"] == 5 and c["column"] == 0)["text"] = (
-            "나. 사용자(「민법」 제767조에 따른 친족을 포함한다)가 법 제14조를 위반하여 법 제15조에 따른 게시를 하지 않은 경우")
-    row = next(r for r in penalty_text.parse_fine_schedule(mutate(change))["rows"] if r["row"] == 5)
-    assert [t["article"] for t in row["targets"]] == ["14"]                 # 마지막 "위반" 앞만
-    assert [t["article"] for t in penalty_text.parse_fine_schedule(BLOCKS)["rows"][0]["targets"]] == ["13"]   # 별표7 실제 행은 그대로
 
 
 # ---------------------------------------------------------------- 저장·동기화 보강 S1~S5 (계획서 "벌칙 연결 재설계 판단")

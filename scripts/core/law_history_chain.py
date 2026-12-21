@@ -11,7 +11,7 @@ from collections import defaultdict
 
 CHAIN_FIELDS = ("version", "current_version", "previous_version_id")
 STORED_PROJECTION = {"doc_id": 1, "chunk_id": 1, "article_number": 1, "metadata.law_id": 1, "metadata.effective": 1,
-                     "metadata.history": 1, "metadata.superseded_by": 1, **{f"metadata.{k}": 1 for k in CHAIN_FIELDS}}
+                     "metadata.history": 1, "metadata.effective_to": 1, **{f"metadata.{k}": 1 for k in CHAIN_FIELDS}}
 
 
 def _meta(row: dict) -> dict:
@@ -89,14 +89,22 @@ def check(rows: list[dict], new_ids=frozenset()) -> list[str]:
     for doc in {r.get("doc_id") for r in rows} - stored_docs:
         if any(effective[s] < effective[doc] for s in stored_docs) and any(effective[s] > effective[doc] for s in stored_docs):
             out.append(f"I5 저장된 판본 사이에 끼우는 새 판본: {doc}")
-    # I7: 새 시행본 바로 앞이 저장된 연혁 시행본 P 이면 P 의 다음 판본(superseded_by)이 그 새 시행본이어야 한다.
-    # 마지막 연혁 판본과 현행 사이에 끼는 경우도 잡는다(I5 는 연혁 행끼리만 본다). 행을 고치는 기능은 없다 — 차단만 한다.
-    docs = sorted({r.get("doc_id") for r in rows}, key=lambda d: (effective[d], str(d)))
-    for before, doc in zip(docs, docs[1:]):
-        if doc in stored_docs or before not in stored_docs:
-            continue
-        for found in sorted({str(_meta(r).get("superseded_by")) for r in rows if r.get("doc_id") == before} - {str(doc)}):
-            out.append(f"I7 저장된 판본 {before} 다음에 새 판본 {doc}가 끼어듦 — {before}의 종료일·다음 판본({found})을 고쳐야 한다")
+    # I7: 이번에 실제로 넣을 시행본 D 가 저장된 연혁 시행본 P 의 적용 기간 안(P.effective < D.effective <= P.effective_to)에 끼면 위반이다.
+    # 마지막 연혁과 현행·겹친 판본 사이에 끼는 경우도 잡는다(I5 는 연혁 행끼리만 본다). P 의 effective_to 가 비어 있으면 끝 없는 기간이다.
+    # 순서·이웃·superseded_by 는 보지 않는다. 날짜는 모두 YYYY-MM-DD 글(Version.effective·effective_to_of)이라 글 비교로 충분하다.
+    ends = {}
+    for r in rows:
+        if r.get("doc_id") in stored_docs:
+            ends.setdefault(r.get("doc_id"), set()).add(str(_meta(r).get("effective_to") or ""))
+    for doc in sorted(set(effective) - stored_docs):
+        for before in sorted(stored_docs, key=lambda d: (effective[d], str(d))):
+            if not effective[before] < effective[doc]:
+                continue
+            for end in sorted(ends[before]):
+                if not end or effective[doc] <= end:
+                    out.append(f"I7 저장된 판본 {before}({effective[before]}~{end or '끝 없음'}) 기간 안에 새 판본 {doc}({effective[doc]})가 끼어듦 — "
+                               f"{before}의 종료일·다음 판본을 고쳐야 한다")
+                    break
     return out
 
 

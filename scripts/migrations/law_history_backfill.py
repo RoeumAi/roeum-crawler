@@ -244,7 +244,9 @@ def plan_chain_step(plan: dict, law: dict, collection, out=print) -> None:
         problems += [f"I6 {r['doc_id']} {r['article_number']}: 미리 보기 사슬 {chain.chain_of(planned[str(r['_id'])])} ≠ "
                      f"다시 계산 {chain.chain_of(r)}" for r in new
                      if str(r["_id"]) in planned and chain.chain_of(planned[str(r["_id"])]) != chain.chain_of(r)]
-        problems += chain.check(chain.link(stored + [r for r in candidates if str(r["_id"]) not in stored_ids]), new_ids)
+        # I5·I7 의 "새 판본" 은 이번에 실제로 넣을 행(new_rows)뿐이다. 이미 DB 에 있는 판본(매일 수집이 넣은 겹침 등)은 아니다.
+        put_ids = {r["_id"] for item in plan["versions"] if not item["overlap"] for r in item["new_rows"]}
+        problems += chain.check(chain.link(stored + [r for r in candidates if str(r["_id"]) not in stored_ids]), put_ids)
         if problems:
             plan["failed"].append(f"사슬 검사 위반 {len(problems)}: " + " / ".join(problems[:3]))
             out(f"  ⚠ {law['name']} 사슬 검사 위반 {len(problems)}: {' / '.join(problems[:3])}")

@@ -1011,3 +1011,20 @@ def test_p3_effective_or_condition_on_an_unreviewed_row_without_a_decision_is_re
     assert rv.decide(units, listed, rows)[0] is None
     stale_case = rv.export_rows(units, listed)
     assert rv.decide(units, listed, stale_case)[1] == []              # 적지 않으면 그대로 통과
+
+
+# ---------------------------------------------------------------- 리뷰 12차
+def test_q1_deleting_a_stale_entry_rewrites_the_source_once_and_then_is_unchanged():
+    db = make_db()
+    base = copy.deepcopy(pr.load().laws)
+    with_stale = copy.deepcopy(base)
+    with_stale["001872"]["units"].append({"unit": "article:999:1", "label": "옛 줄", "hash": "sha256:" + "2" * 64})
+    old, new = pr.Reviewed(with_stale), pr.Reviewed(base)
+    penalty.run_penalty_sync(db, apply=True, reviewed=old)
+    stored = db["law_relation"].docs[0]
+    assert stored["source"]["reviewed_hash"] == old.signature("001872")
+    again = penalty.run_penalty_sync(db, apply=True, reviewed=new)                       # 연결은 같고 목록만 달라졌다
+    assert again.counts["updated"] == 1 and again.counts["unchanged"] == 0
+    assert db["law_relation"].docs[0]["source"]["reviewed_hash"] == new.signature("001872")
+    third = penalty.run_penalty_sync(db, apply=True, reviewed=new)
+    assert third.counts["unchanged"] == 1 and third.counts["updated"] == 0

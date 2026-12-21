@@ -37,6 +37,16 @@ def same_version(existing: Optional[dict], new_doc: dict) -> bool:
             and (source.get("depends_on") or {}) == (new_doc["source"].get("depends_on") or {}))
 
 
+def _same_penalty_source(existing: dict, new_doc: dict) -> bool:
+    """벌칙 문서(source 에 reviewed_hash 가 있는 것)만: 검수 목록·원문·조문 목록 해시가 다르면 간선이 같아도 새 source 를 저장한다.
+    다른 관계 문서에는 이 키가 없어 영향이 없다."""
+    new_source = new_doc.get("source") or {}
+    if "reviewed_hash" not in new_source:
+        return True
+    old_source = existing.get("source") or {}
+    return all(old_source.get(k) == new_source.get(k) for k in ("hash", "articles_hash", "reviewed_hash"))
+
+
 def edge_count(document: Optional[dict]) -> int:
     return int(((document or {}).get("counts") or {}).get("edges") or 0)
 
@@ -89,7 +99,7 @@ def decide_write(existing: Optional[dict], new_doc: dict, *, hold_removals: bool
     - 빠진 간선이 없거나, `hold_removals` 가 꺼진 수동 실행(사람이 확인하고 돌린다)이면 "write"."""
     if not existing:
         return Decision("write")
-    if same_version(existing, new_doc) and existing.get("edges_hash") == new_doc["edges_hash"]:
+    if same_version(existing, new_doc) and existing.get("edges_hash") == new_doc["edges_hash"] and _same_penalty_source(existing, new_doc):
         return Decision("unchanged")
     if force:
         return Decision("write")

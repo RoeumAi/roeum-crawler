@@ -864,3 +864,105 @@ def test_m3_one_unmatched_target_among_several_is_enough():
     assert pt.unmatched_effective_lines(ok) == []
     assert [e["type"] for e in pt.parse_penalties(mixed, TODAY, known)] == ["unparsed"]
     assert all("제1조제3항" in text for text in pt.article_units(mixed).values())
+
+
+# ---------------------------------------------------------------- 리뷰 10차 N1~N6
+def merged_table(rows, header=("위반행위", "근거 법조문", "세부내용", "1차 위반(만원)", "2차 위반", "3차 위반")):
+    cells = [{"row": 0, "column": c, "text": t} for c, t in enumerate(header)]
+    for r, columns in enumerate(rows, start=1):
+        for c, value in enumerate(columns):
+            span = 1
+            if isinstance(value, tuple):
+                value, span = value
+            if value is not None:
+                cells.append({"row": r, "column": c, "text": value, "row_span": span})
+    return [{"kind": "table", "cells": cells}]
+
+
+def row_hashes(blocks):
+    units = penalty.review_units("L", [], [{"article_number": "별표1", "metadata": {"document_blocks": blocks}}], {"3", "14", "17", "175"})
+    return {u["row"]: u["hash"] for u in units if u.get("row") is not None and u["row"] < 100000}
+
+
+def test_n1_cells_merged_from_above_are_part_of_every_row_it_covers():
+    def blocks(amount):
+        return merged_table([["가. 법 제3조를 위반한 경우", "법 제175조제5항제1호", "1) 갑", (amount, 2), ("200", 2), ("300", 2)],
+                             [None, None, "2) 을", None, None, None]])
+    one, two = row_hashes(blocks("100")), row_hashes(blocks("150"))
+    assert one[1] != two[1] and one[2] != two[2]                                  # 둘째 행 해시도 합쳐진 금액 칸 때문에 바뀐다
+    def vio(text):
+        return merged_table([[("1) " + text, 2), ("법 제175조제5항제1호", 2), "가) 갑", "100", "200", "300"], [None, None, "나) 을", "100", "200", "300"]])
+    a, b = row_hashes(vio("법 제14조를 위반한 경우")), row_hashes(vio("법 제17조를 위반한 경우"))
+    assert a[1] != b[1] and a[2] != b[2]
+
+
+def test_n1_merged_cells_in_the_six_laws_have_the_same_value_as_the_inherited_group_text_and_basis():
+    law, articles, annexes, known = six(SAN)
+    rows = {u["row"]: u["text"] for u in penalty.review_units(law["law_id"], articles, annexes, known) if u.get("row") is not None and u["row"] < 100000}
+    assert pr.load().check(law["law_id"], "annex:별표35:row:6", rows[6]) is not None
+
+
+def test_n2_only_future_lines_pointing_at_this_article_are_checked():
+    content = "제107조(벌칙)\n① 제5조를 위반한 자는 3년 이하의 징역에 처한다.\n[시행일: 2020. 1. 1.] 제36조제2항, 제107조제1항"
+    assert [e["type"] for e in pt.parse_penalties(content, TODAY, {"5", "36", "107"})] == ["형벌"]
+    future_missing = content.replace("2020. 1. 1.", "2027. 1. 1.").replace("제107조제1항", "제107조제3항")
+    assert [e["type"] for e in pt.parse_penalties(future_missing, TODAY, {"5", "36", "107"})] == ["unparsed"]
+    past_missing = content.replace("제107조제1항", "제107조제3항")
+    assert [e["type"] for e in pt.parse_penalties(past_missing, TODAY, {"5", "36", "107"})] == ["형벌"]            # 이미 시행된 줄은 버린다
+
+
+def test_n3_parenthesis_between_the_article_and_its_paragraph_is_unreadable():
+    with pytest.raises(pt.Unreadable):
+        pt.read_sentence("제7조(제8조에서 준용하는 경우를 포함한다)제2항을 위반한 자", {"7", "8"})
+    edges = pt.parse_penalties("제1조(벌칙) 제7조(제8조에서 준용하는 경우를 포함한다)제2항을 위반한 자는 5년 이하의 징역에 처한다.", TODAY, {"1", "7", "8"})
+    assert [e["type"] for e in edges] == ["unparsed"]
+    assert [x["paragraph"] for _r, x in pt.read_sentence("제55조제1항(제9조에서 준용하는 경우를 포함한다)ㆍ제2항을 위반한 자", {"55"})] == [1, 2]
+
+
+def test_n4_not_so_proviso_makes_a_paragraph_without_items_unparsed():
+    content = "제1조(벌칙) ① 제7조를 위반한 자는 5년 이하의 징역에 처한다. 다만, 과실인 경우에는 그러하지 아니하다."
+    assert [e["type"] for e in pt.parse_penalties(content, TODAY, {"1", "7"})] == ["unparsed"]
+    assert [e["type"] for e in pt.parse_penalties(content.split(" 다만")[0], TODAY, {"1", "7"})] == ["형벌"]
+
+
+def test_n5_csv_preview_includes_a_law_held_because_its_penalty_articles_disappeared():
+    db = make_db()
+    penalty.run_penalty_sync(db, apply=True, reviewed=pr.ACCEPT_ALL)
+    for row in db["law"].docs:
+        if (row.get("metadata") or {}).get("law_id") == "001872" and row.get("article_number") in {"109", "110", "116"}:
+            row["article_title"] = "제" + row["article_number"] + "조(정의)"
+    summary = penalty.run_penalty_sync(db, apply=False, preview=True, reviewed=pr.ACCEPT_ALL)
+    assert summary.failed_targets == [] and summary.held_targets == ["relation:penalty:law:001872"]
+    rows = penalty.csv_rows(summary.previews[0])
+    assert rows[0][0] == "근로기준법" and rows[0][1] == "보류" and "조문이 없어" in rows[0][-1]
+
+
+def test_n6_listed_annex_effective_entry_without_an_effective_text_now_holds_back_dated_rows():
+    law, articles, annexes, known = six("근로기준법")
+    laws = copy.deepcopy(pr.load().laws)
+    entries = laws[law["law_id"]]["units"]
+    dated = next(e for e in entries if e["unit"].startswith("annex:별표7:row:"))
+    dated["effective"] = "2030-01-01"
+    entries.append({"unit": "annex:별표7:effective", "label": "별표7 시행일 글", "hash": "sha256:" + "1" * 64})
+    reviewed = pr.Reviewed(laws)
+    found = penalty.unreviewed_units(law["law_id"], articles, annexes, known, reviewed)
+    assert [n["id"] for n in found] == [dated["unit"]]                                   # 시행일이 적힌 줄이 검수 전으로 본다
+    edges = penalty.annex_edges(law["law_id"], "D", annexes[0], known, "2031-01-01", reviewed)[0]
+    row = int(dated["unit"].rsplit(":", 1)[1])
+    assert all(e["type"] == "unparsed" for e in edges if e["from"].get("row") == row)
+    units = penalty.review_units(law["law_id"], articles, annexes, known)
+    rows = rv.export_rows(units, entries)
+    assert any(r["상태"] == rv.STALE and r["단위"] == "annex:별표7:effective" for r in rows)
+    assert next(r for r in rows if r["단위"] == dated["unit"])["상태"] == rv.UNREVIEWED
+    file = rv.export_rows(units, entries)
+    for r in file:
+        if r["단위"] == dated["unit"] or r["상태"] == rv.STALE:
+            r["결정"] = rv.ACCEPT if r["상태"] != rv.STALE else rv.DELETE
+    kept, errors = rv.decide(units, entries, file)
+    assert errors == [] and not any(e["unit"] == "annex:별표7:effective" for e in kept)
+    only_row = rv.export_rows(units, entries)
+    for r in only_row:
+        if r["단위"] == dated["unit"]:
+            r["결정"] = rv.ACCEPT
+    refused, errors = rv.decide(units, entries, only_row)
+    assert refused is None and "삭제" in errors[0]

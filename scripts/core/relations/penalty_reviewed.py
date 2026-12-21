@@ -75,6 +75,12 @@ class Reviewed:
                 return entry
         return None
 
+    def effective_entries(self, law_id: str) -> List[str]:
+        """목록에 있는 별표 시행일 글 줄의 단위 이름들(N6)."""
+        if self.accept_all:
+            return []
+        return [e["unit"] for e in (self.laws.get(law_id) or {}).get("units") or [] if str(e.get("unit", "")).endswith(":effective")]
+
     def invalid(self, law_id: str) -> List[str]:
         """그 법 검수 줄 가운데 모양이 틀린 것(손으로 고친 파일 대비, H4)."""
         bad = []

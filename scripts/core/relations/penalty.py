@@ -191,6 +191,15 @@ def annex_edges(law_id: str, decree_id: str, row: dict, known: set, today: Optio
                 edges.append({"type": "unparsed", "from": origin, "reason": "검수 전 글", "text": line["text"][:200]})
                 continue
         tag = {"review": "검수함" if entry is not None else "검수 전"} if preview else {}
+        if entry and not effective_text and (entry.get("effective") or entry.get("condition")) \
+                and penalty_reviewed.annex_effective_unit(annex) in reviewed.effective_entries(law_id):
+            # N6: 목록엔 별표 시행일 글 줄이 있는데 지금 별표엔 없다 — 그 별표의 시행일·조건 줄은 검수 전으로 본다
+            if needed is not None and line["row"] not in flagged:
+                needed.append({"law_id": law_id, "unit": f"{annex} 행{line['row'] % 1000}", "annex": annex, "row": line["row"]})
+            flagged.add(line["row"])
+            if not preview:
+                edges.append({"type": "unparsed", "from": origin, "reason": "검수 전 글", "text": line["text"][:200]})
+                continue
         if entry and entry.get("effective") and entry["effective"] > today:
             edges.append({"type": "unparsed", "from": origin, "reason": "시행 전", "text": f"{entry['effective']} 시행: {line['text']}"[:200], **tag})
             pending = entry["effective"] if pending is None or entry["effective"] < pending else pending
@@ -251,6 +260,8 @@ def unreviewed_units(law_id: str, articles: List[dict], annexes: List[dict], kno
     units = review_units(law_id, articles, annexes, known)
     renew = {u["unit"][: -len(":effective")] for u in units
              if u["unit"].endswith(":effective") and reviewed.check(law_id, u["unit"], u["text"]) is None}      # K3: 시행일 글이 검수 전인 별표
+    current = {u["unit"] for u in units}
+    renew |= {name[: -len(":effective")] for name in reviewed.effective_entries(law_id) if name not in current}   # N6: 목록엔 시행일 글 줄이 있는데 지금 별표엔 없다
     for unit in units:
         entry = reviewed.check(law_id, unit["unit"], unit["text"])
         held_back = (entry is not None and bool(entry.get("effective") or entry.get("condition"))
@@ -402,6 +413,9 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
             if not articles and not force and hold_reason is None:   # S3: 저장된 문서가 있는데 벌칙·과태료 조문이 없어졌다 — 비우지 않고 알린다
                 logger.warning("벌칙·과태료 조문이 없어 저장 보류: %s", target)
                 summary.held_targets.append(target)
+                if preview:   # N5: 미리 보기(CSV)는 조문이 사라져 보류된 법도 한 줄 싣는다
+                    summary.previews.append({"owner": owner.doc_owner(), "edges": [], "counts": {"edges": 0, "unresolved": 0}, "stub": True,
+                                             "hold_reason": "벌칙·과태료 조문이 없어 저장 보류", "unreviewed": pending_review})
                 continue
             depends_on = {decree.key: decree.mst, **{keys.article_key(decree.law_id, str(r["article_number"])): annex_hash(r)
                                                       for r in annexes}} if decree else {}

@@ -20,10 +20,14 @@ def identity(entry: dict) -> Tuple[str, str]:
 def effective_renewals(units: List[dict], stored: Dict[Tuple[str, str], dict]) -> set:
     """K3: 시행일 글이 저장된 목록에 없는(새 글) 별표들의 행 신원 접두("annex:<별표>")."""
     out = set()
+    names = {unit["unit"] for unit in units}
     for unit in units:
         name = unit["unit"]
         if name.startswith("annex:") and name.endswith(":effective") and identity(unit) not in stored:
             out.add(name[: -len(":effective")])
+    for key in stored:      # N6: 목록엔 시행일 글 줄이 있는데 지금 별표엔 시행일 글이 없다
+        if key[0].startswith("annex:") and key[0].endswith(":effective") and key[0] not in names:
+            out.add(key[0][: -len(":effective")])
     return out
 
 
@@ -102,6 +106,12 @@ def decide(units: List[dict], listed: List[dict], rows: List[dict]) -> Tuple[Opt
         return None, errors
     # K3: 별표 시행일 글을 새 글로 검수하면 그 별표에서 시행일·조건이 적힌 모든 줄이 같은 파일에서 '검수'로 다시 정해져야 한다
     renewed = {k[0][: -len(":effective")] for k in accepts if k not in stored and k[0].startswith("annex:") and k[0].endswith(":effective")}
+    names_now = {u["unit"] for u in units}
+    for key in stored:      # N6: 지금 별표에 시행일 글이 없는데 목록에 그 줄이 남아 있으면 같은 흐름으로 다룬다
+        if key[0].startswith("annex:") and key[0].endswith(":effective") and key[0] not in names_now:
+            renewed.add(key[0][: -len(":effective")])
+            if key not in deletes:
+                errors.append(f"{key[0]}: 지금 별표에 시행일 글이 없으니 옛 줄을 '삭제'로 정해야 합니다")
     for entry in listed:
         key = identity(entry)
         if key[0] not in renewed or not (entry.get("effective") or entry.get("condition")) or key in deletes:

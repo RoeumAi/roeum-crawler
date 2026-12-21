@@ -205,6 +205,8 @@ def _build_refs(toks: List[tuple], known: Optional[set], prior: Optional[List[di
             state["cond_start"] = len(refs)
         elif state["article"] is None:
             raise Unreadable("조 없이 항·호·부분이 나온다")
+        elif kind == "para" and index >= 2 and toks[index - 1][0] == "cond" and toks[index - 2][0] == "art":
+            raise Unreadable("조 표기 바로 뒤 괄호 조건 다음에 항이 이어진다")   # N3: 제7조(…)제2항
         elif kind == "para":
             state["entries"].append({"paragraph": value, "item": None, "part": None})
         elif kind in ("item", "part") and not state["entries"] and state["emitted"] and any(t[0] == "cond" for t in toks[:index]) \
@@ -600,11 +602,25 @@ def _body_without_effective(content: str) -> str:
     return "\n".join(kept)
 
 
-def unmatched_effective_lines(content: str) -> List[str]:
-    """M3: 대상(`제N조제M항…`)을 읽었는데 그 조의 항·호 어디에도 맞지 않는 대상이 하나라도 있는 시행일 줄들."""
+def unmatched_effective_lines(content: str, today: Optional[str] = None) -> List[str]:
+    """M3·N2: **이 조를 가리키는** 대상(`제N조제M항…`) 가운데 그 조의 항·호 어디에도 맞지 않는 것이 하나라도 있는 시행일 줄들.
+    `today` 를 주면 그날 뒤에 시행되는 줄만 본다(이미 시행된 줄은 버린다). 단위 글(해시)에는 `today` 없이 쓴다."""
+    heading = _HEADING_NUMBER.match(str(content or "").lstrip())
+    article = (f"{int(heading.group(1))}" + (f".{int(heading.group(2))}" if heading.group(2) else "")) if heading else None
     origins = [{"paragraph": p["paragraph"], "item": p["item"]} for p in split_provisions(_body_without_effective(content))]
-    return [text for text, refs in effective_lines(content)
-            if refs and not all(any(_covering(o, [ref]) for o in origins) for ref in refs)]
+    out = []
+    for text, refs in effective_lines(content):
+        if not refs:
+            continue
+        if today is not None:
+            match = _EFFECTIVE_LINE.match(text)
+            date = _DATE.match(match.group(1)) if match else None
+            if date and f"{int(date.group(1)):04d}-{int(date.group(2)):02d}-{int(date.group(3)):02d}" <= today:
+                continue
+        mine = [r for r in refs if article is None or r["article"] == article]
+        if mine and not all(any(_covering(o, [ref]) for o in origins) for ref in mine):
+            out.append(text)
+    return out
 
 
 def article_units(content: str) -> Dict[int, str]:
@@ -669,7 +685,7 @@ def parse_penalties_dated(content: str, today: Optional[str] = None, known: Opti
     body, pending, unreadable, earliest = _split_effective_lines(content, today)
     if unreadable:
         return [_unparsed({"article": None, "paragraph": None, "item": None}, "", "시행일 줄이 가리키는 곳을 읽지 못함")], earliest
-    if unmatched_effective_lines(content):   # M3: 대상이 조의 항·호 어디에도 맞지 않으면 조 전체를 읽지 않는다
+    if unmatched_effective_lines(content, today):   # M3: 대상이 조의 항·호 어디에도 맞지 않으면 조 전체를 읽지 않는다
         return [_unparsed({"article": None, "paragraph": None, "item": None}, "", "시행일 줄의 대상이 조의 항·호에 맞지 않음")], earliest
     edges: List[dict] = []
     for provision in split_provisions(body):
@@ -711,6 +727,9 @@ def parse_penalties_dated(content: str, today: Optional[str] = None, known: Opti
         else:
             if _after_sanction(text, start) and (_ARTICLE_MENTION.search(_after_sanction(text, start)) or _SANCTION.search(_after_sanction(text, start))):
                 edges.append(_unparsed(origin, text, "형량 뒤에 조문 번호나 다른 형량이 있다"))
+                continue
+            if "그러하지 아니하다" in _after_sanction(text, start):   # N4: 호가 없는 항도 "그러하지 아니하다" 단서가 있으면 읽지 않는다(K5와 같은 규칙)
+                edges.append(_unparsed(origin, text, "형량 뒤에 '그러하지 아니하다' 단서가 있다"))
                 continue
             sentence = text[:start]
         try:
@@ -1004,7 +1023,7 @@ def _table_rows(grid: Dict[tuple, dict], header: dict, table_no: int, known: Opt
         r = rec["r"]
         rowid = table_no * 1000 + r
         kinds["all"].append(r)
-        own_cells = {id(c): c for (rr, _cc), c in grid.items() if rr == r and c["row"] == r}.values()
+        own_cells = {id(c): c for (rr, _cc), c in grid.items() if rr == r}.values()      # N1: 그 행을 덮는 모든 칸(위에서 세로로 합쳐 내려온 칸 포함)
         unit_text = " | ".join([rec["group"]["text"] if rec["group"] else "", rec["group"]["basis"] if rec["group"] else "",
                                 *(_text(c) for c in sorted(own_cells, key=lambda c: c["column"]))])     # H7·H8: 행의 모든 칸 + 물려받은 묶음 글·근거
         if not rec["deleted"]:

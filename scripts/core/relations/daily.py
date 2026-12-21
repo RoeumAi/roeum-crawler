@@ -16,6 +16,22 @@ from scripts.core.config import RELATION_SYNC
 logger = logging.getLogger(__name__)
 
 
+def _with_penalty(result: dict, database) -> dict:
+    """벌칙 단계. 실패해도 위임·체계도 결과와 일일 실행은 그대로이고, 요약 줄에 실패로만 드러난다."""
+    try:
+        from scripts.core.relations.penalty import run_penalty_sync
+        found = run_penalty_sync(database, apply=True, scope=RELATION_SYNC.scope).as_dict()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("벌칙 단계 실패: %s", type(exc).__name__)
+        found = {"updated": {}, "held": 0, "failed": 1, "failed_targets": ["relation:penalty"]}
+    return {**result, "updated": {**(result.get("updated") or {}), **(found.get("updated") or {})},
+            "held": int(result.get("held") or 0) + int(found.get("held") or 0),
+            "failed": int(result.get("failed") or 0) + int(found.get("failed") or 0),
+            "failed_targets": [*(result.get("failed_targets") or []), *(found.get("failed_targets") or [])],
+            "held_targets": [*(result.get("held_targets") or []), *(found.get("held_targets") or [])],
+            "penalty": found}
+
+
 def run(out_path: str = "") -> dict:
     if not RELATION_SYNC.enabled:
         return {}
@@ -31,6 +47,8 @@ def run(out_path: str = "") -> dict:
                            resume=True, hold_removals=True,
                            deadline=time.monotonic() + RELATION_SYNC.time_budget_seconds)
         result = summary.as_dict()
+        if RELATION_SYNC.penalty:
+            result = _with_penalty(result, get_mongo_db())
     except Exception as exc:  # noqa: BLE001 - 단계 전체 실패도 일일 실행을 막지 않는다
         logger.warning("관계 동기화 단계 실패: %s", type(exc).__name__)
         result = {"failed": 1, "failed_targets": ["relation:run"], "updated": {}, "held": 0, "skipped": {}}

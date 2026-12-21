@@ -5,9 +5,10 @@ import io
 import json
 import random
 import sys
+from collections import Counter
 
 from scripts.core.relations import doc
-from scripts.core.relations import body_citation
+from scripts.core.relations import body_citation, penalty
 from scripts.core.relations.case_citation import KIND, run_case_sync, stale_case_documents
 from scripts.core.relations.store import RelationStore
 from scripts.core.relations.decision_citation import run_decision_sync, stale_decision_documents
@@ -27,6 +28,8 @@ def cmd_sync(args) -> int:
         return cmd_sync_case_body(args)
     if kinds == ["decision_citation"]:
         return cmd_sync_decisions(args)
+    if kinds == [penalty.KIND]:
+        return cmd_sync_penalty(args)
     bad = [k for k in kinds or [] if k not in KIND_LABELS]
     if bad:
         print(f"이번 판에서 지원하지 않는 종류: {bad} (지원: {', '.join(KIND_LABELS)})", file=sys.stderr)
@@ -78,6 +81,26 @@ def cmd_sync_case_body(args) -> int:
             writer.writerow(body_citation.CSV_COLUMNS)
             for found in summary.previews:
                 writer.writerows(body_citation.csv_rows(found))
+        print(f"  검수 CSV: {args.csv}")
+    return 1 if summary.failed_targets else 0
+
+
+def cmd_sync_penalty(args) -> int:
+    """벌칙·과태료 연결(기본 미리 보기, 외부 호출 없음). `--csv` 로 간선 한 줄씩 검수표를 남긴다."""
+    owner_ids = [o for o in args.owner.split(",") if o] if args.owner else None
+    summary = penalty.run_penalty_sync(_db(), apply=args.apply, scope=args.scope, owner_ids=owner_ids, force=args.force)
+    mode = "저장" if args.apply else "미리 보기(쓰기 없음)"
+    print(f"[{mode}] {summary.as_dict()}")
+    for found in summary.previews:
+        counts = Counter(edge["type"] for edge in found["edges"])
+        print(f"  {found['owner']['name']:<16} 간선 {found['counts']['edges']:>4} {dict(counts)} · "
+              f"unparsed {found['counts']['unresolved']} · 별표 표 {found['counts'].get('annex_tables', 0)}개 읽음")
+    if args.csv:
+        with open(args.csv, "w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(penalty.CSV_COLUMNS)
+            for found in summary.previews:
+                writer.writerows(penalty.csv_rows(found))
         print(f"  검수 CSV: {args.csv}")
     return 1 if summary.failed_targets else 0
 
@@ -165,11 +188,11 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sync = sub.add_parser("sync", help="위임·체계도·판례 인용 계산(기본 미리 보기)")
     sync.add_argument("--apply", action="store_true", help="운영 law_relation 에 쓴다")
-    sync.add_argument("--kind", default="", help="delegation,hierarchy 또는 case_citation·case_body_citation·decision_citation(각각 단독)")
+    sync.add_argument("--kind", default="", help="delegation,hierarchy 또는 case_citation·case_body_citation·decision_citation·penalty(각각 단독)")
     sync.add_argument("--owner", default="", help="법령ID(판례 인용은 판례 doc_id, 쉼표). 비우면 전체")
     sync.add_argument("--collection", default="", help="decision_citation 대상 컬렉션(쉼표). 비우면 4개 모두")
     sync.add_argument("--sample", type=int, default=3, help="판례 인용 미리 보기에 보일 문서 수")
-    sync.add_argument("--csv", default="", help="case_body_citation 미리 보기 간선을 CSV 로 저장할 경로")
+    sync.add_argument("--csv", default="", help="case_body_citation·penalty 미리 보기 간선을 CSV 로 저장할 경로")
     sync.add_argument("--scope", choices=("core", "all"), default="core")
     sync.add_argument("--recheck", action="store_true", help="판본이 같아도 다시 계산한다(급감 막이는 유지)")
     sync.add_argument("--force", action="store_true", help="판정·간선 급감 막이를 무시하고 다시 쓴다")

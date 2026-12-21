@@ -1,0 +1,282 @@
+"""벌칙·과태료 관계(설계 5-4 C, 2026-12-21 계획 3-5): `law` 의 벌칙·과태료 조문과 시행령 과태료 부과기준 별표 → `law_relation` 의 `penalty` 문서.
+
+주인은 법률 하나다(`_id = penalty:law:{법령ID}`). **외부 호출 0**, `law` 는 읽기만 한다(`law`·`adrule` 에 한 칸도 쓰지 않는다).
+수동 `manual.py relation:sync --kind penalty`(기본 미리 보기)와 일일 단계(`RelationSyncConfig.penalty`, 기본 꺼짐)가 같은 함수를 쓴다.
+확정하지 못하는 연결은 만들지 않고 `unparsed` 로 남긴다. 파서 판은 `penalty_text.PENALTY_PARSER_VERSION`(공용 `doc.PARSER_VERSION` 과 별개).
+"""
+import hashlib
+import json
+import logging
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+from scripts.core.relations import doc, keys, penalty_text
+from scripts.core.relations.name_resolver import strip_abbreviation
+from scripts.core.relations.store import RelationStore
+from scripts.core.relations.sync import CURRENT_FILTER, Owner, build_resolver, load_owners
+
+logger = logging.getLogger(__name__)
+
+KIND = "penalty"
+ARTICLE_PROJECTION = {"doc_id": 1, "article_number": 1, "article_title": 1, "content": 1, "content_hash": 1,
+                      "metadata.law_id": 1}
+ANNEX_PROJECTION = {**ARTICLE_PROJECTION, "metadata.document_blocks": 1, "title": 1}
+CSV_COLUMNS = ["법령", "종류", "벌칙·과태료 조문", "대상 조문", "대상 항·호", "형량·금액", "원문 일부", "비고"]
+
+
+@dataclass
+class PenaltySummary:
+    counts: Counter = field(default_factory=Counter)
+    previews: List[dict] = field(default_factory=list)       # 쓸(쓴) 문서
+    failed_targets: List[str] = field(default_factory=list)
+    held_targets: List[str] = field(default_factory=list)
+    skipped: Counter = field(default_factory=Counter)
+    bytes: int = 0
+
+    def as_dict(self) -> dict:
+        return {"updated": {KIND: self.counts["updated"]}, "unchanged": self.counts["unchanged"],
+                "held": len(self.held_targets), "failed": len(self.failed_targets), "failed_targets": self.failed_targets,
+                "held_targets": self.held_targets, "skipped": dict(self.skipped), "documents": self.counts["documents"],
+                "edges": self.counts["edges"], "unparsed": self.counts["unparsed"], "bytes": self.bytes}
+
+
+def _title_of(article_title: str) -> str:
+    """"제110조(벌칙)" → "벌칙". 괄호가 없으면 글 그대로."""
+    text = str(article_title or "").strip()
+    start, end = text.rfind("("), text.rfind(")")
+    return text[start + 1:end].strip() if 0 <= start < end else text
+
+
+def is_penalty_row(row: dict) -> bool:
+    number = str(row.get("article_number") or "")
+    return bool(number) and not number.startswith("별") and _title_of(row.get("article_title")) in penalty_text.PENALTY_TITLES
+
+
+def is_fine_annex(row: dict) -> bool:
+    """시행령 별표 중 과태료 부과기준: 제목에 "과태료"와 "부과기준"이 있는 것."""
+    number = str(row.get("article_number") or "")
+    title = f"{row.get('article_title') or ''} {str(row.get('content') or '')[:120]}"
+    return number.startswith("별표") and "과태료" in title and "부과기준" in title
+
+
+def _sha(parts: List[str]) -> str:
+    return "sha256:" + hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def annex_hash(row: dict) -> str:
+    """별표 행의 `content_hash`. 없으면 표·글에서 만든다."""
+    stored = row.get("content_hash")
+    if stored:
+        return str(stored)
+    blocks = (row.get("metadata") or {}).get("document_blocks") or []
+    return _sha([json.dumps(blocks, ensure_ascii=False, sort_keys=True), str(row.get("content") or "")])
+
+
+def source_hash(articles: List[dict]) -> str:
+    """벌칙·과태료 조문 글의 해시(조 번호 순서와 무관)."""
+    return _sha(sorted(f"{r.get('article_number')}:{r.get('content_hash') or r.get('content')}" for r in articles))
+
+
+def _ref(law_id: str, ref: dict) -> dict:
+    return {"key": keys.article_key(law_id, ref["article"]), "article": ref["article"], "paragraph": ref["paragraph"],
+            "item": ref["item"], "part": ref["part"]}
+
+
+def article_edges(law_id: str, row: dict, known: set) -> List[dict]:
+    """벌칙·과태료 조문 한 개 → 간선. 현행 법령에 없는 조를 가리키면 연결을 만들지 않고 unparsed 로 남긴다."""
+    number = str(row["article_number"])
+    edges = []
+    for edge in penalty_text.parse_penalties(str(row.get("content") or "")):
+        origin = {**edge["from"], "article": number}
+        if edge["type"] == "unparsed":
+            edges.append({**edge, "from": origin})
+        elif edge["to"] is None:
+            edges.append({**edge, "from": origin})
+        elif edge["to"]["article"] not in known:
+            edges.append({"type": "unparsed", "from": origin,
+                          "text": f"대상 제{edge['to']['article']}조가 현행 법령에 없음: {edge.get('sanction') or ''}"[:200]})
+        else:
+            edges.append({**edge, "from": origin, "to": _ref(law_id, edge["to"])})
+    return edges
+
+
+def annex_edges(law_id: str, decree_id: str, row: dict, known: set) -> tuple:
+    """시행령 과태료 별표 한 개 → (간선, 읽은 표 수, 못 읽은 표 수)."""
+    annex_key = keys.article_key(decree_id, str(row["article_number"]))
+    result = penalty_text.parse_fine_schedule((row.get("metadata") or {}).get("document_blocks") or [])
+    edges = []
+    for line in result["rows"]:
+        origin = {"key": annex_key, "row": line["row"]}
+        basis = line["basis"]
+        if line["amounts"] is None or not basis or basis["article"] not in known:
+            reason = "금액 칸이 숫자가 아님" if line["amounts"] is None else "근거 법조문을 읽지 못함"
+            edges.append({"type": "unparsed", "from": origin, "text": f"{reason}: {line['violation']}"[:200]})
+            continue
+        base = {"type": "과태료기준", "from": origin,
+                "basis": {k: basis[k] for k in ("article", "paragraph", "item")},
+                "violation": line["violation"], "amounts": line["amounts"], "unit": line["unit"]}
+        targets = [t for t in line["targets"] if t["article"] in known]
+        if targets:
+            edges += [{**base, "to": _ref(law_id, t)} for t in targets]
+        else:
+            edges.append({**base, "to": None})
+    return edges, result["tables"], result["skipped_tables"]
+
+
+def build_penalty_doc(owner: Owner, articles: List[dict], annexes: List[dict], decree: Optional[Owner], known: set,
+                      now: Optional[str] = None) -> Optional[dict]:
+    """법률 하나의 벌칙 문서. 벌칙·과태료 조문이 없으면 None."""
+    if not articles:
+        return None
+    edges: List[dict] = []
+    for row in sorted(articles, key=lambda r: str(r["article_number"])):
+        edges += article_edges(owner.law_id, row, known)
+    tables = skipped = 0
+    depends_on: Dict[str, str] = {}
+    if decree:
+        depends_on[decree.key] = decree.mst
+        for row in annexes:
+            more, read, unread = annex_edges(owner.law_id, decree.law_id, row, known)
+            edges += more
+            tables += read
+            skipped += unread
+            depends_on[keys.article_key(decree.law_id, str(row["article_number"]))] = annex_hash(row)
+    source = {"type": "parsed", "mst": owner.mst, "hash": source_hash(articles), "depends_on": depends_on,
+              "penalty_parser": penalty_text.PENALTY_PARSER_VERSION}
+    unresolved = sum(1 for e in edges if e["type"] == "unparsed")
+    built = doc.build_doc(KIND, owner.doc_owner(), source, edges, unresolved=unresolved, now=now,
+                          parser_version=penalty_text.PENALTY_PARSER_VERSION)
+    built["counts"].update({"annex_tables": tables, "annex_tables_unread": skipped, "annexes": len(annexes) if decree else 0})
+    return built
+
+
+def is_current(existing: Optional[dict], owner: Owner, articles: List[dict], depends_on: Dict[str, str]) -> bool:
+    """판본·시행령·별표 해시·조문 글·파서 판이 모두 같으면 다시 계산하지 않는다."""
+    if not existing:
+        return False
+    source = existing.get("source") or {}
+    return (existing.get("parser_version") == penalty_text.PENALTY_PARSER_VERSION
+            and (existing.get("owner") or {}).get("doc_id") == owner.doc_id
+            and source.get("mst") == owner.mst and source.get("hash") == source_hash(articles)
+            and (source.get("depends_on") or {}) == depends_on)
+
+
+def _decree_of(owner: Owner, resolver, by_id: Dict[str, Owner]) -> Optional[Owner]:
+    return by_id.get(resolver.resolve(f"{strip_abbreviation(owner.name)} 시행령") or "")
+
+
+def _read(database, owner: Owner, decree: Optional[Owner]) -> tuple:
+    rows = list(database["law"].find({**CURRENT_FILTER, "metadata.law_id": owner.law_id}, ARTICLE_PROJECTION))
+    known = {str(r["article_number"]) for r in rows if r.get("article_number") and not str(r["article_number"]).startswith("별")}
+    articles = [r for r in rows if is_penalty_row(r)]
+    annexes = []
+    if decree:
+        found = database["law"].find({**CURRENT_FILTER, "metadata.law_id": decree.law_id,
+                                      "article_number": {"$regex": "^별표"}}, ANNEX_PROJECTION)
+        annexes = sorted((r for r in found if is_fine_annex(r)), key=lambda r: str(r["article_number"]))
+    return articles, annexes, known
+
+
+def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: Optional[List[str]] = None,
+                     force: bool = False) -> PenaltySummary:
+    """법률마다 벌칙 문서를 계산해 쓴다(`apply=False` 면 쓰지 않는다). 실패는 그 법령만 건너뛰고 옛 문서를 유지한다.
+
+    삭제 확인 보류(`hold_removals`)는 쓰지 않는다 — 외부 응답이 흔들릴 일이 없고, `edge_ident` 가 항을 구분하지 않는다.
+    간선이 절반 아래로 줄면 보류한다(`--force` 로만 반영)."""
+    summary = PenaltySummary()
+    everyone = load_owners(database, "all")
+    by_id = {o.law_id: o for o in everyone}
+    resolver = build_resolver(everyone)
+    store = RelationStore(database)
+    for owner in (o for o in load_owners(database, scope) if o.level == "법률"):
+        if owner_ids and owner.law_id not in owner_ids:
+            continue
+        target = f"relation:{KIND}:{owner.key}"
+        try:
+            decree = _decree_of(owner, resolver, by_id)
+            articles, annexes, known = _read(database, owner, decree)
+            if not articles:
+                summary.skipped["no_penalty_articles"] += 1
+                continue
+            depends_on = {decree.key: decree.mst, **{keys.article_key(decree.law_id, str(r["article_number"])): annex_hash(r)
+                                                      for r in annexes}} if decree else {}
+            existing = store.get(doc.doc_id(KIND, owner.key))
+            if not force and is_current(existing, owner, articles, depends_on):
+                summary.counts["unchanged"] += 1
+                continue
+            new_doc = build_penalty_doc(owner, articles, annexes, decree, known)
+            decision = store.write(new_doc, existing, apply=apply, force=force, hold_removals=False)
+        except Exception as exc:  # noqa: BLE001 - 그 법령만 건너뛰고 옛 문서를 유지한다
+            logger.warning("벌칙 계산 실패 %s: %s: %s", target, type(exc).__name__, exc)
+            summary.failed_targets.append(target)
+            continue
+        if decision.verdict == "held":
+            logger.warning("간선이 급감해 저장 보류: %s", target)
+            summary.held_targets.append(target)
+            continue
+        if decision.verdict == "unchanged":
+            summary.counts["unchanged"] += 1
+            continue
+        summary.counts["updated"] += 1
+        summary.counts["documents"] += 1
+        summary.counts["edges"] += new_doc["counts"]["edges"]
+        summary.counts["unparsed"] += new_doc["counts"]["unresolved"]
+        summary.bytes += len(json.dumps(new_doc, ensure_ascii=False).encode("utf-8"))
+        summary.previews.append(new_doc)
+    return summary
+
+
+# ------------------------------------------------------------------ 검수용 CSV
+def _article(point: Optional[dict]) -> str:
+    if not point or point.get("article") is None:
+        return ""
+    main, _, branch = str(point["article"]).partition(".")
+    return f"제{main}조" + (f"의{branch}" if branch else "")
+
+
+def _clause(point: Optional[dict], with_article: bool = True) -> str:
+    if not point:
+        return ""
+    parts = [_article(point)] if with_article else []
+    if point.get("paragraph") is not None:
+        parts.append(f"제{point['paragraph']}항")
+    if point.get("item") is not None:
+        item = str(point["item"]).replace(".", "의")
+        parts.append(f"제{item}호")
+    if point.get("part"):
+        parts.append(point["part"])
+    return "".join(parts)
+
+
+def _number(value) -> tuple:
+    main, _, branch = str(value if value is not None else "").partition(".")
+    return (int(main) if main.isdigit() else 0, int(branch) if branch.isdigit() else 0)
+
+
+def _csv_order(edge: dict) -> tuple:
+    origin, to = edge.get("from") or {}, edge.get("to") or {}
+    group = 1 if edge["type"] == "과태료기준" else 0     # 조문 간선이 먼저, 별표 행이 뒤
+    return (group, origin.get("row") or 0, _number(origin.get("article")), origin.get("paragraph") or 0,
+            _number(origin.get("item")), _number(to.get("article")), to.get("paragraph") or 0, str(to.get("part") or ""))
+
+
+def csv_rows(document: dict) -> List[List[str]]:
+    """문서의 간선을 한 줄씩. 리드 검수표(법령 원문 대조)용이다. 형량·금액 칸은 법령 글에서 읽은 그대로다."""
+    name = (document.get("owner") or {}).get("name", "")
+    rows = []
+    for edge in sorted(document["edges"], key=_csv_order):
+        origin = edge.get("from") or {}
+        if edge["type"] == "과태료기준":
+            source = f"{origin.get('key')} 행{origin.get('row')}(근거 {_clause(edge.get('basis'))})"
+            sanction = "/".join(edge["amounts"]) + edge["unit"]
+            text = edge["violation"]
+        else:
+            source = _clause(origin) if origin.get("key") is None else f"{origin.get('key')} 행{origin.get('row')}"
+            sanction = edge.get("sanction", "")
+            text = edge.get("target_text") or edge.get("text") or ""
+        to = edge.get("to")
+        note = "unparsed" if edge["type"] == "unparsed" else ("대상 조문 없음" if to is None else "")
+        rows.append([name, edge["type"], source, _article(to), _clause(to, with_article=False), sanction,
+                     text[:200], note])
+    return rows

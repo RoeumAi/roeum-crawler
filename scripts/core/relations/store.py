@@ -45,7 +45,7 @@ class RelationStore:
             self.collection.replace_one({"_id": doc["_id"]}, {k: v for k, v in existing.items() if k != "removal_watch"})
         return decision
 
-    def stale_owners(self, live_owner_keys: Iterable[str], kinds=("delegation", "hierarchy")) -> List[str]:
+    def stale_owners(self, live_owner_keys: Iterable[str], kinds=("delegation", "hierarchy", "penalty")) -> List[str]:
         """주인(현행 법령)이 없어진 관계 문서 `_id` 목록. 일일 단계는 지우지 않고 `relation:prune` 만 쓴다."""
         live = set(live_owner_keys)
         return [d["_id"] for d in self.collection.find({"kind": {"$in": list(kinds)}}, {"owner.key": 1})

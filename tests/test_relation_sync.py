@@ -668,7 +668,7 @@ def test_init_indexes_preview_vs_apply(monkeypatch, capsys):
 
 def test_cli_sync_rejects_unsupported_kind(monkeypatch):
     monkeypatch.setattr(cli, "_db", lambda: FakeDB())
-    assert cli.main(["sync", "--kind", "penalty"]) == 2
+    assert cli.main(["sync", "--kind", "bogus"]) == 2
 
 
 def test_cli_sync_preview_reports_sizes(patched, monkeypatch, capsys):

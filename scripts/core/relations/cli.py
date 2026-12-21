@@ -5,9 +5,10 @@ import io
 import json
 import random
 import sys
+from collections import Counter
 
 from scripts.core.relations import doc
-from scripts.core.relations import body_citation
+from scripts.core.relations import body_citation, penalty, penalty_review, penalty_reviewed
 from scripts.core.relations.case_citation import KIND, run_case_sync, stale_case_documents
 from scripts.core.relations.store import RelationStore
 from scripts.core.relations.decision_citation import run_decision_sync, stale_decision_documents
@@ -27,6 +28,8 @@ def cmd_sync(args) -> int:
         return cmd_sync_case_body(args)
     if kinds == ["decision_citation"]:
         return cmd_sync_decisions(args)
+    if kinds == [penalty.KIND]:
+        return cmd_sync_penalty(args)
     bad = [k for k in kinds or [] if k not in KIND_LABELS]
     if bad:
         print(f"이번 판에서 지원하지 않는 종류: {bad} (지원: {', '.join(KIND_LABELS)})", file=sys.stderr)
@@ -80,6 +83,94 @@ def cmd_sync_case_body(args) -> int:
                 writer.writerows(body_citation.csv_rows(found))
         print(f"  검수 CSV: {args.csv}")
     return 1 if summary.failed_targets else 0
+
+
+def cmd_sync_penalty(args) -> int:
+    """벌칙·과태료 연결(기본 미리 보기, 외부 호출 없음). `--csv` 로 간선 한 줄씩 검수표를 남긴다."""
+    owner_ids = [o for o in args.owner.split(",") if o] if args.owner else None
+    if args.csv and args.apply:   # 검수 칸·검수 전 줄이 빠진 CSV 가 경고 없이 나오지 않게 둘을 함께 쓰지 못하게 한다
+        print("--csv 는 미리 보기 전용입니다 — --apply 와 함께 쓸 수 없습니다(아무것도 하지 않았습니다)", file=sys.stderr)
+        return 2
+    summary = penalty.run_penalty_sync(_db(), apply=args.apply, scope=args.scope, owner_ids=owner_ids, force=args.force,
+                                       preview=bool(args.csv) and not args.apply)   # CSV 는 검수 전 글도 파서 결과를 보여 주고 '검수' 칸에 표시한다
+    mode = "저장" if args.apply else "미리 보기(쓰기 없음)"
+    print(f"[{mode}] {summary.as_dict()}")
+    for target in summary.failed_targets:
+        print(f"  실패: {target}", file=sys.stderr)
+    for found in summary.previews:
+        counts = Counter(edge["type"] for edge in found["edges"])
+        print(f"  {found['owner']['name']:<16} 간선 {found['counts']['edges']:>4} {dict(counts)} · "
+              f"unparsed {found['counts']['unresolved']} · 별표 표 {found['counts'].get('annex_tables', 0)}개 읽음")
+    if args.csv:
+        with open(args.csv, "w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(penalty.CSV_COLUMNS)
+            for found in summary.previews:
+                writer.writerows(penalty.csv_rows(found))
+        print(f"  검수 CSV: {args.csv}")
+    return 1 if summary.failed_targets else 0
+
+
+def _penalty_units(args):
+    """검수 단위 계산에 필요한 읽기(DB 는 읽기만): (법, 지금 단위들, 목록 줄들, 전체 목록). 못 찾으면 (None, …)."""
+    from scripts.core.relations.sync import build_resolver
+    database = _db()
+    owners = load_owners(database, "all")
+    by_id = {o.law_id: o for o in owners}
+    found = [o for o in owners if o.level == "법률" and o.law_id == args.owner]
+    if not found:
+        print(f"현행 법률 {args.owner!r} 을 찾지 못했습니다 — 법령ID(예: 001766)로 지정하세요", file=sys.stderr)
+        return None, None, None, None
+    owner = found[0]
+    articles, annexes, known, _skipped, incomplete = penalty._read(database, owner, penalty._decree_of(owner, build_resolver(owners), by_id))
+    if incomplete:
+        print("저장이 덜 끝난 행이 있어 검수 단위를 만들 수 없습니다", file=sys.stderr)
+        return None, None, None, None
+    path = args.list or penalty_reviewed.PATH
+    laws = penalty_reviewed.load_raw(path)
+    return owner, penalty.review_units(owner.law_id, articles, annexes, known), (laws.get(owner.law_id) or {}).get("units") or [], laws
+
+
+def cmd_penalty_review_export(args) -> int:
+    """그 법의 검수 단위 전부와 목록에만 남은 옛 줄을 검수 파일(CSV)로 내보낸다. 읽기만 한다(DB·목록 파일 쓰기 없음)."""
+    owner, units, listed, _laws = _penalty_units(args)
+    if owner is None:
+        return 2
+    rows = penalty_review.export_rows(units, listed)
+    with open(args.out, "w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=penalty_review.COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+    counts = Counter(r["상태"] for r in rows)
+    print(f"{owner.name}: {dict(counts)} → {args.out} (결정 칸에 '검수'·'삭제'를 적고 penalty-accept --file 로 받아들이세요)")
+    return 0
+
+
+def cmd_penalty_accept(args) -> int:
+    """사람이 채운 검수 파일을 그대로 받아들여 검수 목록(`penalty_reviewed.json`)을 고친다. **목록 파일만 고친다**(DB 는 읽기만).
+    글이 바뀌었거나 규칙에 어긋나면 아무것도 쓰지 않고 종료 코드 2 로 이유를 보인다. 저장은 임시 파일에 쓴 뒤 바꿔 끼워 전부 되거나 전혀 안 된다."""
+    owner, units, listed, laws = _penalty_units(args)
+    if owner is None:
+        return 2
+    with open(args.file, newline="", encoding="utf-8-sig") as handle:
+        rows = list(csv.DictReader(handle))
+    entries, errors = penalty_review.decide(units, listed, rows)
+    if errors:
+        print("검수를 받아들일 수 없습니다 — 아무것도 쓰지 않았습니다:", file=sys.stderr)
+        for error in errors:
+            print(f"  {error}", file=sys.stderr)
+        return 2
+    path = args.list or penalty_reviewed.PATH
+    if entries == listed:
+        print(f"{owner.name}: 바뀐 것이 없습니다 — 목록 파일을 건드리지 않았습니다")
+        return 0
+    laws.setdefault(owner.law_id, {"name": owner.name, "units": []})
+    laws[owner.law_id]["name"] = owner.name
+    laws[owner.law_id]["units"] = entries
+    penalty_reviewed.dump(laws, path)      # 임시 파일에 쓰고 바꿔 끼운다
+    added = len(entries) - len(listed)
+    print(f"{owner.name}: 검수 목록 {len(listed)}줄 → {len(entries)}줄({'+' if added >= 0 else ''}{added}). {path} 를 고쳤습니다(DB 쓰기 없음). PR 로 검토하세요.")
+    return 0
 
 
 def cmd_sync_decisions(args) -> int:
@@ -165,16 +256,26 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sync = sub.add_parser("sync", help="위임·체계도·판례 인용 계산(기본 미리 보기)")
     sync.add_argument("--apply", action="store_true", help="운영 law_relation 에 쓴다")
-    sync.add_argument("--kind", default="", help="delegation,hierarchy 또는 case_citation·case_body_citation·decision_citation(각각 단독)")
+    sync.add_argument("--kind", default="", help="delegation,hierarchy 또는 case_citation·case_body_citation·decision_citation·penalty(각각 단독)")
     sync.add_argument("--owner", default="", help="법령ID(판례 인용은 판례 doc_id, 쉼표). 비우면 전체")
     sync.add_argument("--collection", default="", help="decision_citation 대상 컬렉션(쉼표). 비우면 4개 모두")
     sync.add_argument("--sample", type=int, default=3, help="판례 인용 미리 보기에 보일 문서 수")
-    sync.add_argument("--csv", default="", help="case_body_citation 미리 보기 간선을 CSV 로 저장할 경로")
+    sync.add_argument("--csv", default="", help="case_body_citation·penalty 미리 보기 간선을 CSV 로 저장할 경로")
     sync.add_argument("--scope", choices=("core", "all"), default="core")
     sync.add_argument("--recheck", action="store_true", help="판본이 같아도 다시 계산한다(급감 막이는 유지)")
     sync.add_argument("--force", action="store_true", help="판정·간선 급감 막이를 무시하고 다시 쓴다")
     sync.add_argument("--pause", type=float, default=1.0, help="Open API 호출 간격(초)")
     sync.set_defaults(func=cmd_sync)
+    export = sub.add_parser("penalty-review-export", help="벌칙 검수 파일(CSV) 내보내기(읽기만, 쓰기 없음)")
+    export.add_argument("--owner", required=True, help="법률 법령ID(예: 001766)")
+    export.add_argument("--out", required=True, help="내보낼 검수 파일 경로(CSV)")
+    export.add_argument("--list", default="", help="검수 목록 파일 경로(시험용, 비우면 scripts/core/relations/penalty_reviewed.json)")
+    export.set_defaults(func=cmd_penalty_review_export)
+    accept = sub.add_parser("penalty-accept", help="사람이 채운 벌칙 검수 파일을 받아들여 검수 목록을 고침(목록 파일만 고침, DB 쓰기 없음)")
+    accept.add_argument("--owner", required=True, help="법률 법령ID(예: 001766)")
+    accept.add_argument("--file", required=True, help="penalty-review-export 로 내보내 사람이 '결정' 칸을 채운 파일")
+    accept.add_argument("--list", default="", help="검수 목록 파일 경로(시험용, 비우면 scripts/core/relations/penalty_reviewed.json)")
+    accept.set_defaults(func=cmd_penalty_accept)
     init = sub.add_parser("init-indexes", help="색인 생성(컬렉션도 이때 생긴다, 기본 미리 보기)")
     init.add_argument("--apply", action="store_true")
     init.set_defaults(func=cmd_init_indexes)

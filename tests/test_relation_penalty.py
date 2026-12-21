@@ -521,3 +521,27 @@ def test_r14_annex_hash_changes_when_only_the_table_changes_and_the_stored_hash_
     row = {"content_hash": "same", "content": "표", "metadata": {"document_blocks": [{"kind": "table", "cells": [{"row": 0, "column": 0, "text": "10"}]}]}}
     other = {**row, "metadata": {"document_blocks": [{"kind": "table", "cells": [{"row": 0, "column": 0, "text": "20"}]}]}}
     assert penalty.annex_hash(row) != penalty.annex_hash(other)
+
+
+def test_c5_a_skipped_fine_annex_is_kept_in_source_and_summary():
+    db = make_db()
+    db["law"].docs.append(law_row("003058", "근로기준법 시행령", "270551-20251023", "별표8", "[별표 8] 과태료 산정표", "과태료 산정표"))
+    summary = penalty.run_penalty_sync(db, apply=True)
+    [stored] = db["law_relation"].docs
+    assert stored["source"]["annexes_skipped"] == [{"annex": "별표8", "reason": "제목에 '부과기준'이 없어 과태료 부과기준 별표로 읽지 않음"}]
+    assert summary.as_dict()["annexes_skipped"] == 1
+
+
+def test_r20_a_row_whose_save_is_incomplete_holds_the_document():
+    db = make_db()
+    penalty.run_penalty_sync(db, apply=True)
+    before = copy.deepcopy(db["law_relation"].docs)
+    row = next(r for r in db["law"].docs if r.get("article_number") == "109")
+    row["content"] += " "
+    row["metadata"]["save_incomplete"] = True
+    summary = penalty.run_penalty_sync(db, apply=True)
+    assert summary.held_targets == ["relation:penalty:law:001872"] and db["law_relation"].docs == before
+    decree_row = next(r for r in db["law"].docs if r.get("article_number") == "별표7")
+    row["metadata"].pop("save_incomplete")
+    decree_row["metadata"]["save_incomplete"] = True                           # 시행령 행도 같다
+    assert penalty.run_penalty_sync(db, apply=True, force=False).held_targets == ["relation:penalty:law:001872"]

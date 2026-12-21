@@ -306,7 +306,7 @@ def test_merged_sub_row_uses_its_own_article_not_the_whole_group():
                         [("1) 법 제42조제1항을 위반하여 제출하지 않은 경우", None), ("2) 법 제42조제5항을 위반하여 갖추어 두지 않은 경우", "300"),
                          ("3) 법 제42조제6항을 위반하여 변경하지 않은 경우", None), ("가) 변경하지 않은 경우", "1000")]))
     assert [(r[2], r[3]) for r in rows] == [([("violation", "42", 5, None)], ["300", "300", "300"]),
-                                            ([("violation", "42", 6, None)], ["1000", "1000", "1000"])]    # 가)는 바로 위 3)의 조문
+                                            (None, ["1000", "1000", "1000"])]      # R18: 가)(3단)는 묶음을 바꾸지 않고 읽지 않는다
 
 
 def test_sub_row_with_front_back_part_keeps_the_part_and_a_row_citing_a_non_law_article_is_unparsed():
@@ -424,3 +424,121 @@ def test_r9_a_data_row_that_mentions_1cha_or_geumaek_is_not_a_header():
 def test_r10_sub_row_whose_own_article_cannot_be_read_is_unparsed_not_the_group():
     rows = pt.parse_fine_schedule(merged("저. 법 제42조를 위반한 경우", [("1) 법 제42조제5항에서 정한 서류를 갖추어 두지 않은 경우", "300")]))["rows"]
     assert rows[0]["refs"] is None
+
+
+# ---------------------------------------------------------------- 리뷰 3차: 셈 검사 C1~C5, R15~R19 (합성 문장)
+def test_c2_sanction_end_includes_hago_hamyeo_and_hal_su_itda():
+    one = "제9조(벌칙)\n제5조를 위반한 자는 3년 이하의 징역에 처하고, 제6조를 위반한 자는 1천만원 이하의 벌금에 처한다."
+    assert only(fine(one)) == ["unparsed"]
+    two = "제9조(벌칙)\n제5조를 위반한 자는 3년 이하의 징역에 처할 수 있다. 다만, 제6조를 위반한 자는 5년 이하의 징역에 처한다."
+    assert only(fine(two)) == ["unparsed"]
+    three = "제9조(벌칙)\n① 다음 각 호의 어느 하나에 해당하는 자는 3년 이하의 징역에 처하고, 제2호의 경우에는 5천만원 이하의 벌금에 처한다.\n1. 제5조를 위반한 자\n2. 제6조를 위반한 자"
+    assert only(fine(three)) == ["unparsed", "unparsed"]
+    with pytest.raises(pt.Unreadable):
+        pt.check_sanction_text("3년 이하의 징역에 처하고, 제6조를 위반한 자는 1천만원 이하의 벌금")
+    assert only(fine("제9조(벌칙)\n제5조를 위반한 자는 3년 이하의 징역 또는 3천만원 이하의 벌금에 처한다.")) == ["형벌"]    # 한 끝 안의 "또는"은 하나
+
+
+def test_c1_count_check_finds_an_article_number_nobody_read():
+    pt.check_article_count("제5조를 위반한 자", [(0, 4)])
+    with pytest.raises(pt.Unreadable):
+        pt.check_article_count("제5조를 위반하여 제6조를 하지 아니한 자", [(0, 4)])
+    pt.check_article_count("제5조를 위반한 자(제6조는 제외한다)", [(0, 4)])        # 괄호 안은 조건 글
+
+
+def test_r15_what_follows_wibanhan_must_be_a_subject_word():
+    for text in ("제5조를 위반한 사실을 신고한 근로자에게 불리한 처우를 한 자는 1년 이하의 징역에 처한다.",
+                 "제5조를 위반한 자를 은닉한 자는 1년 이하의 징역에 처한다."):
+        assert only(fine(f"제9조(벌칙)\n{text}")) == ["unparsed"]
+    assert only(fine("제9조(벌칙)\n제5조를 위반한 자는 1년 이하의 징역에 처한다.")) == ["형벌"]
+
+
+def test_r16_a_partly_effective_line_leaves_the_clause_unparsed_not_skipped():
+    for line in ("[시행일: 2027. 1. 1.] 제116조제1항(제6조에 관한 부분으로 한정한다)", "[시행일: 2027. 1. 1.] 제116조제1항 단서"):
+        edges, earliest = pt.parse_penalties_dated(f"제116조(과태료)\n① 제5조, 제6조를 위반한 자에게는 500만원 이하의 과태료를 부과한다.\n{line}", TODAY)
+        assert [e["type"] for e in edges] == ["unparsed"] and earliest == "2027-01-01"
+
+
+def amount_table(header, rows):
+    cells = [{"row": 0, "column": c, "text": t} for c, t in enumerate(header)]
+    for r, columns in enumerate(rows, start=1):
+        cells += [{"row": r, "column": c, "text": t} for c, t in enumerate(columns)]
+    return [{"kind": "table", "cells": cells}]
+
+
+def test_c4_every_cell_under_the_amount_header_is_kept_and_the_unit_stays():
+    two = pt.parse_fine_schedule(amount_table(["위반행위", "근거 법조문", "1차 위반(만원)", "2차 이상 위반"], [["가. 법 제5조를 위반한 경우", "법 제9조제1항", "100", "200"]]))["rows"][0]
+    assert (two["amount_text"], two["amounts"], two["unit"]) == (["100", "200"], None, "만원")
+    four = pt.parse_fine_schedule(amount_table(["위반행위", "근거 법조문", "1차", "2차", "3차", "4차 이상"], [["가. 법 제5조를 위반한 경우", "법 제9조제1항", "1", "2", "3", "4"]]))["rows"][0]
+    assert four["amount_text"] == ["1", "2", "3", "4"] and four["amounts"] is None
+    times = pt.parse_fine_schedule(amount_table(["위반행위", "근거 법조문", "1회", "2회", "3회 이상"], [["가. 법 제5조를 위반한 경우", "법 제9조제1항", "1", "2", "3"]]))["rows"][0]
+    assert times["amount_text"] == ["1", "2", "3"] and times["amounts"] is None
+    single = pt.parse_fine_schedule(amount_table(["위반행위", "근거 법조문", "과태료 금액(만원)"], [["가. 법 제5조를 위반한 경우", "법 제9조제1항", "100"]]))["rows"][0]
+    assert (single["amount_text"], single["amounts"], single["unit"]) == (["100"], None, "만원")
+
+
+def test_c4_real_asbestos_rows_keep_unit_man_won_without_amounts():
+    law = next(l for l in REAL["laws"] if l["name"].startswith("산업"))
+    annex = law["annexes"][0]
+    result = pt.parse_fine_schedule(annex.get("document_blocks") or annex["metadata"]["document_blocks"], set(law["known_articles"]))
+    rows = {r["row"] % 1000: r for r in result["rows"]}
+    for number in (138, 139, 140):
+        assert rows[number]["amounts"] is None and rows[number]["unit"] == "만원" and len(rows[number]["amount_text"]) == 3
+
+
+def test_r19_packed_amount_cell_is_read_in_linear_time():
+    import time
+    for count in (12, 200):
+        heads = "\n".join(f"가의{i}. 법 제{i}조를 위반한 경우" for i in range(1, count + 1))
+        basis = " ".join("법 제9조제1항" for _ in range(count))
+        amounts = "\n".join("100" for _ in range(count))
+        started = time.monotonic()
+        result = pt.parse_fine_schedule(amount_table(["위반행위", "근거 법조문", "과태료 금액(만원)"], [[heads, basis, amounts]]))
+        assert time.monotonic() - started < 1 and len(result["rows"]) == count and result["rows"][0]["amount_text"] == ["100"]
+
+
+def test_r17_annex_article_without_beop_is_unparsed_at_every_level():
+    [row] = pt.parse_fine_schedule(table([["가. 제10조를 위반하여 보고하지 않은 경우", "법 제9조제1항", "", "1", "2", "3"]]))["rows"]
+    assert row["refs"] is None
+    [row] = pt.parse_fine_schedule(table([["가. 법 제5조를 위반한 경우", "법 제9조제1항", "", "1", "2", "3"]]))["rows"]
+    assert row["refs"] is not None
+
+
+def test_r18_third_level_row_is_unparsed_and_does_not_change_the_group():
+    rows = pt.parse_fine_schedule(merged("가. 법 제5조를 위반한 경우", [("1) 제출하지 않은 경우", "10"), ("가) 법 제7조를 위반한 경우", "20"), ("2) 신고하지 않은 경우", "30")]))["rows"]
+    assert [r["refs"] and r["refs"][0][1]["article"] for r in rows] == ["5", None, "5"]
+    assert "3단" in rows[1]["reason"]
+
+
+def test_c3_empty_amount_row_without_children_is_unread_and_heads_are_counted():
+    result = pt.parse_fine_schedule(table([["가. 법 제5조를 위반한 경우", "법 제9조제1항", "", "", "", ""],
+                                           ["나. 법 제6조를 위반한 경우", "법 제9조제2항", "", "1", "2", "3"]]))
+    assert [u["reason"] for u in result["unread"]] == ["금액 칸이 비어 있음"] and len(result["rows"]) == 1 and result["heads"] == 0
+    withkids = pt.parse_fine_schedule(table([["가. 법 제5조를 위반한 경우", "법 제9조제1항", "", "", "", ""], ["1) 갑", "", "", "1", "2", "3"]]))
+    assert withkids["heads"] == 1 and withkids["unread"] == [] and len(withkids["rows"]) == 1
+    assert pt.count_rows({"all": [1, 2], "row": [1], "unread": [], "head": [], "deleted": []}) is not None
+    assert pt.count_rows({"all": [1, 2], "row": [1], "unread": [2], "head": [], "deleted": []}) is None
+
+
+def test_c1_to_c4_hold_for_every_real_clause_and_table():
+    for law in REAL["laws"]:
+        known = set(law["known_articles"])
+        for article in law["articles"]:
+            for edge in pt.parse_penalties(article["content"], TODAY, known):
+                if edge["type"] != "unparsed":
+                    pt.check_sanction_text(edge["sanction"])                         # C2
+                    assert not pt._ARTICLE_MENTION.search(edge["sanction"])
+                    sentence = " ".join(edge["text"].split())
+        for annex in law.get("annexes", []):
+            result = pt.parse_fine_schedule(annex.get("document_blocks") or (annex.get("metadata") or {}).get("document_blocks") or [], known)
+            assert not [u for u in result["unread"] if "셈이 맞지 않음" in u["reason"]]                     # C3
+            assert len({len(r["amount_text"]) for r in result["rows"]}) <= 1                                 # C4: 한 표의 금액 칸 수는 같다
+
+
+# ---------------------------------------------------------------- C5·R20 (저장)
+def test_c5_title_is_compared_without_spaces_and_skipped_annexes_are_reported():
+    from scripts.core.relations import penalty
+    yes = {"article_number": "별표7", "article_title": "[별표 7] 과태료의 부과 기준(제60조 관련)", "content": ""}
+    no = {"article_number": "별표8", "article_title": "[별표 8] 과태료 산정표", "content": ""}
+    assert penalty.is_fine_annex(yes) and not penalty.is_fine_annex(no)
+    assert penalty.fine_annex_skipped(yes) is None and "부과기준" in penalty.fine_annex_skipped(no)

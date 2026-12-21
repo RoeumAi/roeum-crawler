@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 KIND = "penalty"
 ARTICLE_PROJECTION = {"doc_id": 1, "article_number": 1, "article_title": 1, "content": 1, "content_hash": 1,
-                      "metadata.law_id": 1}
+                      "metadata.law_id": 1, "metadata.save_incomplete": 1}
 ANNEX_PROJECTION = {**ARTICLE_PROJECTION, "metadata.document_blocks": 1, "title": 1}
 CSV_COLUMNS = ["법령", "종류", "벌칙·과태료 조문", "대상 조문", "대상 항·호", "형량·금액", "원문 일부", "비고"]   # 비고: relation·조건·unparsed 이유
 
@@ -39,7 +39,7 @@ class PenaltySummary:
                 "held": len(self.held_targets), "failed": len(self.failed_targets), "failed_targets": self.failed_targets,
                 "held_targets": self.held_targets, "skipped": dict(self.skipped), "documents": self.counts["documents"],
                 "edges": self.counts["edges"], "unparsed": self.counts["unparsed"],
-                "annexes_unread": self.counts["annexes_unread"], "bytes": self.bytes}
+                "annexes_unread": self.counts["annexes_unread"], "annexes_skipped": self.counts["annexes_skipped"], "bytes": self.bytes}
 
 
 def _title_of(article_title: str) -> str:
@@ -54,11 +54,23 @@ def is_penalty_row(row: dict) -> bool:
     return bool(number) and not number.startswith("별") and _title_of(row.get("article_title")) in penalty_text.PENALTY_TITLES
 
 
+def _annex_title(row: dict) -> str:
+    """별표 제목(공백을 모두 지운 글): "과태료의 부과 기준"도 "과태료의부과기준"으로 견준다(C5)."""
+    return "".join(f"{row.get('article_title') or ''} {str(row.get('content') or '')[:120]}".split())
+
+
 def is_fine_annex(row: dict) -> bool:
-    """시행령 별표 중 과태료 부과기준: 제목에 "과태료"와 "부과기준"이 있는 것."""
-    number = str(row.get("article_number") or "")
-    title = f"{row.get('article_title') or ''} {str(row.get('content') or '')[:120]}"
-    return number.startswith("별표") and "과태료" in title and "부과기준" in title
+    """시행령 별표 중 과태료 부과기준: 제목(공백 무시)에 "과태료"와 "부과기준"이 있는 것."""
+    title = _annex_title(row)
+    return str(row.get("article_number") or "").startswith("별표") and "과태료" in title and "부과기준" in title
+
+
+def fine_annex_skipped(row: dict) -> Optional[str]:
+    """"과태료"가 든 별표인데 부과기준 별표로 읽지 않는 이유(건너뛰는 것을 숨기지 않으려고 남긴다, C5). 건너뛰지 않으면 None."""
+    title = _annex_title(row)
+    if not str(row.get("article_number") or "").startswith("별표") or "과태료" not in title or is_fine_annex(row):
+        return None
+    return "제목에 '부과기준'이 없어 과태료 부과기준 별표로 읽지 않음"
 
 
 def _sha(parts: List[str]) -> str:
@@ -113,7 +125,7 @@ def annex_edges(law_id: str, decree_id: str, row: dict, known: set) -> tuple:
     result = penalty_text.parse_fine_schedule((row.get("metadata") or {}).get("document_blocks") or [], known)
     edges: List[dict] = []
     for item in result["unread"]:
-        edges.append({"type": "unparsed", "from": {"key": annex_key, "row": None}, "text": item["text"], "reason": item["reason"]})
+        edges.append({"type": "unparsed", "from": {"key": annex_key, "row": item.get("row")}, "text": item["text"], "reason": item["reason"]})
     for line in result["rows"]:
         origin = {"key": annex_key, "row": line["row"]}
         if line["sub"] is not None:
@@ -145,7 +157,8 @@ def annex_edges(law_id: str, decree_id: str, row: dict, known: set) -> tuple:
 
 
 def build_penalty_doc(owner: Owner, articles: List[dict], annexes: List[dict], decree: Optional[Owner], known: set,
-                      now: Optional[str] = None, today: Optional[str] = None, allow_empty: bool = False) -> Optional[dict]:
+                      now: Optional[str] = None, today: Optional[str] = None, allow_empty: bool = False,
+                      annexes_skipped: Optional[List[dict]] = None) -> Optional[dict]:
     """법률 하나의 벌칙 문서. 벌칙·과태료 조문이 없으면 None(`allow_empty` 는 `--force` 로 비울 때만: 간선 없는 문서)."""
     if not articles and not allow_empty:
         return None
@@ -171,12 +184,14 @@ def build_penalty_doc(owner: Owner, articles: List[dict], annexes: List[dict], d
             depends_on[keys.article_key(decree.law_id, str(row["article_number"]))] = annex_hash(row)
     source = {"type": "parsed", "mst": owner.mst, "hash": source_hash(articles), "depends_on": depends_on,
               "penalty_parser": penalty_text.PENALTY_PARSER_VERSION, "articles_hash": known_hash(known)}
+    if annexes_skipped:   # C5: 과태료가 든 별표를 건너뛰었으면 이유와 함께 남긴다
+        source["annexes_skipped"] = annexes_skipped
     if pending:   # S1: 시행 전이라 뺀 항·호가 있으면 그날(KST)이 되면 다시 계산한다
         source["pending_effective"] = pending
     unresolved = sum(1 for e in edges if e["type"] == "unparsed")
     built = doc.build_doc(KIND, owner.doc_owner(), source, edges, unresolved=unresolved, now=now,
                           parser_version=penalty_text.PENALTY_PARSER_VERSION)
-    built["counts"].update({"annex_tables": tables, "annex_tables_unread": skipped, "annexes": len(annexes) if decree else 0,
+    built["counts"].update({"annexes_skipped": len(annexes_skipped or []), "annex_tables": tables, "annex_tables_unread": skipped, "annexes": len(annexes) if decree else 0,
                             "annexes_unread": unread_annexes})
     return built
 
@@ -204,12 +219,16 @@ def _read(database, owner: Owner, decree: Optional[Owner]) -> tuple:
     rows = list(database["law"].find({**CURRENT_FILTER, "metadata.law_id": owner.law_id}, ARTICLE_PROJECTION))
     known = {str(r["article_number"]) for r in rows if r.get("article_number") and not str(r["article_number"]).startswith("별")}
     articles = [r for r in rows if is_penalty_row(r)]
-    annexes = []
+    annexes, skipped, incomplete = [], [], any((r.get("metadata") or {}).get("save_incomplete") for r in rows)
     if decree:
-        found = database["law"].find({**CURRENT_FILTER, "metadata.law_id": decree.law_id,
-                                      "article_number": {"$regex": "^별표"}}, ANNEX_PROJECTION)
+        found = list(database["law"].find({**CURRENT_FILTER, "metadata.law_id": decree.law_id,
+                                           "article_number": {"$regex": "^별표"}}, ANNEX_PROJECTION))
         annexes = sorted((r for r in found if is_fine_annex(r)), key=lambda r: str(r["article_number"]))
-    return articles, annexes, known
+        skipped = [{"annex": str(r["article_number"]), "reason": fine_annex_skipped(r)} for r in sorted(found, key=lambda r: str(r["article_number"]))
+                   if fine_annex_skipped(r)]
+        incomplete = incomplete or any((r.get("metadata") or {}).get("save_incomplete") for r in found) or bool(
+            database["law"].find_one({**CURRENT_FILTER, "metadata.law_id": decree.law_id, "metadata.save_incomplete": True}, {"_id": 1}))
+    return articles, annexes, known, skipped, incomplete
 
 
 def _links(document: Optional[dict]) -> int:
@@ -241,7 +260,11 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
         target = f"relation:{KIND}:{owner.key}"
         try:
             decree = _decree_of(owner, resolver, by_id)
-            articles, annexes, known = _read(database, owner, decree)
+            articles, annexes, known, annexes_skipped, incomplete = _read(database, owner, decree)
+            if incomplete:   # R20: 법률·시행령 행 가운데 저장이 덜 끝난 것이 있으면 계산하지 않고 옛 문서를 유지한다
+                logger.warning("저장이 덜 끝난 행이 있어 계산 보류: %s", target)
+                summary.held_targets.append(target)
+                continue
             existing = store.get(doc.doc_id(KIND, owner.key))
             if not articles and not existing:
                 summary.skipped["no_penalty_articles"] += 1
@@ -258,7 +281,7 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
             if not force and is_current(existing, owner, articles, depends_on, today, known):
                 summary.counts["unchanged"] += 1
                 continue
-            new_doc = build_penalty_doc(owner, articles, annexes, decree, known, today=today, allow_empty=force)
+            new_doc = build_penalty_doc(owner, articles, annexes, decree, known, today=today, allow_empty=force, annexes_skipped=annexes_skipped)
             if not force and _links(existing) and _links(new_doc) * 2 < _links(existing):   # R11: unparsed 를 뺀 실제 연결 수로 견줌
                 logger.warning("실제 연결이 급감해 저장 보류: %s", target)
                 summary.held_targets.append(target)
@@ -273,6 +296,7 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
             summary.failed_targets.append(target)
             continue
         summary.counts["annexes_unread"] += new_doc["counts"].get("annexes_unread", 0)
+        summary.counts["annexes_skipped"] += new_doc["counts"].get("annexes_skipped", 0)
         if decision.verdict == "held":
             logger.warning("간선이 급감해 저장 보류: %s", target)
             summary.held_targets.append(target)

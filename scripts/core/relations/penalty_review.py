@@ -17,15 +17,28 @@ def identity(entry: dict) -> Tuple[str, str]:
     return (f"annex:{annex}" if annex is not None else entry.get("unit", ""), entry.get("hash", ""))
 
 
+def effective_renewals(units: List[dict], stored: Dict[Tuple[str, str], dict]) -> set:
+    """K3: 시행일 글이 저장된 목록에 없는(새 글) 별표들의 행 신원 접두("annex:<별표>")."""
+    out = set()
+    for unit in units:
+        name = unit["unit"]
+        if name.startswith("annex:") and name.endswith(":effective") and identity(unit) not in stored:
+            out.add(name[: -len(":effective")])
+    return out
+
+
 def export_rows(units: List[dict], listed: List[dict]) -> List[dict]:
     """J1: 지금 단위 전부(검수됨·검수 전)와 목록에만 남은 옛 줄. 검수됨·옛 줄은 저장된 시행일·조건을 채운다."""
     stored = {identity(e): e for e in listed}
     rows, used = [], set()
+    renew = effective_renewals(units, stored)
     for unit in units:
         key = identity(unit)
         entry = stored.get(key)
         used.add(key)
-        rows.append({"상태": REVIEWED if entry else UNREVIEWED, "단위": unit["unit"], "이름": unit["label"], "해시": unit["hash"],
+        # K3: 별표 시행일 글이 새 글이면 그 별표에서 시행일·조건이 적힌 줄은 검수 전으로 본다(같은 파일에서 다시 '검수'로 정해야 한다)
+        pending = bool(entry) and key[0] in renew and bool(entry.get("effective") or entry.get("condition"))
+        rows.append({"상태": REVIEWED if entry and not pending else UNREVIEWED, "단위": unit["unit"], "이름": unit["label"], "해시": unit["hash"],
                      "글 전체": unit["text"], "시행일": (entry or {}).get("effective") or "", "조건": (entry or {}).get("condition") or "", "결정": ""})
     for entry in listed:
         if identity(entry) not in used:
@@ -85,6 +98,17 @@ def decide(units: List[dict], listed: List[dict], rows: List[dict]) -> Tuple[Opt
             errors.append(f"{where}: 같은 글의 다른 줄과 시행일·조건이 다릅니다")
             continue
         accepts[key] = wanted
+    if errors:
+        return None, errors
+    # K3: 별표 시행일 글을 새 글로 검수하면 그 별표에서 시행일·조건이 적힌 모든 줄이 같은 파일에서 '검수'로 다시 정해져야 한다
+    renewed = {k[0][: -len(":effective")] for k in accepts if k not in stored and k[0].startswith("annex:") and k[0].endswith(":effective")}
+    for entry in listed:
+        key = identity(entry)
+        if key[0] not in renewed or not (entry.get("effective") or entry.get("condition")) or key in deletes:
+            continue
+        if key not in accepts:
+            errors.append(f"{entry['unit']}({entry.get('effective')}·{entry.get('condition')}): 시행일 글이 새 글이라 같은 파일에서 '검수'"
+                          + ("(또는 옛 줄이면 '삭제')" if key not in now else "") + "로 다시 정해야 합니다")
     if errors:
         return None, errors
     # J4: 시행일·조건이 적힌 옛 줄은 같은 별표의 검수 전 줄을 새로 검수하기 전에 '삭제'로 정해져야 한다(파일에 그 줄이 빠져 있어도 같다)

@@ -30,6 +30,7 @@ _HEADING_NUMBER = re.compile(r"^제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*\(")
 _HEADING = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*\(([^)]*)\)\s*")
 _BRACKET = re.compile(r"\[(?!\s*시행일)[^\[\]]*\]")                 # 시행일 줄만 남기고 대괄호 주석은 모두 뗀다
 _ANGLE = re.compile(r"[<＜][^<>＜＞]*[>＞]")
+_INLINE_EFFECTIVE = re.compile(r"\[\s*시행일[^\]]*\]")
 _EFFECTIVE_LINE = re.compile(r"^\s*\[\s*시행일\s*[:：]\s*([^\]]*)\]\s*(.*)$")
 _DATE = re.compile(r"^\s*(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})\s*\.?\s*$")
 _ITEM_LINE = re.compile(r"^(\d+)(?:\s*의\s*(\d+))?\s*\.\s*(.*)$")
@@ -591,8 +592,15 @@ def article_units(content: str) -> Dict[int, str]:
     """조문 본문 → {항 번호(항이 없으면 0): 그 항의 글}. 검수 단위는 항 하나(머리글+호, 그 항을 덮는 시행일 줄 포함)다.
     개정 표시·주석은 뗀 뒤 공백을 하나로 줄인 글이라 글자 하나가 달라지면 그 항만 달라진다."""
     lines = effective_lines(content)
-    body = "\n".join(line for line in str(content or "").splitlines()
-                     if "[시행일" not in line and "[ 시행일" not in line)
+    kept = []
+    for line in str(content or "").splitlines():
+        if "[시행일" not in line and "[ 시행일" not in line:
+            kept.append(line)
+        elif not _EFFECTIVE_LINE.match(" ".join(_ANGLE.sub(" ", line).split())):
+            rest = _INLINE_EFFECTIVE.sub(" ", line)       # K1: 조문 줄 안에 섞인 시행일 괄호만 떼고 나머지 글은 항 단위에 남긴다
+            if rest.strip():
+                kept.append(rest)
+    body = "\n".join(kept)
     texts: Dict[int, List[str]] = {}
     for provision in split_provisions(body):
         key = provision["paragraph"] or 0
@@ -678,7 +686,8 @@ def parse_penalties_dated(content: str, today: Optional[str] = None, known: Opti
             if not head_shape_ok(head[:start]):
                 edges.append(_unparsed(origin, text, "머리글이 '다음 각 호의 어느 하나에 해당하는 …' 전체 모양이 아니다"))
                 continue
-            if _SANCTION.search(_after_sanction(head, start)):
+            tail = _after_sanction(head, start)
+            if _SANCTION.search(tail):
                 edges.append(_unparsed(origin, text, "머리글 형량 뒤에 다른 형량이 있다"))
                 continue
             sentence = text
@@ -858,6 +867,8 @@ def parse_fine_schedule(blocks: List[dict], known: Optional[set] = None) -> Dict
                 collecting = False
                 if text:   # H7: 표 밖의 모든 글(제목·일반기준·단위·표 밖으로 나온 줄)도 한 단위
                     units.append({"row": 100000 + block_no, "kind": "text", "label": text[:40], "text": text})
+            if block.get("kind") == "table" and not text:   # K2: 칸이 없는 표도 한 단위
+                units.append({"row": 300000 + block_no, "kind": "table", "label": "칸이 없는 표", "text": "(칸이 없는 표)"})
             if table_no >= 0 and re.match(r"^(?:[가-힣](?:의\d+)?\s*\.|\d+\s*\))\s", text):
                 unread.append({"reason": "표 밖으로 나온 행", "text": text[:200]})
             elif "단위" in text:
@@ -1013,6 +1024,8 @@ def _table_rows(grid: Dict[tuple, dict], header: dict, table_no: int, known: Opt
             continue
         group_text = rec["group"]["text"] if rec["group"] else None
         refs_reason = _read_row_target(rec["own"], rec["level"], group_text, known) if rec["level"] else read_target(rec["vtext"], known)
+        if not rec["level"] and re.search(r"제\s*\d+\s*조", text_without_parens(rec["dtext"])):   # K6: 세부내용 칸의 괄호 밖에 조 표기가 있는데 표식(1)·가))이 없다
+            refs_reason = (None, "세부내용 칸에 표식 없이 조 표기가 있다")
         display = f"{group_text} {rec['vtext']}" if (rec["level"] and rec["own"] == rec["vtext"] and group_text) else rec["vtext"]
         basis_text = rec["btext"] or (rec["group"]["basis"] if (rec["group"] and rec["level"]) else "")
         out.append(_build_row(rowid, " ".join(f"{display} {rec['dtext']}".split()), refs_reason, basis_text, rec["raw"], header, None))

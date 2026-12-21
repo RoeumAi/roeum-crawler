@@ -254,7 +254,7 @@ def test_h1_changed_annex_effective_text_is_reported_even_though_the_law_is_held
     blocks = copy.deepcopy(annexes[0]["metadata"]["document_blocks"])
     blocks[2]["text"] = blocks[2]["text"].replace("2027년 1월 1일", "2027년 7월 1일")
     found = pending(law, articles, [{**annexes[0], "metadata": {"document_blocks": blocks}}], known)
-    assert [n["unit"] for n in found] == ["별표35 시행일 글"]
+    assert [n["unit"] for n in found] == ["별표35 시행일 글"] + [f"별표35 행{r}" for r in (33, 34, 35, 36, 37, 38)]      # K3: 시행일이 적힌 줄도 검수 전
     db = make_db()
     penalty.run_penalty_sync(db, apply=True, reviewed=pr.ACCEPT_ALL)
     held = penalty.run_penalty_sync(db, apply=True, reviewed=pr.Reviewed({"001872": {"units": []}}))      # 실제 연결이 사라져 보류
@@ -669,3 +669,86 @@ def test_j6_the_list_is_replaced_in_one_step_so_a_failed_write_keeps_the_old_fil
     with pytest.raises(OSError):
         accept(out)
     assert listing.read_bytes() == broken
+
+
+# ---------------------------------------------------------------- 리뷰 8차 K1~K6
+def test_k1_effective_bracket_inside_an_article_line_keeps_the_rest_as_a_unit():
+    single = "제1조(벌칙) 제3조를 위반한 자는 1년 이하의 징역에 처한다. [시행일: 2027. 1. 1.]"
+    units = pt.article_units(single)
+    assert list(units) == [0] and "제3조를 위반한 자는 1년 이하의 징역에 처한다." in units[0] and "[시행일: 2027. 1. 1.]" in units[0]
+    assert all(e["type"] == "unparsed" for e in pt.parse_penalties(single, TODAY, {"1", "3"}))        # 읽지 못한 시행일 글: 결과는 unparsed
+    several = "제1조(벌칙)\n① 제3조를 위반한 자는 1년 이하의 징역에 처한다. [시행일: 2027. 1. 1.]\n② 제4조를 위반한 자는 1년 이하의 징역에 처한다."
+    assert set(pt.article_units(several)) == {1, 2}
+    assert all(e["type"] == "unparsed" for e in pt.parse_penalties(several, TODAY, {"1", "3", "4"}))
+    changed = several.replace("② 제4조", "② 제5조")
+    assert pt.article_units(changed)[2] != pt.article_units(several)[2]
+
+
+def test_k2_selected_documents_never_have_zero_units():
+    units = penalty.review_units("X", [{"article_number": "1", "article_title": "제1조(벌칙)", "content": ""}],
+                                 [{"article_number": "별표7", "title": "과태료 부과기준"},
+                                  {"article_number": "별표8", "metadata": {"document_blocks": [{"kind": "table", "cells": []}]}, "content": "표"}], set())
+    assert [u["unit"] for u in units].count("article:1:0") == 1
+    assert {u["annex"] for u in units if "annex" in u} == {"별표7", "별표8"}
+    for law in REAL["laws"]:
+        found = penalty.review_units(law["law_id"], law["articles"], annex_of(law), set(law["known_articles"]))
+        assert {u["article"] for u in found if "article" in u} == {a["article_number"] for a in law["articles"]}
+        assert {u["annex"] for u in found if "annex" in u} == {a["article_number"] for a in law["annexes"]}
+
+
+def test_k3_new_annex_effective_text_requires_every_dated_row_to_be_reviewed_again():
+    law, _a, annexes, _k = six(SAN)
+    blocks = copy.deepcopy(annexes[0]["metadata"]["document_blocks"])
+    blocks[2]["text"] = blocks[2]["text"].replace("2027년 1월 1일", "2029년 1월 1일")
+    units = san_units(blocks)[1]
+    listed = listed_of(law)
+    rows = rv.export_rows(units, listed)
+    dated = [r for r in rows if r["시행일"]]
+    assert dated and all(r["상태"] == rv.UNREVIEWED for r in dated)                    # 시행일 글이 새 글이면 시행일 줄도 검수 전
+    effective = {"annex:별표35:effective"}
+    entries, errors = rv.decide(units, listed, file_rows(units, listed, accept=effective))
+    assert entries is None and errors and "annex:별표35:row:33" in " ".join(errors)    # 시행일 글만 검수하면 거절
+    every = effective | {r["단위"] for r in dated}
+    entries, errors = rv.decide(units, listed, file_rows(units, listed, accept=every))
+    assert errors == [] and len([e for e in entries if e.get("effective")]) == len(dated)
+    # 시행일 글이 검수 전인 동안은 2027-01-01 이 지나도 행33~38 은 연결하지 않는다
+    after = penalty.annex_edges(law["law_id"], "D", {**annexes[0], "metadata": {"document_blocks": blocks}}, set(law["known_articles"]), "2027-01-02", pr.load())[0]
+    assert all(e["type"] == "unparsed" for e in after)
+
+
+def test_k4_csv_preview_of_a_held_law_without_a_new_document_is_a_line_not_a_failure(tmp_path, monkeypatch):
+    db = make_db()
+    penalty.run_penalty_sync(db, apply=True, reviewed=pr.ACCEPT_ALL)
+    for row in db["law"].docs:
+        if (row.get("metadata") or {}).get("law_id") == "001872":
+            row["metadata"]["save_incomplete"] = True
+            if row.get("article_number") in {"109", "110", "116"}:
+                row["article_title"] = "제" + row["article_number"] + "조(정의)"          # 벌칙·과태료 조문이 하나도 없는 채 저장된 문서가 있다
+    summary = penalty.run_penalty_sync(db, apply=False, preview=True, reviewed=pr.ACCEPT_ALL)
+    assert summary.failed_targets == [] and summary.held_targets == ["relation:penalty:law:001872"]
+    rows = penalty.csv_rows(summary.previews[0])
+    assert rows[0][0] == "근로기준법" and rows[0][1] == "보류" and "저장이 덜 끝난" in rows[0][-1]
+    import argparse
+    from scripts.core.relations import cli
+    monkeypatch.setattr(cli, "_db", lambda: db)
+    out = tmp_path / "k4.csv"
+    return_code = cli.cmd_sync_penalty(argparse.Namespace(owner="", apply=False, scope="core", force=False, csv=str(out)))
+    assert out.exists()
+    assert return_code == 0
+
+
+def test_k5_k6_do_not_change_the_six_laws():
+    from tests.test_relation_penalty_rules import article_report
+    wrong, _more, matched = article_report()
+    assert wrong == [] and matched >= 100
+
+
+def test_k6_unmarked_article_in_the_detail_cell_makes_the_row_unparsed():
+    header = ("위반행위", "근거 법조문", "세부내용", "1차 위반(만원)", "2차 위반", "3차 위반")
+    cells = [{"row": 0, "column": c, "text": t} for c, t in enumerate(header)]
+    cells += [{"row": 1, "column": 0, "text": "가. 법 제3조를 위반한 경우", "row_span": 2}, {"row": 1, "column": 1, "text": "법 제175조제5항제1호", "row_span": 2},
+              {"row": 1, "column": 2, "text": "법 제5조를 위반하여 거짓으로 보고한 경우"}, {"row": 1, "column": 3, "text": "100"},
+              {"row": 1, "column": 4, "text": "200"}, {"row": 1, "column": 5, "text": "300"},
+              {"row": 2, "column": 2, "text": "그 밖의 경우"}, {"row": 2, "column": 3, "text": "10"}, {"row": 2, "column": 4, "text": "20"}, {"row": 2, "column": 5, "text": "30"}]
+    rows = {r["row"]: r for r in pt.parse_fine_schedule([{"kind": "table", "cells": cells}], {"3", "5", "175"})["rows"]}
+    assert rows[1]["refs"] is None and "표식 없이" in rows[1]["reason"]

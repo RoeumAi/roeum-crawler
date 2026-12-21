@@ -201,8 +201,9 @@ def annex_edges(law_id: str, decree_id: str, row: dict, known: set, today: Optio
                               "text": f"대상 제{ref['article']}조가 현행 법령에 없음: {line['text']}"[:200]})
                 continue
             edge = {**base, "relation": relation, "to": _ref(law_id, ref), **tag}
-            if ref.get("condition"):
-                edge["condition"] = ref["condition"]
+            conditions = [c for c in (ref.get("condition"), (entry or {}).get("condition")) if c]
+            if conditions:   # 검수 줄의 시행 조건(규모별 시행일 등)은 원문 조건 뒤에 잇는다
+                edge["condition"] = " / ".join(conditions)
             edges.append(edge)
     whole = not result["rows"]
     if whole:

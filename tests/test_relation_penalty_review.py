@@ -177,3 +177,72 @@ def test_daily_summary_warns_on_review_needed(monkeypatch):
             return {"updated": {"penalty": 1}, "held": 0, "failed": 0, "review_needed": [{"law": "L", "unit": "U"}]}
     monkeypatch.setattr("scripts.core.relations.penalty.run_penalty_sync", lambda db, **kw: Found())
     assert daily._with_penalty({"updated": {}, "held": 0, "failed": 0}, object())["review_needed"] == [{"law": "L", "unit": "U"}]
+
+
+def test_g4_condition_is_carried_on_the_link_and_joined_with_an_existing_one():
+    reviewed = pr.load()
+    law = next(x for x in REAL["laws"] if x["name"] == "산업안전보건법")
+    known, annex = set(law["known_articles"]), annex_of(law)[0]
+    edges = penalty.annex_edges(law["law_id"], "D", annex, known, "2027-01-01", reviewed)[0]
+    row33 = [e for e in edges if e["from"].get("row") == 33]
+    assert row33 and all(e["type"] == "과태료기준" and "2027. 1. 1.부터" in e["condition"] and "2028. 1. 1.부터" in e["condition"] for e in row33)
+    row32 = [e for e in edges if e["from"].get("row") == 32]
+    assert row32 and not any("2028" in str(e.get("condition")) for e in row32)
+    # 원문 조건이 있으면 이어 쓴다
+    entry = {"unit": "annex:별표35:row:40", "hash": "x", "condition": "추가"}
+    assert pr.Reviewed({"L": {"units": [entry]}}).signature("L") != pr.Reviewed({"L": {"units": [{**entry, "condition": "다름"}]}}).signature("L")
+    cond_edges = [e for e in edges if e.get("condition") and e["from"].get("row") in (40, 41, 131, 175)]
+    assert cond_edges and all(" / " not in e["condition"] for e in cond_edges)          # 검수 조건이 없는 행은 그대로
+
+
+def test_annex_rows_are_matched_by_text_so_an_inserted_row_only_flags_itself():
+    reviewed = pr.load()
+    law = next(x for x in REAL["laws"] if x["name"] == "산업안전보건법")
+    known, annex = set(law["known_articles"]), annex_of(law)[0]
+    base = penalty.annex_edges(law["law_id"], "D", annex, known, "2027-06-01", reviewed)[0]
+    blocks = copy.deepcopy(annex["metadata"]["document_blocks"])
+    table = next(b for b in blocks if b["kind"] == "table")
+    at = 76
+    source = [dict(c) for c in table["cells"] if c["row"] == at]
+    for cell in table["cells"]:
+        if cell["row"] >= at:
+            cell["row"] += 1
+    for cell in source:
+        table["cells"].append({**cell, "row": at, "text": cell["text"] + " 끼움" if cell["column"] == 0 else cell["text"]})
+    needed = []
+    edges = penalty.annex_edges(law["law_id"], "D", {**annex, "metadata": {"document_blocks": blocks}}, known, "2027-06-01", reviewed, needed)[0]
+    assert [n["row"] for n in needed] == [at]
+    shifted = [(e["from"]["row"], e["type"]) for e in edges if e["type"] != "unparsed" and e["from"]["row"] != at]
+    old = [(e["from"]["row"] + (1 if e["from"]["row"] >= at else 0), e["type"]) for e in base if e["type"] != "unparsed"]
+    assert sorted(shifted) == sorted(old)
+
+
+def test_penalty_accept_updates_only_the_file_and_is_idempotent(tmp_path, monkeypatch, capsys):
+    import argparse
+    from scripts.core.relations import cli
+    db = make_db()
+    monkeypatch.setattr(cli, "_db", lambda: db)
+    target = tmp_path / "reviewed.json"
+    before_db = copy.deepcopy(db["law"].docs), copy.deepcopy(db["law_relation"].docs)
+
+    def run(**kw):
+        args = argparse.Namespace(owner="001872", unit=[], effective="", condition="", file=str(target))
+        for key, value in kw.items():
+            setattr(args, key, value)
+        return cli.cmd_penalty_accept(args)
+    assert run(unit=["article:109:1"]) == 0
+    first = json.loads(target.read_text(encoding="utf-8"))["laws"]["001872"]["units"]
+    assert [u["unit"] for u in first] == ["article:109:1"] and first[0]["hash"].startswith("sha256:")
+    assert run() == 0                                          # 그 법 전체
+    allunits = json.loads(target.read_text(encoding="utf-8"))["laws"]["001872"]["units"]
+    assert allunits[0] == first[0] and len(allunits) > 1
+    snapshot = target.read_text(encoding="utf-8")
+    assert run() == 0 and target.read_text(encoding="utf-8") == snapshot      # 다시 해도 같은 파일
+    assert "새로 넣거나 바뀐 것 0개" in capsys.readouterr().out
+    assert run(unit=["annex:별표7:row:3"], effective="2030-01-01", condition="시험 조건") == 0
+    marked = [u for u in json.loads(target.read_text(encoding="utf-8"))["laws"]["001872"]["units"] if u.get("effective")]
+    assert marked and marked[0]["condition"] == "시험 조건"
+    assert (db["law"].docs, db["law_relation"].docs) == before_db                # DB 는 읽기만
+    # 목록으로 실제 동기화: 검수한 글만 연결
+    summary = penalty.run_penalty_sync(db, apply=False, reviewed=pr.load(str(target)))
+    assert summary.as_dict()["review_needed"] == [] or all(n["law"] == "근로기준법" for n in summary.review_needed)

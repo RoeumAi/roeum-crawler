@@ -23,6 +23,19 @@ def annex_row_unit(annex: str, row: int) -> str:
     return f"annex:{annex}:row:{row}"
 
 
+def annex_of(unit: str) -> Optional[str]:
+    """별표 행 단위(`annex:<별표>:row:<번호>`)면 별표 이름, 아니면 None. 행은 번호가 아니라 글(해시)로 맞춘다."""
+    if unit.startswith("annex:") and ":row:" in unit:
+        return unit[len("annex:"):unit.index(":row:")]
+    return None
+
+
+def entry_key(entry: dict) -> str:
+    """검수 줄 하나의 열쇠. 별표 행은 (별표, 해시) — 개정으로 행 번호가 밀려도 같은 글이면 같은 줄이다(번호는 표시용)."""
+    annex = annex_of(entry.get("unit", ""))
+    return f"annex:{annex}:{entry.get('hash')}" if annex is not None else entry.get("unit", "")
+
+
 def annex_effective_unit(annex: str) -> str:
     return f"annex:{annex}:effective"
 
@@ -39,8 +52,11 @@ class Reviewed:
         if self.accept_all:
             return {}
         digest = text_hash(text)
+        annex = annex_of(unit)
         for entry in (self.laws.get(law_id) or {}).get("units") or []:
-            if entry.get("unit") == unit and entry.get("hash") == digest:
+            if entry.get("hash") != digest:
+                continue
+            if entry.get("unit") == unit or (annex is not None and annex_of(entry.get("unit", "")) == annex):
                 return entry
         return None
 
@@ -48,7 +64,7 @@ class Reviewed:
         """그 법령의 검수 줄 전체의 해시. 목록이 바뀌면 저장 문서를 다시 계산하게 한다."""
         if self.accept_all:
             return "accept_all"
-        units = sorted((e.get("unit", ""), e.get("hash", ""), e.get("effective") or "") for e in (self.laws.get(law_id) or {}).get("units") or [])
+        units = sorted((entry_key(e), e.get("effective") or "", e.get("condition") or "") for e in (self.laws.get(law_id) or {}).get("units") or [])
         return text_hash(json.dumps(units, ensure_ascii=False))
 
 
@@ -86,12 +102,11 @@ def dump(laws: Dict[str, dict], path: str = PATH) -> None:
 
 
 def merge(laws: Dict[str, dict], law_id: str, name: str, units: List[dict]) -> Dict[str, dict]:
-    """같은 단위는 새 해시·`effective` 로 바꾸고 없는 단위는 더한다."""
+    """같은 열쇠(`entry_key`)는 새 줄로 바꾸고(번호만 바뀐 별표 행은 한 줄), 없는 것은 더한다. 넣은 순서를 지킨다."""
     law = laws.setdefault(law_id, {"name": name, "units": []})
     law["name"] = name
-    existing = {entry["unit"]: entry for entry in law["units"]}
+    merged: Dict[str, dict] = {entry_key(e): e for e in law["units"]}
     for unit in units:
-        existing[unit["unit"]] = unit
-    order = [entry["unit"] for entry in law["units"]] + [u["unit"] for u in units if u["unit"] not in [e["unit"] for e in law["units"]]]
-    law["units"] = [existing[key] for key in dict.fromkeys(order)]
+        merged[entry_key(unit)] = unit
+    law["units"] = list(merged.values())
     return laws

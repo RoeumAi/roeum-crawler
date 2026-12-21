@@ -132,21 +132,30 @@ def cmd_penalty_accept(args) -> int:
             print(f"없는 단위: {sorted(missing)}", file=sys.stderr)
             return 2
         units = [u for u in units if u["unit"] in wanted]
-    if args.effective:
+    if args.effective or args.condition:
         if not wanted:
-            print("--effective 는 --unit 과 함께 써야 합니다", file=sys.stderr)
+            print("--effective·--condition 은 --unit 과 함께 써야 합니다", file=sys.stderr)
             return 2
-        units = [{**u, "effective": args.effective} for u in units]
-    laws = penalty_reviewed.load_raw()
-    current = {e["unit"]: e for e in (laws.get(owner.law_id) or {}).get("units") or []}
-    changed = [u for u in units if current.get(u["unit"], {}).get("hash") != u["hash"] or current.get(u["unit"], {}).get("effective") != u.get("effective")]
+        units = [{**u, **({"effective": args.effective} if args.effective else {})} for u in units]
+    laws = penalty_reviewed.load_raw(args.file or penalty_reviewed.PATH)
+    current = {penalty_reviewed.entry_key(e): e for e in (laws.get(owner.law_id) or {}).get("units") or []}
+    if args.condition:
+        units = [{**u, "condition": args.condition} for u in units]
+    changed, seen = [], set()
+    for u in units:   # 별표 행은 글(해시)로 맞추므로 번호만 밀린 행은 바뀐 것이 아니고, 같은 글의 행은 한 줄이면 된다
+        key = penalty_reviewed.entry_key(u)
+        old = current.get(key, {})
+        if key in seen or (old.get("hash") == u["hash"] and old.get("effective") == u.get("effective") and old.get("condition") == u.get("condition")):
+            continue
+        seen.add(key)
+        changed.append(u)
     print(f"{owner.name}: 단위 {len(units)}개 중 새로 넣거나 바뀐 것 {len(changed)}개")
     for unit in changed[:50]:
         print(f"  {unit['unit']}  {unit['label']}" + (f"  (시행일 {unit['effective']})" if unit.get("effective") else ""))
     entries = [{k: v for k, v in u.items() if k != "text"} for u in changed]
     penalty_reviewed.merge(laws, owner.law_id, owner.name, entries)
-    penalty_reviewed.dump(laws)
-    print(f"{penalty_reviewed.PATH} 를 고쳤습니다(DB 쓰기 없음). PR 로 검토하세요.")
+    penalty_reviewed.dump(laws, args.file or penalty_reviewed.PATH)
+    print(f"{args.file or penalty_reviewed.PATH} 를 고쳤습니다(DB 쓰기 없음). PR 로 검토하세요.")
     return 0
 
 
@@ -247,6 +256,8 @@ def main(argv=None) -> int:
     accept.add_argument("--owner", required=True, help="법률 법령ID(예: 001766)")
     accept.add_argument("--unit", action="append", default=[], help="단위(예: article:110:1, annex:별표35:row33). 여러 번 가능, 비우면 그 법 전체")
     accept.add_argument("--effective", default="", help="--unit 의 별표 행 시행일(YYYY-MM-DD). 그날 전에는 연결하지 않는다")
+    accept.add_argument("--condition", default="", help="--effective 와 함께 쓰는 시행 조건 문구(연결의 condition 에 실린다)")
+    accept.add_argument("--file", default="", help="검수 목록 파일 경로(시험용, 비우면 scripts/core/relations/penalty_reviewed.json)")
     accept.set_defaults(func=cmd_penalty_accept)
     init = sub.add_parser("init-indexes", help="색인 생성(컬렉션도 이때 생긴다, 기본 미리 보기)")
     init.add_argument("--apply", action="store_true")

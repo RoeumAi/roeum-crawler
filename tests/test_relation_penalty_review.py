@@ -966,3 +966,48 @@ def test_n6_listed_annex_effective_entry_without_an_effective_text_now_holds_bac
             r["결정"] = rv.ACCEPT
     refused, errors = rv.decide(units, entries, only_row)
     assert refused is None and "삭제" in errors[0]
+
+
+# ---------------------------------------------------------------- 리뷰 11차
+def test_p1_owner_outside_the_core_scope_is_found_and_an_unknown_id_is_a_failure():
+    db = make_db()
+    found = penalty.run_penalty_sync(db, apply=False, owner_ids=["999001"], reviewed=pr.ACCEPT_ALL)
+    assert found.failed_targets == [] and found.counts["updated"] == 1 and found.previews[0]["owner"]["law_id"] == "999001"
+    missing = penalty.run_penalty_sync(db, apply=False, owner_ids=["999001", "123456"], reviewed=pr.ACCEPT_ALL)
+    assert missing.failed_targets == ["relation:penalty:law:123456"] and missing.counts["updated"] == 1
+
+
+def test_p1_cli_returns_a_nonzero_code_for_an_unknown_owner(tmp_path, monkeypatch):
+    import argparse
+    from scripts.core.relations import cli
+    monkeypatch.setattr(cli, "_db", lambda: make_db())
+    args = argparse.Namespace(owner="123456", apply=False, scope="core", force=False, csv="")
+    assert cli.cmd_sync_penalty(args) == 1
+
+
+def test_p2_csv_and_apply_together_are_refused(tmp_path, monkeypatch, capsys):
+    import argparse
+    from scripts.core.relations import cli
+    db = make_db()
+    monkeypatch.setattr(cli, "_db", lambda: db)
+    out = tmp_path / "x.csv"
+    args = argparse.Namespace(owner="", apply=True, scope="core", force=False, csv=str(out))
+    assert cli.cmd_sync_penalty(args) == 2 and not out.exists() and db["law_relation"].docs == []
+    assert "함께 쓸 수 없습니다" in capsys.readouterr().err
+
+
+def test_p3_effective_or_condition_on_an_unreviewed_row_without_a_decision_is_refused():
+    law, _a, annexes, _k = six(SAN)
+    inserted = insert_row(annexes[0]["metadata"]["document_blocks"], 33)
+    units = san_units(inserted)[1]
+    listed = listed_of(law)
+    rows = rv.export_rows(units, listed)
+    new = next(r for r in rows if r["상태"] == rv.UNREVIEWED)
+    new["시행일"] = "2030-01-01"                                      # 결정 칸은 비워 둔다
+    entries, errors = rv.decide(units, listed, rows)
+    assert entries is None and "결정에 '검수'" in errors[0]
+    rows = rv.export_rows(units, listed)
+    next(r for r in rows if r["상태"] == rv.UNREVIEWED)["조건"] = "조건만"
+    assert rv.decide(units, listed, rows)[0] is None
+    stale_case = rv.export_rows(units, listed)
+    assert rv.decide(units, listed, stale_case)[1] == []              # 적지 않으면 그대로 통과

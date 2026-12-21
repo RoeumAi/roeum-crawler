@@ -380,9 +380,14 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
     by_id = {o.law_id: o for o in everyone}
     resolver = build_resolver(everyone)
     store = RelationStore(database)
-    for owner in (o for o in load_owners(database, scope) if o.level == "법률"):
-        if owner_ids and owner.law_id not in owner_ids:
-            continue
+    if owner_ids:   # 지정한 법은 범위(core)와 상관없이 "all" 에서 찾는다(검수 파일 내보내기·받기와 같은 범위). 없는 법령ID 는 오류로 센다
+        candidates = [o for o in everyone if o.level == "법률" and o.law_id in owner_ids]
+        for missing in sorted(set(owner_ids) - {o.law_id for o in candidates}):
+            logger.warning("현행 법률을 찾지 못한 법령ID: %s", missing)
+            summary.failed_targets.append(f"relation:{KIND}:law:{missing}")
+    else:
+        candidates = [o for o in load_owners(database, scope) if o.level == "법률"]
+    for owner in candidates:
         target = f"relation:{KIND}:{owner.key}"
         new_doc = None
         hold_reason = None

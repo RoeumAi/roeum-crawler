@@ -88,10 +88,15 @@ def cmd_sync_case_body(args) -> int:
 def cmd_sync_penalty(args) -> int:
     """벌칙·과태료 연결(기본 미리 보기, 외부 호출 없음). `--csv` 로 간선 한 줄씩 검수표를 남긴다."""
     owner_ids = [o for o in args.owner.split(",") if o] if args.owner else None
+    if args.csv and args.apply:   # 검수 칸·검수 전 줄이 빠진 CSV 가 경고 없이 나오지 않게 둘을 함께 쓰지 못하게 한다
+        print("--csv 는 미리 보기 전용입니다 — --apply 와 함께 쓸 수 없습니다(아무것도 하지 않았습니다)", file=sys.stderr)
+        return 2
     summary = penalty.run_penalty_sync(_db(), apply=args.apply, scope=args.scope, owner_ids=owner_ids, force=args.force,
                                        preview=bool(args.csv) and not args.apply)   # CSV 는 검수 전 글도 파서 결과를 보여 주고 '검수' 칸에 표시한다
     mode = "저장" if args.apply else "미리 보기(쓰기 없음)"
     print(f"[{mode}] {summary.as_dict()}")
+    for target in summary.failed_targets:
+        print(f"  실패: {target}", file=sys.stderr)
     for found in summary.previews:
         counts = Counter(edge["type"] for edge in found["edges"])
         print(f"  {found['owner']['name']:<16} 간선 {found['counts']['edges']:>4} {dict(counts)} · "

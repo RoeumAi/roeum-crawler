@@ -77,8 +77,8 @@ def decide(units: List[dict], listed: List[dict], rows: List[dict]) -> Tuple[Opt
             continue
         if not decision:
             current = stored.get(key) or {}
-            if status == REVIEWED and ((current.get("effective") or "") != effective or (current.get("condition") or "") != condition):
-                errors.append(f"{where}: 시행일·조건을 바꾸려면 결정에 '검수'를 적어야 합니다")
+            if (current.get("effective") or "") != effective or (current.get("condition") or "") != condition:   # 검수 전·옛 줄에 적은 값도 조용히 버리지 않는다
+                errors.append(f"{where}: 시행일·조건을 적거나 바꾸려면 결정에 '검수'를 적어야 합니다")
             continue
         if decision == DELETE:
             if status != STALE or key not in stored or key in now:

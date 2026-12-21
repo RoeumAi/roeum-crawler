@@ -59,10 +59,29 @@ class ChainTest(unittest.TestCase):
         self.assertTrue(any(v.startswith("I5") for v in chain.check(between, {"n16"})))
         front = chain.link(stored + [r("n10", "d10", "2010-01-01")])
         self.assertEqual(chain.check(front, {"n10"}), [])
+        stored[1]["metadata"]["superseded_by"] = "d20"   # 이어 하기: 앞 저장 판본이 이미 새 판본을 가리킨다
         append = chain.link(stored + [r("n20", "d20", "2020-01-01")])
         self.assertEqual(chain.check(append, {"n20"}), [])
         fill = chain.link(stored + [r("n14b", "d14", "2014-01-01", art="2")])
         self.assertEqual(chain.check(fill, {"n14b"}), [])
+
+    def test_check_flags_i7_new_version_between_last_history_and_live(self):
+        """이슈 #134 예: V1·V2(연혁)·V3(현행) 중 V2 와 V3 사이에 V2' 가 오면 V2 가 아직 V3 을 가리켜 I7 로 막힌다."""
+        stored = [r("s14", "d14", "2014-01-01", version=1), r("s18", "d18", "2018-01-01", version=2, prev="s14")]
+        stored[0]["metadata"]["superseded_by"] = "d18"
+        stored[1]["metadata"]["superseded_by"] = "live21"
+        rows = chain.link(stored + [r("n19", "d19", "2019-01-01")])
+        found = chain.check(rows, {"n19"})
+        self.assertEqual([v[:2] for v in found], ["I7"])
+        self.assertIn("d18", found[0])
+        self.assertIn("d19", found[0])
+        self.assertIn("live21", found[0])
+
+    def test_check_i7_ignores_front_attach_and_second_new_version(self):
+        stored = [r("s18", "d18", "2018-01-01", version=1)]
+        stored[0]["metadata"]["superseded_by"] = "d19"
+        rows = chain.link(stored + [r("n19", "d19", "2019-01-01"), r("n20", "d20", "2020-01-01"), r("n10", "d10", "2010-01-01")])
+        self.assertEqual(chain.check(rows, {"n19", "n20", "n10"}), [])
 
     def test_check_flags_i1_i2_i3_i4(self):
         rows = [r("a", "d1", "2014-01-01", version=1), r("b", "d2", "2018-01-01", version=3, prev="zzz", history=False)]

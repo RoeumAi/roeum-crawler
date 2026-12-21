@@ -42,13 +42,13 @@
 
 ### 판본 사슬(`version`·`previous_version_id`)
 
-기존 행의 사슬은 **조문 행마다** `metadata.version`(정수)·`previous_version_id`(앞 행의 `_id`)다. 이 도구는 현행·보관 행은 바꾸지 않고, 저장된 **연혁 행**은 새 판본이 앞에 붙을 때 사슬 칸 3개(`version`·`current_version`·`previous_version_id`)만 다시 매긴다(본문·해시·`updated_at`·`effective_to`·`superseded_by` 불변). 같은 법령ID의 저장 연혁 행 전체와 새 행을 `scripts/core/law_history_chain.py` 한 함수로 다시 세우므로 몇 번 돌려도 같고 끊긴 사슬은 다음 실행이 고친다. 저장된 판본 **사이에 끼우는** 새 판본은 앞 판본의 종료일까지 고쳐야 해서 실패로 멈춘다(사슬 검사 I5). 미리 보기는 사슬 검사(I1~I6) 위반이 있으면 `--apply` 를 막는다.
+기존 행의 사슬은 **조문 행마다** `metadata.version`(정수)·`previous_version_id`(앞 행의 `_id`)다. 이 도구는 현행·보관 행은 바꾸지 않고, 저장된 **연혁 행**은 새 판본이 앞에 붙을 때 사슬 칸 3개(`version`·`current_version`·`previous_version_id`)만 다시 매긴다(본문·해시·`updated_at`·`effective_to`·`superseded_by` 불변). 같은 법령ID의 저장 연혁 행 전체와 새 행을 `scripts/core/law_history_chain.py` 한 함수로 다시 세우므로 몇 번 돌려도 같고 끊긴 사슬은 다음 실행이 고친다. 저장된 판본 **사이에 끼우는** 새 판본은 앞 판본의 종료일(`effective_to`)·다음 판본(`superseded_by`)까지 고쳐야 해서 실패로 멈춘다. 연혁 판본끼리 사이에 끼는 경우는 I5, 새 판본 바로 앞 저장 연혁 판본의 `superseded_by` 가 그 새 판본이 아닌 경우(마지막 연혁 판본과 현행 사이에 끼는 경우 포함)는 I7 이 잡는다. 앞 저장 판본이 이미 새 판본을 가리키는 이어 하기는 통과한다. 이 도구는 저장 행의 `effective_to`·`superseded_by` 를 고치지 않고 차단만 한다. 미리 보기는 사슬 검사(I1~I7) 위반이 있으면 `--apply` 를 막는다.
 
 - 한 법령의 시행본을 시행일 순으로 세우고, 같은 조번호의 앞 시행본 행 `_id` 를 `previous_version_id` 로 잇는다. 가장 오래된 행은 `None`, `version` 은 1부터다(`current_version` 도 같은 값).
   조문이 없다가 다시 생긴 경우는 가장 최근에 있던 행에 잇는다.
 - 가장 오래된 **기존(현행 쪽) 행의 `previous_version_id` 는 채우지 않는다.** 기존 행을 고치지 않는 것이 이 작업의 안전 조건이고, 읽는 쪽이 실제로 쓰는 연결 키는 `(law_id, article_number, effective)` 이다
   (`previous_version_id` 는 읽는 코드가 없고 기존 행에서도 대부분 비어 있다). 그래서 `version` 번호는 이 법령의 옛 판본 안에서만 순서 의미를 가지며, 시간 순서는 항상 `effective` 로 판단한다.
-- 이미 저장된 시행본보다 **앞선 새 시행본**(예: 기준일 시행본이 뒤늦게 앞에 붙는 경우)은 `version` 이 밀려 저장 행을 고쳐야 하므로, 이 도구는 그 법령을 계획 실패로 멈춘다(기존 행 불변). 해결은 별도 지시(저장 행 사슬 정리)로 한다.
+- 이미 저장된 시행본보다 **앞선 새 시행본**(예: 기준일 시행본이 뒤늦게 앞에 붙는 경우)은 저장 연혁 행의 사슬 칸 3개만 다시 매겨 붙인다(위 설명). 멈추는 것은 저장된 판본 **사이·뒤에 끼는** 새 시행본이다(I5·I7, 기존 행 불변). 해결은 별도 지시(저장 행 종료일·다음 판본 정리)로 한다.
 - 대신 시행본 단위 연결을 옛 행에 남긴다: `effective_to`(다음 시행본 시행일 전날), `superseded_by`(다음 시행본 doc_id). 가장 최근 옛 판본은 DB 에 이미 있는 그 뒤 시행본(같은 법령ID 의 가장 이른 이후 `effective`)을 가리킨다.
 
 ### 이미 있는 행과 겹칠 때

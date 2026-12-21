@@ -251,6 +251,13 @@ def _match(filter_, doc):
     return True
 
 
+def point_next(law, prev_mst, next_doc_id):
+    """저장된 시행본의 다음 판본(superseded_by)을 새 시행본으로 맞춘다 — 이어 하기 상태(I7: 새 판본 바로 앞 저장 판본이 그 판본을 가리켜야 통과)."""
+    for d in law.docs:
+        if str(d["doc_id"]).startswith(f"{prev_mst}-"):
+            d["metadata"]["superseded_by"] = next_doc_id
+
+
 class FakeLaw:
     def __init__(self, docs=None):
         self.docs = list(docs or [])
@@ -674,6 +681,7 @@ class RunTest(unittest.TestCase):
         law = FakeLaw()
         with tempfile.TemporaryDirectory() as tmp:
             self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            point_next(law, "102", "104-20190101")
             result, lines = self.run_it(law, Api(True), apply=True, backup=str(Path(tmp) / "again.jsonl"))
             self.assertEqual(result["total"]["failed"], 0, lines)
         by = {d["doc_id"]: d for d in law.docs if d["article_number"] == "1"}
@@ -686,12 +694,27 @@ class RunTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 backfill.parse_args(["--undo", "z", *extra])
 
-    def test_new_versions_after_stored_ones_are_still_added(self):
+    def test_new_version_after_last_stored_one_without_pointer_fails_plan(self):
+        """I7: 마지막 저장 연혁 판본의 다음 판본이 새 판본이 아니면(여기선 없음) 그 사이에 낀 것이라 멈춘다. 저장 행은 그대로."""
         law = FakeLaw()
         api = FakeApi()
         api.history = [row("101", "20160101", promulgated="20151201", number="1")]
         with tempfile.TemporaryDirectory() as tmp:
             self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b.jsonl"))
+            api.history = FakeApi().history[:2]
+            result, lines = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
+        self.assertTrue(result.get("aborted"))
+        self.assertEqual(law.inserted, 1)
+        self.assertTrue(any("I7" in line and "끼어듦" in line for line in lines), lines)
+
+    def test_new_versions_after_stored_ones_are_added_when_pointer_matches(self):
+        """이어 하기: 앞 저장 판본이 이미 새 판본을 가리키면 통과해 새 행이 붙는다."""
+        law = FakeLaw()
+        api = FakeApi()
+        api.history = [row("101", "20160101", promulgated="20151201", number="1")]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b.jsonl"))
+            point_next(law, "101", "102-20180320")
             api.history = FakeApi().history[:2]
             result, _ = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b2.jsonl"))
         self.assertEqual((result["total"]["failed"], law.inserted), (0, 2))
@@ -865,6 +888,7 @@ class RunTest(unittest.TestCase):
         law = FakeLaw()
         with tempfile.TemporaryDirectory() as tmp:
             self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            point_next(law, "104", "105-20200101")
             result, lines = self.run_it(law, Api(True), backup=None)
         self.assertEqual((result["total"]["failed"], result["total"]["no_body"]), (0, 1), lines)
 
@@ -888,6 +912,7 @@ class RunTest(unittest.TestCase):
         law = FakeLaw()
         with tempfile.TemporaryDirectory() as tmp:
             self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            point_next(law, "102", "104-20190101")
             v2 = {d["article_number"]: d for d in law.docs if "102" in str(d["doc_id"])}
             result, lines = self.run_it(law, Api(True), apply=True, backup=str(Path(tmp) / "again.jsonl"))
         self.assertEqual(result["total"]["failed"], 0, lines)
@@ -905,6 +930,7 @@ class RunTest(unittest.TestCase):
         law = FakeLaw()
         with tempfile.TemporaryDirectory() as tmp:
             self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            point_next(law, "102", "104-20190101")
         for d in law.docs:
             if "102" in str(d["doc_id"]):
                 d["metadata"]["version"] = None
@@ -918,6 +944,7 @@ class RunTest(unittest.TestCase):
         law = FakeLaw()
         with tempfile.TemporaryDirectory() as tmp:
             self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            point_next(law, "102", "104-20190101")
         parent = next(d for d in law.docs if "102" in str(d["doc_id"]))
         child = copy.deepcopy(parent)
         child["_id"] = "child-1"
@@ -943,6 +970,7 @@ class RunTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.run_it(law, NoNew(), backup=None)  # 미리 보기만: V2 본체 없음이라 첫 실행은 아무것도 안 넣음
             self.run_it(law, Api(False), apply=True, backup=str(Path(tmp) / "first.jsonl"))
+            point_next(law, "102", "104-20190101")
             fuller = Api(True)
             fuller.no_body = False
             self.run_it(law, fuller, apply=True, backup=str(Path(tmp) / "second.jsonl"))

@@ -11,7 +11,7 @@ from collections import defaultdict
 
 CHAIN_FIELDS = ("version", "current_version", "previous_version_id")
 STORED_PROJECTION = {"doc_id": 1, "chunk_id": 1, "article_number": 1, "metadata.law_id": 1, "metadata.effective": 1,
-                     "metadata.history": 1, **{f"metadata.{k}": 1 for k in CHAIN_FIELDS}}
+                     "metadata.history": 1, "metadata.superseded_by": 1, **{f"metadata.{k}": 1 for k in CHAIN_FIELDS}}
 
 
 def _meta(row: dict) -> dict:
@@ -59,7 +59,7 @@ def plan_chain(stored: list[dict], candidates: list[dict]) -> tuple[list[dict], 
 
 
 def check(rows: list[dict], new_ids=frozenset()) -> list[str]:
-    """사슬 검사 I1~I5. 위반 설명 목록(없으면 빈 목록). rows 는 사슬을 다시 세운 결과(저장 연혁 행 + 새 행)."""
+    """사슬 검사 I1~I5, I7. 위반 설명 목록(없으면 빈 목록). rows 는 사슬을 다시 세운 결과(저장 연혁 행 + 새 행)."""
     out: list[str] = []
     new_ids = {str(i) for i in new_ids}
     law_ids = {str(_meta(r).get("law_id")) for r in rows}
@@ -89,6 +89,14 @@ def check(rows: list[dict], new_ids=frozenset()) -> list[str]:
     for doc in {r.get("doc_id") for r in rows} - stored_docs:
         if any(effective[s] < effective[doc] for s in stored_docs) and any(effective[s] > effective[doc] for s in stored_docs):
             out.append(f"I5 저장된 판본 사이에 끼우는 새 판본: {doc}")
+    # I7: 새 시행본 바로 앞이 저장된 연혁 시행본 P 이면 P 의 다음 판본(superseded_by)이 그 새 시행본이어야 한다.
+    # 마지막 연혁 판본과 현행 사이에 끼는 경우도 잡는다(I5 는 연혁 행끼리만 본다). 행을 고치는 기능은 없다 — 차단만 한다.
+    docs = sorted({r.get("doc_id") for r in rows}, key=lambda d: (effective[d], str(d)))
+    for before, doc in zip(docs, docs[1:]):
+        if doc in stored_docs or before not in stored_docs:
+            continue
+        for found in sorted({str(_meta(r).get("superseded_by")) for r in rows if r.get("doc_id") == before} - {str(doc)}):
+            out.append(f"I7 저장된 판본 {before} 다음에 새 판본 {doc}가 끼어듦 — {before}의 종료일·다음 판본({found})을 고쳐야 한다")
     return out
 
 

@@ -767,6 +767,57 @@ class RunTest(unittest.TestCase):
         self.assertFalse(again.get("aborted"))
         self.assertEqual(law.inserted, inserted)
 
+    def test_limit_versions_then_full_run_uses_the_next_version_of_the_uncut_list(self):
+        """리뷰 2차 1: 101·102·104 + 현행 200 에서 --limit-versions 1 은 101 의 다음 판본을 자르기 전 목록(102)으로 정한다. 이어서 전체를 넣을 수 있다."""
+        law = FakeLaw([self._daily_row("200", "2020-01-01")])
+        api = FakeApi()
+        api.history = [row("101", "20160101", promulgated="20151201", number="1"),
+                       row("102", "20180320", promulgated="20180320", number="2"),
+                       row("104", "20190101", promulgated="20181201", number="3")]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, api, apply=True, backup=str(Path(tmp) / "a.jsonl"), limit_versions=1)
+            first = [d for d in law.docs if d["doc_id"].startswith("101-")][0]["metadata"]
+            self.assertEqual((first["effective_to"], first["superseded_by"]), ("2018-03-19", "102-20180320"))
+            result, lines = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b.jsonl"))
+        self.assertEqual(result["total"]["failed"], 0, lines)
+        self.assertEqual({d["doc_id"] for d in law.docs if d["metadata"].get("history")}, {"101-20160101", "102-20180320", "104-20190101"})
+
+    def test_limit_versions_uses_the_overlapping_doc_id_of_the_next_version(self):
+        law = FakeLaw([self._daily_row("102", "2018-03-20")])
+        api = FakeApi()
+        api.history = [row("101", "20160101", promulgated="20151201", number="1"),
+                       row("102", "20180320", promulgated="20180320", number="2")]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_it(law, api, apply=True, backup=str(Path(tmp) / "a.jsonl"), limit_versions=1)
+        meta = [d for d in law.docs if d["doc_id"].startswith("101-")][0]["metadata"]
+        self.assertEqual((meta["effective_to"], meta["superseded_by"]), ("2018-03-19", "102"))
+
+    def test_archived_row_of_an_older_version_is_not_in_the_chain_and_apply_finishes(self):
+        """리뷰 2차 2: 보관 행 101(history 아님)·연혁 104·현행 200 에 102 를 새로 넣어도 막히지 않고, 사슬은 연혁 행끼리만 이어진다(--apply 까지)."""
+        law = FakeLaw([self._daily_row("200", "2020-01-01")])
+        api = FakeApi()
+        with tempfile.TemporaryDirectory() as tmp:
+            api.history = [row("101", "20160101", promulgated="20151201", number="1")]
+            self.run_it(law, api, apply=True, backup=str(Path(tmp) / "a.jsonl"))
+            api.history = [row("104", "20190101", promulgated="20181201", number="3")]
+            self.run_it(law, api, apply=True, backup=str(Path(tmp) / "b.jsonl"))
+            for d in law.docs:
+                if d["doc_id"].startswith("101-"):
+                    d["metadata"].pop("history", None)                 # 101 은 연혁 행이 아니라 보관 행으로 남은 상태
+            api.history = [row("101", "20160101", promulgated="20151201", number="1"),
+                           row("102", "20180320", promulgated="20180320", number="2"),
+                           row("104", "20190101", promulgated="20181201", number="3")]
+            result, lines = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "c.jsonl"))
+            self.assertEqual(result["total"]["failed"], 0, lines)
+            self.assertFalse(result.get("aborted"))
+            again, lines = self.run_it(law, api, apply=True, backup=str(Path(tmp) / "d.jsonl"))
+        self.assertEqual(again["total"]["failed"], 0, lines)
+        by_doc = {d["doc_id"]: d for d in law.docs if d["article_number"] == "1"}
+        v102, v104 = by_doc["102-20180320"], by_doc["104-20190101"]
+        self.assertEqual((v102["metadata"]["version"], v102["metadata"]["previous_version_id"]), (1, None))
+        self.assertEqual((v104["metadata"]["version"], v104["metadata"]["previous_version_id"]), (2, v102["_id"]))
+        self.assertNotIn("history", by_doc["101-20160101"]["metadata"])           # 보관 행은 건드리지 않았다
+
     def test_new_version_between_last_stored_and_a_daily_overlap_version_fails_plan(self):
         """막을 경우: 마지막 연혁(종료일이 겹친 판본 앞날)과 겹친 판본 사이에 새 판본이 끼면 멈춘다."""
         law = FakeLaw([self._daily_row("200", "2020-01-01")])

@@ -854,3 +854,13 @@ def test_m3_effective_line_that_matches_no_paragraph_makes_the_article_unparsed_
     assert pr.text_hash(pt.article_units(dated)[0]) != pr.text_hash(pt.article_units(plain)[0])
     edges = penalty.article_edges("L", {"article_number": "1", "content": dated}, {"1", "5"}, TODAY, pr.ACCEPT_ALL)[0]
     assert [e["type"] for e in edges] == ["unparsed"]
+
+
+def test_m3_one_unmatched_target_among_several_is_enough():
+    body = "제1조(벌칙) ① 제5조를 위반한 자는 3년 이하의 징역에 처한다.\n② 제6조를 위반한 자는 1년 이하의 징역에 처한다."
+    known = {"1", "5", "6"}
+    ok = body + "\n[시행일: 2027. 1. 1.] 제1조제1항, 제1조제2항"
+    mixed = body + "\n[시행일: 2027. 1. 1.] 제1조제1항, 제1조제3항"
+    assert pt.unmatched_effective_lines(ok) == []
+    assert [e["type"] for e in pt.parse_penalties(mixed, TODAY, known)] == ["unparsed"]
+    assert all("제1조제3항" in text for text in pt.article_units(mixed).values())

@@ -601,10 +601,10 @@ def _body_without_effective(content: str) -> str:
 
 
 def unmatched_effective_lines(content: str) -> List[str]:
-    """M3: 대상(`제N조제M항…`)을 읽었는데 그 조의 항·호 어디에도 맞지 않는 시행일 줄들."""
+    """M3: 대상(`제N조제M항…`)을 읽었는데 그 조의 항·호 어디에도 맞지 않는 대상이 하나라도 있는 시행일 줄들."""
     origins = [{"paragraph": p["paragraph"], "item": p["item"]} for p in split_provisions(_body_without_effective(content))]
     return [text for text, refs in effective_lines(content)
-            if refs and not any(_covering(o, [ref]) for ref in refs for o in origins)]
+            if refs and not all(any(_covering(o, [ref]) for o in origins) for ref in refs)]
 
 
 def article_units(content: str) -> Dict[int, str]:

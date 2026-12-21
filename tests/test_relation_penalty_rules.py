@@ -288,3 +288,39 @@ def test_15_life_imprisonment_stays_in_the_sanction():
 
 def test_parser_version_is_raised():
     assert pt.PENALTY_PARSER_VERSION == 3        # 10·11·16·17번(저장·동기화)은 test_relation_penalty.py 의 S1~S4 시험이 맡는다
+
+
+# ---------------------------------------------------------------- 리드 보탬: 합친 칸 하위 행은 세부내용의 자기 조문이 먼저(합성 문장)
+def merged(group_cell, details):
+    """합친 위반행위·근거 칸 아래 세부내용 행들. details = [(세부내용, 금액 or None)]."""
+    count = len(details)
+    rows = []
+    for i, (detail, amount) in enumerate(details):
+        rows.append([(group_cell, count) if i == 0 else None, ("법 제175조제4항제3호", count) if i == 0 else None, detail,
+                     *([amount, amount, amount] if amount else ["", "", ""])])
+    return table(rows)
+
+
+def test_merged_sub_row_uses_its_own_article_not_the_whole_group():
+    rows = lines(merged("저. 법 제42조제1항ㆍ제5항ㆍ제6항을 위반하여 서류를 내지 않은 경우",
+                        [("1) 법 제42조제1항을 위반하여 제출하지 않은 경우", None), ("2) 법 제42조제5항을 위반하여 갖추어 두지 않은 경우", "300"),
+                         ("3) 법 제42조제6항을 위반하여 변경하지 않은 경우", None), ("가) 변경하지 않은 경우", "1000")]))
+    assert [(r[2], r[3]) for r in rows] == [([("violation", "42", 5, None)], ["300", "300", "300"]),
+                                            ([("violation", "42", 6, None)], ["1000", "1000", "1000"])]    # 가)는 바로 위 3)의 조문
+
+
+def test_sub_row_with_front_back_part_keeps_the_part_and_a_row_citing_a_non_law_article_is_unparsed():
+    rows = lines(merged("모. 법 제49조제1항에 따른 명령을 위반하여 계획을 시행하지 않은 경우",
+                        [("1) 법 제49조제1항 전단에 따라 계획을 수립ㆍ시행하지 않은 경우", "500"), ("2) 제37조를 위반하여 회의를 개최하지 않은 경우", "50")]))
+    assert rows[0][2] == [("basis", "49", 1, "전단")] and rows[1][2] is None            # '법' 없는 제37조는 연결하지 않는다
+
+
+def test_second_level_row_whose_own_article_is_not_a_sentence_is_unparsed():
+    rows = lines(merged("저. 법 제42조를 위반한 경우", [("1) 법 제42조제1항을 위반한 경우", None), ("가) 법 제42조제1항제1호 또는 제2호에 해당하는 사업주", "300")]))
+    assert rows[0][2] is None
+
+
+def test_every_link_carries_the_text_of_its_clause():
+    [edge] = fine("제9조(과태료)\n① 제3조를 위반한 자에게는 100만원 이하의 과태료를 부과한다.")
+    assert edge["text"].startswith("제3조를 위반한 자")
+    assert all("text" in r for r in pt.parse_fine_schedule(merged("가. 법 제3조를 위반한 경우", [("", "10")]))["rows"])

@@ -118,18 +118,18 @@ def annex_edges(law_id: str, decree_id: str, row: dict, known: set) -> tuple:
             origin["sub"] = line["sub"]
         if line["refs"] is None or line["basis"] is None:
             reason = line["reason"] if line["refs"] is None else line["basis_reason"]
-            edges.append({"type": "unparsed", "from": origin, "reason": reason, "text": f"{reason}: {line['violation']}"[:200]})
+            edges.append({"type": "unparsed", "from": origin, "reason": reason, "text": f"{reason}: {line['text']}"[:200]})
             continue
         if line["basis"]["article"] not in known:
             edges.append({"type": "unparsed", "from": origin, "reason": "근거 조가 현행 법령에 없음",
-                          "text": f"근거 제{line['basis']['article']}조가 현행 법령에 없음: {line['violation']}"[:200]})
+                          "text": f"근거 제{line['basis']['article']}조가 현행 법령에 없음: {line['text']}"[:200]})
             continue
-        base = {"type": "과태료기준", "from": origin, "basis": line["basis"], "violation": line["violation"],
+        base = {"type": "과태료기준", "from": origin, "basis": line["basis"], "text": line["text"],
                 "amount_text": line["amount_text"], "amounts": line["amounts"], "unit": line["unit"]}
         for relation, ref in line["refs"]:
             if ref["article"] not in known:   # S4: 조용히 버리지 않는다
                 edges.append({"type": "unparsed", "from": origin, "reason": "대상 조가 현행 법령에 없음",
-                              "text": f"대상 제{ref['article']}조가 현행 법령에 없음: {line['violation']}"[:200]})
+                              "text": f"대상 제{ref['article']}조가 현행 법령에 없음: {line['text']}"[:200]})
                 continue
             edge = {**base, "relation": relation, "to": _ref(law_id, ref)}
             if ref.get("condition"):
@@ -318,7 +318,7 @@ def csv_rows(document: dict) -> List[List[str]]:
             row = f"{origin.get('row')}" + (f"-{origin['sub']}" if origin.get("sub") is not None else "")
             source = f"{origin.get('key')} 행{row}(근거 {_clause(edge.get('basis'))})"
             sanction = ("/".join(edge["amounts"]) + edge["unit"]) if edge.get("amounts") else " / ".join(edge.get("amount_text") or [])
-            text = edge["violation"]
+            text = edge["text"]
         else:
             source = _clause(origin) if origin.get("key") is None else f"{origin.get('key')} 행{origin.get('row')}"
             sanction = edge.get("sanction", "")

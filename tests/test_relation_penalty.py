@@ -269,8 +269,8 @@ def test_cli_apply_writes_only_penalty_documents(monkeypatch):
     assert [d["kind"] for d in db["law_relation"].docs] == ["penalty"]
 
 
-def test_penalty_step_is_off_by_default_and_wired_when_on(monkeypatch):
-    assert config.RELATION_SYNC.penalty is False and config.RelationSyncConfig().penalty is False
+def test_penalty_step_is_on_by_default_and_skipped_when_off(monkeypatch):
+    assert config.RELATION_SYNC.penalty is True
 
     class Done:
         def __init__(self, data):
@@ -284,9 +284,10 @@ def test_penalty_step_is_off_by_default_and_wired_when_on(monkeypatch):
     monkeypatch.setattr("scripts.core.relations.sync.run_sync", lambda db, **kw: Done({"updated": {"delegation": 1}, "held": 0, "failed": 0}))
     monkeypatch.setattr("scripts.core.relations.penalty.run_penalty_sync",
                         lambda db, **kw: seen.update(kw) or Done({"updated": {"penalty": 2}, "held": 1, "failed": 0}))
+    monkeypatch.setattr(daily, "RELATION_SYNC", config.RelationSyncConfig(penalty=False))
     assert "penalty" not in daily.run()          # 꺼짐: 벌칙 단계를 부르지 않는다
     assert seen == {}
-    monkeypatch.setattr(daily, "RELATION_SYNC", config.RelationSyncConfig(enabled=True, penalty=True))
+    monkeypatch.setattr(daily, "RELATION_SYNC", config.RELATION_SYNC)      # 운영 설정 그대로
     result = daily.run()
     assert seen["apply"] is True and result["updated"] == {"delegation": 1, "penalty": 2} and result["held"] == 1
 

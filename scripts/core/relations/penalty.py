@@ -1,7 +1,7 @@
 """벌칙·과태료 관계(설계 5-4 C, 2026-12-21 계획 3-5): `law` 의 벌칙·과태료 조문과 시행령 과태료 부과기준 별표 → `law_relation` 의 `penalty` 문서.
 
 주인은 법률 하나다(`_id = penalty:law:{법령ID}`). **외부 호출 0**, `law` 는 읽기만 한다(`law`·`adrule` 에 한 칸도 쓰지 않는다).
-수동 `manual.py relation:sync --kind penalty`(기본 미리 보기)와 일일 단계(`RelationSyncConfig.penalty`, 기본 꺼짐)가 같은 함수를 쓴다.
+수동 `manual.py relation:sync --kind penalty`(기본 미리 보기)와 일일 단계(`RelationSyncConfig.penalty`, 2026-12-22 부터 켜짐)가 같은 함수를 쓴다.
 확정하지 못하는 연결은 만들지 않고 `unparsed` 로 남긴다. 파서 판은 `penalty_text.PENALTY_PARSER_VERSION`(공용 `doc.PARSER_VERSION` 과 별개).
 """
 import hashlib

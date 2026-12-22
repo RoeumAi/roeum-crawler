@@ -24,6 +24,7 @@ def test_daily_rechecks_every_owner_and_keeps_the_shrink_guard(monkeypatch):
         def as_dict(self):
             return {"updated": {}}
 
+    monkeypatch.setattr(daily, "RELATION_SYNC", config.RelationSyncConfig(penalty=False))   # 위임·체계도 단계만 본다(벌칙 단계는 test_relation_penalty)
     monkeypatch.setattr("scripts.core.database.mongo_client.get_mongo_db", lambda: "db")
     monkeypatch.setattr("scripts.core.relations.sync.run_sync", lambda db, **kw: seen.update(kw) or Done())
     assert daily.run() == {"updated": {}}

@@ -298,7 +298,7 @@ class RelationSyncConfig:
     scope: str = "core"             # 일일 단계는 "core"(핵심 18건)만 된다. 전체("all")는 수동 relation:sync 로
     pause_seconds: float = 1.0      # Open API 호출 사이 간격
     time_budget_seconds: int = 20 * 60
-    penalty: bool = False           # 벌칙·과태료 연결(penalty). 운영 미리 보기·검수·저장 뒤에 켠다(외부 호출 없음)
+    penalty: bool = True            # 벌칙·과태료 연결(penalty, 외부 호출 없음). 운영 저장·검수를 마치고 2026-12-22 에 켰다. 글이 바뀐 항·행은 연결을 빼고 검수 알림만 낸다
 
 
 RELATION_SYNC = RelationSyncConfig()

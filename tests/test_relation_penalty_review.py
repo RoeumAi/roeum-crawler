@@ -112,6 +112,8 @@ def test_g2_a_changed_reviewed_list_recomputes_even_when_the_law_text_is_the_sam
     db = make_db()
     penalty.run_penalty_sync(db, apply=True, reviewed=pr.ACCEPT_ALL)
     assert penalty.run_penalty_sync(db, apply=True, reviewed=pr.ACCEPT_ALL).counts["unchanged"] == 1
+    seen = penalty.run_penalty_sync(db, apply=False, preview=True, reviewed=pr.Reviewed({"001872": {"units": []}}))
+    assert seen.as_dict()["links_removed"] > 0       # 미리 보기도 실제로 빠질 수를 보인다
     again = penalty.run_penalty_sync(db, apply=True, reviewed=pr.Reviewed({"001872": {"units": []}}))
     assert again.counts["unchanged"] == 0 and again.held_targets == [] and again.counts["updated"] == 1    # M2: 검수 전이라 빠진 연결은 급감 보류가 아니다
     assert again.review_needed and penalty._links(db["law_relation"].docs[0]) == 0

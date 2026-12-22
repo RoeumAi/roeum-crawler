@@ -124,7 +124,7 @@ def _penalty_units(args):
     owner = found[0]
     articles, annexes, known, _skipped, incomplete = penalty._read(database, owner, penalty._decree_of(owner, build_resolver(owners), by_id))
     if incomplete:
-        print("저장이 덜 끝난 행이 있어 검수 단위를 만들 수 없습니다", file=sys.stderr)
+        print("저장이 덜 끝난 행이 있거나 현행 판본이 둘 이상이라(현행 재계산 확인) 검수 단위를 만들 수 없습니다", file=sys.stderr)
         return None, None, None, None
     path = args.list or penalty_reviewed.PATH
     laws = penalty_reviewed.load_raw(path)

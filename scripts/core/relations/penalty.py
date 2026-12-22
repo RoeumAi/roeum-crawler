@@ -491,7 +491,7 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
             summary.counts["unchanged"] += 1
             continue
         summary.counts["updated"] += 1
-        summary.counts["links_removed"] += len(_link_keys(existing) - _link_keys(new_doc))   # 별표 시행일 글처럼 단위 하나로 여러 연결이 빠질 때도 규모가 보이게
+        summary.counts["links_removed"] += len(_link_keys(existing) - _link_keys(checked))   # 별표 시행일 글처럼 단위 하나로 여러 연결이 빠질 때도 규모가 보이게
         summary.counts["documents"] += 1
         summary.counts["edges"] += new_doc["counts"]["edges"]
         summary.counts["unparsed"] += new_doc["counts"]["unresolved"]

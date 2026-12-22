@@ -40,7 +40,8 @@ class PenaltySummary:
                 "held": len(self.held_targets), "failed": len(self.failed_targets), "failed_targets": self.failed_targets,
                 "held_targets": self.held_targets, "skipped": dict(self.skipped), "documents": self.counts["documents"],
                 "edges": self.counts["edges"], "unparsed": self.counts["unparsed"],
-                "annexes_unread": self.counts["annexes_unread"], "annexes_skipped": self.counts["annexes_skipped"], "review_needed": self.review_needed, "bytes": self.bytes}
+                "annexes_unread": self.counts["annexes_unread"], "annexes_skipped": self.counts["annexes_skipped"], "review_needed": self.review_needed,
+                "links_removed": self.counts["links_removed"], "bytes": self.bytes}
 
 
 def _title_of(article_title: str) -> str:
@@ -476,6 +477,7 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
             summary.counts["unchanged"] += 1
             continue
         summary.counts["updated"] += 1
+        summary.counts["links_removed"] += max(0, _links(existing) - _links(new_doc))   # 별표 시행일 글처럼 단위 하나로 여러 연결이 빠질 때도 규모가 보이게
         summary.counts["documents"] += 1
         summary.counts["edges"] += new_doc["counts"]["edges"]
         summary.counts["unparsed"] += new_doc["counts"]["unresolved"]

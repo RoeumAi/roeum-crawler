@@ -201,7 +201,7 @@ def relation_line(relation: dict | None) -> tuple[str | None, bool]:
              f"판례 {_n(updated, 'case_citation')}"]
     line = f"🔗 관계 {'·'.join(parts)} 갱신, 보류 {held}, 실패 {failed}"
     if relation.get("maintenance"):
-        line += " (법제처 점검으로 건너뜀)"
+        line += " (위임·체계도는 법제처 점검으로 건너뜀)"
     if relation.get("stopped_early"):
         line += " (시간 예산 초과로 중단)"
     pending, removed = _n(relation, "pending"), len(relation.get("removed_targets") or [])
@@ -219,7 +219,10 @@ def relation_line(relation: dict | None) -> tuple[str | None, bool]:
     if review:
         shown = ", ".join(f"{r.get('law', '')} {r.get('unit', '')}" for r in review[:3])
         line += f" · ⚠️ 벌칙 검수 전 글 {len(review)}건 연결 안 함({shown}{' 외' if len(review) > 3 else ''})"
-    return line, bool(held or failed or removed or review or _n(relation, "pending_new") or relation.get("stopped_early"))
+    lost = _n(relation.get("penalty") or {}, "links_removed")
+    if lost:
+        line += f" · ⚠️ 벌칙 연결 {lost}건 줄어듦"
+    return line, bool(held or failed or removed or review or lost or _n(relation, "pending_new") or relation.get("stopped_early"))
 
 
 DATAGOKR_NAMES = {"rulings": "산재 판결문", "disease": "질병판정서", "review": "심사결정서"}

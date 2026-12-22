@@ -115,6 +115,7 @@ def test_g2_a_changed_reviewed_list_recomputes_even_when_the_law_text_is_the_sam
     again = penalty.run_penalty_sync(db, apply=True, reviewed=pr.Reviewed({"001872": {"units": []}}))
     assert again.counts["unchanged"] == 0 and again.held_targets == [] and again.counts["updated"] == 1    # M2: 검수 전이라 빠진 연결은 급감 보류가 아니다
     assert again.review_needed and penalty._links(db["law_relation"].docs[0]) == 0
+    assert again.as_dict()["links_removed"] > 0      # 검수 전이라 빠진 연결 수를 요약이 알린다
 
 
 def test_links_10_plus_unparsed_30_to_links_15_without_unparsed_is_saved(monkeypatch):
@@ -172,6 +173,8 @@ def test_daily_summary_warns_on_review_needed(monkeypatch):
                                               "review_needed": [{"law": "산업안전보건법", "unit": "제168조 제1항"}]})
     assert warn and "검수 전 글 1건" in line and "제168조 제1항" in line
     assert daily_summary.relation_line({"updated": {}, "held": 0, "failed": 0})[1] is False
+    line, warn = daily_summary.relation_line({"updated": {"penalty": 1}, "penalty": {"links_removed": 56}, "maintenance": True})
+    assert warn and "벌칙 연결 56건 줄어듦" in line and "(위임·체계도는 법제처 점검으로 건너뜀)" in line
 
     class Found:
         def as_dict(self):

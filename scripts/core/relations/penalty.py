@@ -339,18 +339,25 @@ def _decree_of(owner: Owner, resolver, by_id: Dict[str, Owner]) -> Optional[Owne
     return by_id.get(resolver.resolve(f"{strip_abbreviation(owner.name)} 시행령") or "")
 
 
+def _mixed_versions(rows: List[dict]) -> bool:
+    """현행으로 켜진 판본(`doc_id` — 같은 공포라도 시행일이 다르면 다르다)이 둘 이상인가. 새 시행본을 저장한 날 현행 재계산이 실패하면 옛 판본도 켜진 채 남는다 —
+    두 판본을 합쳐 읽으면 옛 형량 연결이 남으므로 그 법은 보류한다."""
+    return len({str(r["doc_id"]) for r in rows if r.get("doc_id")}) > 1
+
+
 def _read(database, owner: Owner, decree: Optional[Owner]) -> tuple:
     rows = list(database["law"].find({**CURRENT_FILTER, "metadata.law_id": owner.law_id}, ARTICLE_PROJECTION))
     known = {str(r["article_number"]) for r in rows if r.get("article_number") and not str(r["article_number"]).startswith("별")}
     articles = [r for r in rows if is_penalty_row(r)]
-    annexes, skipped, incomplete = [], [], any((r.get("metadata") or {}).get("save_incomplete") for r in rows)
+    annexes, skipped, incomplete = [], [], any((r.get("metadata") or {}).get("save_incomplete") for r in rows) or _mixed_versions(rows)
     if decree:
         found = list(database["law"].find({**CURRENT_FILTER, "metadata.law_id": decree.law_id,
                                            "article_number": {"$regex": "^별표"}}, ANNEX_PROJECTION))
         annexes = sorted((r for r in found if is_fine_annex(r)), key=lambda r: str(r["article_number"]))
         skipped = [{"annex": str(r["article_number"]), "reason": fine_annex_skipped(r)} for r in sorted(found, key=lambda r: str(r["article_number"]))
                    if fine_annex_skipped(r)]
-        incomplete = incomplete or any((r.get("metadata") or {}).get("save_incomplete") for r in found) or bool(
+        decree_docs = [{"doc_id": d} for d in database["law"].distinct("doc_id", {**CURRENT_FILTER, "metadata.law_id": decree.law_id})]
+        incomplete = incomplete or _mixed_versions(decree_docs) or any((r.get("metadata") or {}).get("save_incomplete") for r in found) or bool(
             database["law"].find_one({**CURRENT_FILTER, "metadata.law_id": decree.law_id, "metadata.save_incomplete": True}, {"_id": 1}))
     return articles, annexes, known, skipped, incomplete
 
@@ -358,6 +365,13 @@ def _read(database, owner: Owner, decree: Optional[Owner]) -> tuple:
 def _links(document: Optional[dict]) -> int:
     """저장 문서의 실제 연결 수(unparsed 제외)."""
     return sum(1 for e in (document or {}).get("edges") or [] if e.get("type") != "unparsed")
+
+
+def _link_keys(document: Optional[dict]) -> set:
+    """실제 연결이 무엇을 잇는지의 집합. 늘어난 연결이 빠진 연결을 가리지 않게 수가 아니라 집합으로 견준다. 별표 행 번호는 밀릴 수 있어 글로 센다."""
+    return {json.dumps([e.get("type"), {k: v for k, v in (e.get("from") or {}).items() if k != "row"}, e.get("to"),
+                        e.get("text") if e.get("type") == "과태료기준" else None], ensure_ascii=False, sort_keys=True)
+            for e in (document or {}).get("edges") or [] if e.get("type") != "unparsed"}
 
 
 def _fine_edges(document: Optional[dict]) -> int:
@@ -405,11 +419,11 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
                 continue
             existing = store.get(doc.doc_id(KIND, owner.key))
             if incomplete:   # R20: 법률·시행령 행 가운데 저장이 덜 끝난 것이 있으면 계산하지 않고 옛 문서를 유지한다
-                logger.warning("저장이 덜 끝난 행이 있어 계산 보류: %s", target)
+                logger.warning("저장이 덜 끝난 행이 있거나 현행 판본이 둘 이상이라 계산 보류: %s", target)
                 summary.held_targets.append(target)
                 if not preview:
                     continue
-                hold_reason = "저장이 덜 끝난 행이 있음"
+                hold_reason = "저장이 덜 끝난 행이 있거나 현행 판본이 둘 이상임"
             if not articles and not existing:
                 summary.skipped["no_penalty_articles"] += 1
                 continue
@@ -477,7 +491,7 @@ def run_penalty_sync(database, *, apply: bool, scope: str = "core", owner_ids: O
             summary.counts["unchanged"] += 1
             continue
         summary.counts["updated"] += 1
-        summary.counts["links_removed"] += max(0, _links(existing) - _links(new_doc))   # 별표 시행일 글처럼 단위 하나로 여러 연결이 빠질 때도 규모가 보이게
+        summary.counts["links_removed"] += len(_link_keys(existing) - _link_keys(new_doc))   # 별표 시행일 글처럼 단위 하나로 여러 연결이 빠질 때도 규모가 보이게
         summary.counts["documents"] += 1
         summary.counts["edges"] += new_doc["counts"]["edges"]
         summary.counts["unparsed"] += new_doc["counts"]["unresolved"]

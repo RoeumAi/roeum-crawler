@@ -553,3 +553,33 @@ def test_r20_a_row_whose_save_is_incomplete_holds_the_document():
     row["metadata"].pop("save_incomplete")
     decree_row["metadata"]["save_incomplete"] = True                           # 시행령 행도 같다
     assert penalty.run_penalty_sync(db, apply=True, force=False).held_targets == ["relation:penalty:law:001872"]
+
+
+@pytest.mark.parametrize("law_id, title, old, number, content", [
+    ("001872", "근로기준법", "270000", "110", "제110조(벌칙) 제6조를 위반한 자는 1년 이하의 징역에 처한다."),   # 옛 공포 판본
+    ("001872", "근로기준법", "285279-20251023", "110", "제110조(벌칙) 옛 글"),                              # 같은 공포, 다른 시행일
+    ("003058", "근로기준법 시행령", "260000", "3", "본문"),                                                 # 시행령
+])
+def test_two_active_versions_hold_the_document(law_id, title, old, number, content):
+    """새 시행본을 저장한 날 현행 재계산이 실패하면 옛 판본도 켜진 채 남는다. 두 판본을 합쳐 쓰지 않고 보류한다."""
+    db = make_db()
+    penalty.run_penalty_sync(db, apply=True)
+    before = copy.deepcopy(db["law_relation"].docs)
+    stale = law_row(law_id, title, old, number, "제110조(벌칙)" if number == "110" else None, content)
+    db["law"].docs.append(stale)
+    summary = penalty.run_penalty_sync(db, apply=True)
+    assert "relation:penalty:law:001872" in summary.held_targets and db["law_relation"].docs == before
+    db["law"].docs.remove(stale)
+    assert penalty.run_penalty_sync(db, apply=True).held_targets == []
+
+
+def test_links_removed_is_not_hidden_by_new_links():
+    db = make_db()
+    penalty.run_penalty_sync(db, apply=True)
+    row = next(r for r in db["law"].docs if r.get("article_number") == "28" and r["metadata"]["law_id"] == "999001")
+    row["content"] = "제28조(벌칙) 제7조를 위반한 자는 3년 이하의 징역에 처한다."       # 대상 조가 바뀜: 하나 빠지고 하나 생긴다
+    db["law"].docs.append(law_row("999001", "시험용법", "999001", "7"))
+    summary = penalty.run_penalty_sync(db, apply=True, owner_ids=["999001"], force=True)
+    assert summary.counts["updated"] == 1 and summary.as_dict()["links_removed"] == 0      # 처음 쓰는 문서
+    row["content"] = "제28조(벌칙) 제6조를 위반한 자는 3년 이하의 징역에 처한다."
+    assert penalty.run_penalty_sync(db, apply=True, owner_ids=["999001"]).as_dict()["links_removed"] == 1

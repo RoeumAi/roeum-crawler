@@ -93,6 +93,17 @@ class LawListTest(Base):
         for name in ("공직선거법 시행령", "예비군법 시행령", "민방위기본법 시행령"):
             self.assertFalse(is_extra_law(name), name)
 
+    def test_social_insurance_and_immigration_laws_are_extra_targets(self):
+        # 외국인 고용·사회보험 답변 근거 법령(roeum-work#206). 세 법은 시행령·시행규칙까지, 재외동포법은 법률만 받는다.
+        from scripts.core.extra_targets import is_extra_law
+        for law in ("국민연금법", "국민건강보험법", "출입국관리법"):
+            for name in (law, f"{law} 시행령", f"{law} 시행규칙"):
+                self.assertTrue(is_extra_law(name), name)
+        overseas = "재외동포의 출입국과 법적 지위에 관한 법률"
+        self.assertTrue(is_extra_law(overseas))
+        for name in (f"{overseas} 시행령", f"{overseas} 시행규칙", "재외동포법", "노인장기요양보험법"):
+            self.assertFalse(is_extra_law(name), name)
+
     def test_branch_article_chunk_id_is_distinct_from_main_article(self):
         from scripts.core.identifiers import article_chunk_id
         a, b = article_chunk_id("law", "1", "제6조"), article_chunk_id("law", "1", "제6조의2")

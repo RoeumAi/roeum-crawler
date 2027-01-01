@@ -370,7 +370,6 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             annex_failed=annex_failed,
             logger=logger,
             min_total=stored_total_articles(repo.collection, base_doc_id) if annex_failed else 0,
-            split_doc_id=base_doc_id if articles[0]["article_number"] is not None else "",
         )
         if action and former_titles == []:  # 옛 이름이 없다고 확인되면 같은 법령·같은 제목 행의 남은 값을 지운다(저장이 끝난 경우만)
             try:

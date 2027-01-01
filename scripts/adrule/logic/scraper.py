@@ -408,8 +408,7 @@ def save_to_mongodb(chunks: list, doc_title: str, doc_id: str, url: str, dept_co
         # 변경 감지 포함 upsert (law.py와 동일한 버전관리 경로)
         action = save_articles(repo, articles, build_doc=build_doc, log_action=log_action,
                                source_url=url, annex_failed=annex_failed, logger=logger,
-                               min_total=stored_total_articles(repo.collection, doc_id) if annex_failed else 0,
-                               split_doc_id=doc_id if articles[0]["article_number"] is not None else "")
+                               min_total=stored_total_articles(repo.collection, doc_id) if annex_failed else 0)
         if action and target.replace_rows:
             written_chunk_ids += _skipped_form_rows(repo, doc_id, adrule_annexes(lawgokr_record, body), annex_rows)
             retired = repo.retire_rows_outside(doc_id, written_chunk_ids)

@@ -101,9 +101,6 @@ class Repo:
     def retire_annex_search_parts(self, parent, keep):
         pass
 
-    def retire_whole_rows(self, doc_id):
-        return 0
-
     def mark_save_complete(self, source_url, complete):
         self.marks.append(complete)
 

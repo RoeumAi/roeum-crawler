@@ -93,13 +93,11 @@ def save_to_file(data, filename, logger) -> None:
 
 
 def save_articles(repo, articles: list, *, build_doc: Callable[[int, dict, int], dict],
-                  log_action: Callable[[str, dict, dict], None], source_url, annex_failed: int, logger, min_total: int = 0,
-                  split_doc_id: str = "") -> str:
+                  log_action: Callable[[str, dict, dict], None], source_url, annex_failed: int, logger, min_total: int = 0) -> str:
     """조문(별표 포함)마다 변경 감지 upsert 를 하고 결과를 돌려준다.
 
     build_doc(idx, article, total) → 저장할 조문 문서(스키마 조립은 컬렉션 몫, 실패하면 그 조문만 실패로 센다)
     min_total: total 의 하한. 별표를 못 읽어 건너뛴 실행이 저장된 total_articles 를 낮추지 않게 부르는 쪽이 저장된 값을 준다.
-    split_doc_id: 조문으로 나눈 문서의 doc_id(나누지 못했으면 빈 값). 조문을 모두 저장하면 전에 통째로 저장했던 행을 끈다.
     log_action(doc_id, action_result, article_doc) → 컬렉션별 저장 로그
 
     반환: 조문 하나라도 못 넣었거나 완료 표시에 실패하면 "" (save_incomplete 표시로 다음 실행이 다시 수집),
@@ -109,7 +107,6 @@ def save_articles(repo, articles: list, *, build_doc: Callable[[int, dict, int],
     saved_count = 0
     failed_count = annex_failed  # 별표를 못 읽었으면 조문은 넣되 문서는 실패로
     any_changed = False
-    articles_failed = False  # 별표가 아닌 조문
 
     for idx, article in enumerate(articles, 1):
         try:
@@ -127,18 +124,7 @@ def save_articles(repo, articles: list, *, build_doc: Callable[[int, dict, int],
         except Exception as e:
             logger.error(f"❌ 조문 저장 실패 ({article['article_title']}): {str(e)}")
             failed_count += 1
-            articles_failed = articles_failed or "annex" not in article
             continue
-
-    # 완료 표시보다 먼저 끈다. 끄지 못하면 문서를 실패로 남겨 다음 실행이 다시 한다. 별표만 실패한 문서도 조문은 모두 저장됐으므로 끈다.
-    if split_doc_id and not articles_failed:
-        try:
-            retired = repo.retire_whole_rows(split_doc_id)
-            if retired:
-                logger.info(f"🧹 {split_doc_id}: 통째로 저장했던 옛 행 {retired}개 끔")
-        except Exception as e:  # noqa: BLE001 - 저장한 조문은 그대로 두고 문서만 실패로 센다
-            logger.error(f"통째로 저장했던 옛 행 끄기 실패: {split_doc_id}: {e}")
-            failed_count += 1
 
     logger.info(f"📊 MongoDB 저장 완료: 성공 {saved_count}개, 실패 {failed_count}개")
     try:

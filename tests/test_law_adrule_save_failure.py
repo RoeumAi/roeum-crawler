@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from scripts.adrule.logic import scraper as adrule_scraper
 from scripts.law.logic import scraper as law_scraper
 
-LAW_TEXT = "[제1조(목적)]\n이 법은 목적을 정한다.\n[제2조(정의)]\n이 법에서 쓰는 말의 뜻은 다음과 같다."
+LAW_TEXT = "[제1조(목적)]\n이 법은 목적을 정한다.\n\n[제2조(정의)]\n이 법에서 쓰는 말의 뜻은 다음과 같다."
 
 
 def repo_failing_on(call_number: int) -> Mock:
@@ -111,7 +111,8 @@ class IncompleteSaveIsRecrawledTest(unittest.TestCase):
 
 class AdruleSaveFailureTest(unittest.TestCase):
     def save(self, repo):
-        chunks = [{"title": "본문", "text": LAW_TEXT}]
+        chunks = [{"title": "제1조(목적)", "text": "이 법은 목적을 정한다."},
+                  {"title": "제2조(정의)", "text": "이 법에서 쓰는 말의 뜻은 다음과 같다."}]
         with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \
              patch.object(adrule_scraper, "UnifiedDocumentRepository", return_value=repo):
             return adrule_scraper.save_to_mongodb(chunks, "테스트 고시", "adrule-1", "https://example.invalid")

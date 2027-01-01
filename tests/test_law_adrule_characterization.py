@@ -11,10 +11,14 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from unittest.mock import AsyncMock, Mock, patch
 
+import crawl
 from scripts.adrule.logic import scraper as adrule_scraper
+from scripts.core import run_report
 from scripts.core.lawgokr_markup import SUBTITLE_LOCATOR, TITLE_LOCATOR
 from scripts.adrule.logic.scraper import CURRENT_ADRULE
 from scripts.law.logic import scraper as law_scraper
+from scripts.notify import daily_summary
+from scripts.report import batch_result
 
 TODAY = datetime.now().strftime("%Y-%m-%d")
 URL = "https://example.invalid/doc"
@@ -55,9 +59,82 @@ class SplitArticlesTest(unittest.TestCase):
         self.assertEqual(self.each("조문 표기가 없는 본문"), [])
         self.assertEqual(self.each(""), [])
 
-    def test_duplicate_numbers_are_both_returned_in_order(self):
-        got = self.each("[제1조(목적)]\n본칙\n\n[제1조(시행일)]\n부칙")
-        self.assertEqual([(a["article_number"], a["content"]) for a in got], [("1", "본칙"), ("1", "부칙")])
+    def test_brackets_inside_body_do_not_cut_the_article(self):
+        # 남녀고용평등법 제22조의2: "연간 최장 10일[제3호에 따라 …" 뒤가 통째로 버려졌다(work#211)
+        body = ("④ 기간은 다음과 같다.\n2. 가족돌봄휴가 기간은 연간 최장 10일[제3호에 따라 연장되는 경우 20일]로 한다.\n"
+                "[제71조제12항의 규정에 의한 경우를 포함한다]\n⑤ 다음 항")
+        got = self.each(f"[제22조의2(지원)]\n{body}\n\n[제23조(다음)]\n다음 조")
+        self.assertEqual([(a["article_number"], a["content"]) for a in got], [("22.2", body), ("23", "다음 조")])
+
+    def test_moved_article_note_is_not_stored(self):
+        got = self.each("[제2조(정의)]\n본문[제1호에서 이동]\n[본조신설 2018. 7. 30.]\n[제3조에서 이동, 종전 제2조는 제3조로 이동 <2018. 7. 30.>]\n"
+                        "[시행일: 2027. 1. 1.] 제2조\n\n[제3조(다음)]\n다음 조\n[종전 제3조는 제4조로 이동 <2018. 7. 30.>]")
+        self.assertEqual([a["content"] for a in got],
+                         ["본문[제1호에서 이동]\n[본조신설 2018. 7. 30.]\n[시행일: 2027. 1. 1.] 제2조",
+                          "다음 조\n[종전 제3조는 제4조로 이동 <2018. 7. 30.>]"])
+
+    def test_article_reference_line_in_body_is_not_an_article(self):
+        body = "다음 조를 준용한다.\n[제5조(정의) 및 제6조(적용)]\n[제5조(정의)]\n끝"
+        got = self.each(f"[제10조(준용)]\n{body}")
+        self.assertEqual([(a["article_number"], a["content"]) for a in got], [("10", body)])
+
+    def test_spaces_inside_article_number_are_read(self):
+        got = self.each("[제5 조(정의)]\n가\n\n[제5조 의2(특례)]\n나")
+        self.assertEqual([(a["article_title"], a["content"]) for a in got], [("제5조(정의)", "가"), ("제5조의2(특례)", "나")])
+
+    def test_moved_note_sharing_a_line_is_not_stored(self):
+        got = self.each("[제2조(정의)]\n본문\n[본조신설 2018. 7. 30.] [제3조에서 이동 <2018. 7. 30.>]\n[시행일: 2027. 1. 1.]")
+        self.assertEqual(got[0]["content"], "본문\n[본조신설 2018. 7. 30.]\n[시행일: 2027. 1. 1.]")
+        for note in ("[제3조에서 이동 <2026. 7. 1.>]]", "[제3조에서 이동, 종전 제2조는 [별표]로 이동]"):
+            with self.subTest(note):
+                self.assertEqual(self.each(f"[제2조(정의)]\n본문\n{note}")[0]["content"], "본문")
+
+    def test_body_brackets_about_other_articles_are_kept(self):
+        for body in ("1. 크레인[제5조에서 정한 이동식 크레인은 제외한다]을 말한다.", "[제38조는 이동통신 설비에도 적용한다]",
+                     "[제5조에서 이동하는 경우를 포함한다]"):
+            with self.subTest(body):
+                self.assertEqual(self.each(f"[제2조(정의)]\n{body}")[0]["content"], body)
+
+    def test_skipped_articles_are_counted_for_the_daily_summary(self):
+        report = run_report.start_run_report("law")
+        law_scraper.split_articles_by_number("[제1조(목적)]\n가\n\n[제1조(시행일)]\n나\n\n[제2조（정의）]\n다\n\n[제3조]\n삭제")
+        result = crawl.annex_result(report)
+        self.assertEqual(result, {"articles_skipped": {"repeated": 1, "unreadable": 1}})
+        self.assertEqual(daily_summary.article_skipped_lines({"law": result}),
+                         ["⚠️ 법령 저장하지 않은 조 2개(번호가 겹침 1 · 조 머리를 못 읽음 1)"])
+        built, _ = batch_result.build_batch_result({"law": result}, missing_attempt=False, last_crawl_exit_code=0,
+                                                   refresh_exit_code=0, attempts=1, duration_minutes=1)
+        self.assertIn("저장 안 한 조 2", built["summary"])
+
+    def test_repeated_article_number_keeps_the_first(self):
+        # 저장은 문서와 조 번호로 행을 찾는다. 둘 다 넘기면 뒤의 행이 앞의 조를 끈다.
+        for second in ("제1조(시행일)", "제1조 (시행일)"):
+            with self.subTest(second), self.assertLogs("scripts.core.lawgokr_document_saver", "WARNING"):
+                got = self.each(f"[제1조(목적)]\n본칙\n\n[{second}]\n부칙")
+                self.assertEqual([(a["article_number"], a["content"]) for a in got], [("1", "본칙")])
+
+    def test_unknown_title_shape_is_dropped_with_a_warning_not_merged(self):
+        for label in ("제5조 삭제", "제5조(목적) 삭제", "제4-2조(특례)", "제2장 보칙"):
+            with self.subTest(label), self.assertLogs("scripts.core.lawgokr_document_saver", "WARNING") as logs:
+                got = self.each(f"[제4조(적용)]\n적용\n\n[{label}]\n본문\n\n[제6조(다음)]\n다음")
+                self.assertEqual([(a["article_number"], a["content"]) for a in got], [("4", "적용"), ("6", "다음")])
+            self.assertIn(label, logs.output[0])
+
+    def test_title_with_space_or_square_brackets_is_an_article(self):
+        got = self.each("[제6조(앞)]\n앞 조\n\n[제7조 (신고의 처리)]\n가\n\n[제3조의2 (연수신청 자격)]\n나\n\n"
+                        "[제50조[분사무소(分事務所) 설치의 등기]]\n다\n\n[제51조(정의(약칭))]\n라\n\n[제52조\u00a0(넓은 빈칸)]\n마")
+        self.assertEqual([(a["article_number"], a["article_title"], a["content"]) for a in got], [
+            ("6", "제6조(앞)", "앞 조"),
+            ("7", "제7조(신고의 처리)", "가"),
+            ("3.2", "제3조의2(연수신청 자격)", "나"),
+            ("50", "제50조(분사무소(分事務所) 설치의 등기)", "다"),
+            ("51", "제51조(정의(약칭))", "라"),
+            ("52", "제52조(넓은 빈칸)", "마"),
+        ])
+
+    def test_untitled_deleted_article_ends_the_previous_one_without_a_row(self):
+        got = self.each("[제2조(정의)]\n정의\n\n[제3조]\n제3조 삭제 <2020. 1. 1.>\n\n[제3조의2]\n삭제\n\n[제4조(적용)]\n적용")
+        self.assertEqual([(a["article_number"], a["content"]) for a in got], [("2", "정의"), ("4", "적용")])
 
     def test_trailing_label_is_merged_into_last_article(self):
         got = self.each("[제1조(목적)]\n본칙\n\n부칙\n이 법은 공포한 날부터 시행한다.")
@@ -93,6 +170,13 @@ class LawParseTest(unittest.TestCase):
                          "promulgation_date": "2025-01-01", "revision_kind": "일부개정",
                          "promulgation_number": "1"},
         })
+
+    def test_article_boundary_survives_odd_whitespace_in_title_and_body(self):
+        # 나누는 규칙은 "조 머리는 한 줄, 조 본문에는 빈 줄 없음"을 믿는다. 스크래퍼가 그렇게 만드는지 고정한다.
+        html = LAW_HTML.replace("제2조(정의)", "제2조(용어의\n 정의)").replace("<p>1. 근로자</p>", "<p><br></p><p>\n\n</p><p>[제5조(가)]</p>")
+        got = law_scraper.split_articles_by_number(law_scraper.parse_law_html(html, LAW_URL)["content"])
+        self.assertEqual([a["article_title"] for a in got], ["제1조(목적)", "제2조(용어의 정의)"])
+        self.assertTrue(got[1]["content"].endswith("[제5조(가)]"))
 
     def test_missing_doc_id_title_or_body_returns_none(self):
         self.assertIsNone(law_scraper.parse_law_html(LAW_HTML, "https://www.law.go.kr/x?a=1"))
@@ -261,7 +345,8 @@ class FakeRepo:
         self.marks.append((source_url, complete))
 
 
-TEXT = "[제1조(목적)]\n이 법은 목적을 정한다.\n[제2조(정의)]\n뜻은 다음과 같다."
+TEXT = "[제1조(목적)]\n이 법은 목적을 정한다.\n\n[제2조(정의)]\n뜻은 다음과 같다."
+ADRULE_CHUNKS = [{"title": "제1조(목적)", "text": "이 법은 목적을 정한다."}, {"title": "제2조(정의)", "text": "뜻은 다음과 같다."}]
 
 
 def law_doc(**extra):
@@ -302,7 +387,7 @@ def run_adrule_save(repo, chunks=None, annex=None, record=None, **kwargs):
         if p.attribute == "logger":
             logger = mock
     try:
-        args = (chunks if chunks is not None else [{"title": "본문", "text": TEXT}], "테스트 고시", "ad-1", URL)
+        args = (chunks if chunks is not None else ADRULE_CHUNKS, "테스트 고시", "ad-1", URL)
         result = adrule_scraper.save_to_mongodb(*args, lawgokr_record=record, **kwargs)
     finally:
         patch.stopall()

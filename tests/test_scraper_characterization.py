@@ -35,7 +35,7 @@ class DecisionScrapeAndSaveTest(unittest.TestCase):
 
 class SplitArticlesByNumberTest(unittest.TestCase):
     def test_splits_numbered_and_sub_numbered_articles(self):
-        text = "[제1조(목적)]\n목적 내용\n[제5조의2(정의)]\n정의 내용\n[제6조(적용)]\n적용 내용"
+        text = "[제1조(목적)]\n목적 내용\n\n[제5조의2(정의)]\n정의 내용\n\n[제6조(적용)]\n적용 내용"
         articles = split_articles_by_number(text)
         self.assertEqual([a["article_number"] for a in articles], ["1", "5.2", "6"])
         self.assertEqual(articles[1]["article_title"], "제5조의2(정의)")

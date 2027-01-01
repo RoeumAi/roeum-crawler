@@ -129,7 +129,7 @@ def parse_law_html(html: str, url: str) -> Optional[Dict]:
         if not title_tag:
             continue
         
-        article_title = title_tag.get_text(strip=True)
+        article_title = " ".join(title_tag.get_text().split())  # 조 머리는 한 줄이어야 한다
         article_id_num = "".join(filter(str.isdigit, article_title.split('(')[0]))
         
         if not article_id_num:

@@ -45,6 +45,7 @@ class RunReport:
         self.annex_counts: Counter = Counter()
         # 옛 법령 이름을 확인하지 못한 문서 수(사유별). 실패가 아니라 일일 요약·배치 요약에만 보인다.
         self.former_unknown: Counter = Counter()
+        self.articles_skipped: Counter = Counter()
         # 별표 대조·채우기 실패(대상 → 문서명·원인·상세). 문서 수집 실패(failed_targets·total_failed)에는 넣지 않는다.
         self.annex_failures: Dict[str, dict] = {}
         # 실패 문서별 설명(대상 → 문서명·원인·상세) — 일일 요약에 붙이는 실패 문서 목록 파일에 쓴다.
@@ -105,6 +106,14 @@ def note_former_unknown(reason: str, count: int = 1) -> None:
     if report is not None:
         with report._retry_lock:
             report.former_unknown[reason] += count
+
+
+def note_article_skipped(reason: str, count: int = 1) -> None:
+    """조문으로 나누다 저장하지 않은 조를 센다. 다시 받아도 같은 글이라 문서를 실패로 두지 않고 일일 요약에 건수로 알린다."""
+    report = _current.get()
+    if report is not None:
+        with report._retry_lock:
+            report.articles_skipped[reason] += count
 
 
 def note_annex_failure(target: str, title: str, reason: str, detail: str = "") -> str:

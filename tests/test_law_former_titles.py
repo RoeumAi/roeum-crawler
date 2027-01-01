@@ -108,7 +108,7 @@ class Repo:
 def save(fetch, stable="000130", record={}, annex=([], 0)):
     repo = Repo()
     doc = {"doc_id": "1", "title": "새 법", "sub_title": "부제",
-           "content": "[제1조(목적)]\n목적.\n[제2조(정의)]\n뜻.",
+           "content": "[제1조(목적)]\n목적.\n\n[제2조(정의)]\n뜻.",
            "metadata": {"source_url": "https://example.invalid/1", "effective": "2026-01-05", "is_active": True}}
     with patch("scripts.core.database.mongo_client.get_mongo_db", return_value=Mock()), \
          patch.object(law_scraper, "UnifiedDocumentRepository", return_value=repo), \

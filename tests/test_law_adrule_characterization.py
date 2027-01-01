@@ -62,20 +62,35 @@ class SplitArticlesTest(unittest.TestCase):
         got = self.each(f"[제22조의2(지원)]\n{body}\n\n[제23조(다음)]\n다음 조")
         self.assertEqual([(a["article_number"], a["content"]) for a in got], [("22.2", body), ("23", "다음 조")])
 
-    def test_moved_article_note_stays_with_its_article(self):
-        body = "본문\n[본조신설 2018. 7. 30.]\n[제3조에서 이동, 종전 제2조는 제3조로 이동 <2018. 7. 30.>]\n[시행일: 2027. 1. 1.] 제2조"
-        got = self.each(f"[제2조(정의)]\n{body}\n\n[제3조(다음)]\n다음 조")
-        self.assertEqual([a["content"] for a in got], [body, "다음 조"])
+    def test_moved_article_note_is_not_stored(self):
+        got = self.each("[제2조(정의)]\n본문[제1호에서 이동]\n[본조신설 2018. 7. 30.]\n[제3조에서 이동, 종전 제2조는 제3조로 이동 <2018. 7. 30.>]\n"
+                        "[시행일: 2027. 1. 1.] 제2조\n\n[제3조(다음)]\n다음 조\n[종전 제3조는 제4조로 이동 <2018. 7. 30.>]")
+        self.assertEqual([a["content"] for a in got],
+                         ["본문[제1호에서 이동]\n[본조신설 2018. 7. 30.]\n[시행일: 2027. 1. 1.] 제2조",
+                          "다음 조\n[종전 제3조는 제4조로 이동 <2018. 7. 30.>]"])
+
+    def test_article_reference_line_in_body_is_not_an_article(self):
+        body = "다음 조를 준용한다.\n[제5조(정의) 및 제6조(적용)]\n[제5조(정의)]\n끝"
+        got = self.each(f"[제10조(준용)]\n{body}")
+        self.assertEqual([(a["article_number"], a["content"]) for a in got], [("10", body)])
+
+    def test_unknown_title_shape_is_dropped_with_a_warning_not_merged(self):
+        for label in ("제5조 삭제", "제5조(목적) 삭제"):
+            with self.subTest(label), self.assertLogs("scripts.core.lawgokr_document_saver", "WARNING") as logs:
+                got = self.each(f"[제4조(적용)]\n적용\n\n[{label}]\n본문\n\n[제6조(다음)]\n다음")
+                self.assertEqual([(a["article_number"], a["content"]) for a in got], [("4", "적용"), ("6", "다음")])
+            self.assertIn(label, logs.output[0])
 
     def test_title_with_space_or_square_brackets_is_an_article(self):
         got = self.each("[제6조(앞)]\n앞 조\n\n[제7조 (신고의 처리)]\n가\n\n[제3조의2 (연수신청 자격)]\n나\n\n"
-                        "[제50조[분사무소(分事務所) 설치의 등기]]\n다\n\n[제51조(정의(약칭))]\n라")
+                        "[제50조[분사무소(分事務所) 설치의 등기]]\n다\n\n[제51조(정의(약칭))]\n라\n\n[제52조\u00a0(넓은 빈칸)]\n마")
         self.assertEqual([(a["article_number"], a["article_title"], a["content"]) for a in got], [
             ("6", "제6조(앞)", "앞 조"),
             ("7", "제7조(신고의 처리)", "가"),
             ("3.2", "제3조의2(연수신청 자격)", "나"),
             ("50", "제50조(분사무소(分事務所) 설치의 등기)", "다"),
             ("51", "제51조(정의(약칭))", "라"),
+            ("52", "제52조(넓은 빈칸)", "마"),
         ])
 
     def test_untitled_deleted_article_ends_the_previous_one_without_a_row(self):
@@ -120,6 +135,13 @@ class LawParseTest(unittest.TestCase):
                          "promulgation_date": "2025-01-01", "revision_kind": "일부개정",
                          "promulgation_number": "1"},
         })
+
+    def test_article_boundary_survives_odd_whitespace_in_title_and_body(self):
+        # 나누는 규칙은 "조 머리는 한 줄, 조 본문에는 빈 줄 없음"을 믿는다. 스크래퍼가 그렇게 만드는지 고정한다.
+        html = LAW_HTML.replace("제2조(정의)", "제2조(용어의\n 정의)").replace("<p>1. 근로자</p>", "<p><br></p><p>\n\n</p><p>[제5조(가)]</p>")
+        got = law_scraper.split_articles_by_number(law_scraper.parse_law_html(html, LAW_URL)["content"])
+        self.assertEqual([a["article_title"] for a in got], ["제1조(목적)", "제2조(용어의 정의)"])
+        self.assertTrue(got[1]["content"].endswith("[제5조(가)]"))
 
     def test_missing_doc_id_title_or_body_returns_none(self):
         self.assertIsNone(law_scraper.parse_law_html(LAW_HTML, "https://www.law.go.kr/x?a=1"))
@@ -288,7 +310,8 @@ class FakeRepo:
         self.marks.append((source_url, complete))
 
 
-TEXT = "[제1조(목적)]\n이 법은 목적을 정한다.\n[제2조(정의)]\n뜻은 다음과 같다."
+TEXT = "[제1조(목적)]\n이 법은 목적을 정한다.\n\n[제2조(정의)]\n뜻은 다음과 같다."
+ADRULE_CHUNKS = [{"title": "제1조(목적)", "text": "이 법은 목적을 정한다."}, {"title": "제2조(정의)", "text": "뜻은 다음과 같다."}]
 
 
 def law_doc(**extra):
@@ -329,7 +352,7 @@ def run_adrule_save(repo, chunks=None, annex=None, record=None, **kwargs):
         if p.attribute == "logger":
             logger = mock
     try:
-        args = (chunks if chunks is not None else [{"title": "본문", "text": TEXT}], "테스트 고시", "ad-1", URL)
+        args = (chunks if chunks is not None else ADRULE_CHUNKS, "테스트 고시", "ad-1", URL)
         result = adrule_scraper.save_to_mongodb(*args, lawgokr_record=record, **kwargs)
     finally:
         patch.stopall()

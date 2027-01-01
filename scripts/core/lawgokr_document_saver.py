@@ -14,13 +14,14 @@ from typing import Callable, Dict, List
 
 logger = logging.getLogger(__name__)
 
-# 조의 시작: 스크래퍼가 조를 이어 붙일 때 넣는 빈 줄 바로 뒤(또는 글의 맨 앞)의 `[제N조…]` 한 줄.
-# 조 본문은 스크래퍼가 빈 줄을 없애므로 본문 속 대괄호(`10일[제3호에 따라 …`)는 시작이 될 수 없다(work#211).
-ARTICLE_HEADER = re.compile(r'(?:\A|\n\n)\[제(\d+)조(?:의\s*(\d+))?([^\n]*)\][^\S\n]*(?=\n|\Z)')
-# 제목은 `(제목)`·` (제목)`·`[제목]` 세 꼴이다.
-_ARTICLE_TOPIC = re.compile(r'\((.+)\)|\[(.+)\]')
-# 조 끝의 이동 주석 한 줄(`[제3조에서 이동, 종전 제2조는 …]`). 전부터 저장하지 않던 글이라 계속 뺀다. 남기면 내용이 그대로인 조가 '개정'으로 보인다.
-_MOVED_NOTE = re.compile(r'^\[제\d+조(?:의\d+)?(?:에서|[은는])[^\n]*이동[^\n]*\]$\n?', re.MULTILINE)
+# 조의 경계: 스크래퍼가 조를 이어 붙일 때 넣는 빈 줄 바로 뒤(또는 글의 맨 앞)의 `[제N…]` 한 줄.
+# 조 본문은 스크래퍼가 빈 줄을 없애므로 본문 속 대괄호(`10일[제3호에 따라 …`)는 경계가 될 수 없다(work#211).
+ARTICLE_BOUNDARY = re.compile(r'(?:\A|\n\n)\[(제\s*\d[^\n]*)\][^\S\n]*(?=\n|\Z)')
+# 조 머리의 번호와 제목. 제목은 `(제목)`·` (제목)`·`[제목]` 세 꼴이고, 제목 없는 `제3조` 는 삭제된 조다.
+_ARTICLE_LABEL = re.compile(r'제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*(?:\((.+)\)|\[(.+)\])?\s*')
+# 조의 이동 주석(`[제3조에서 이동, 종전 제2조는 …]`). 전부터 저장하지 않던 글이라 계속 뺀다. 남기면 내용이 그대로인 조가 '개정'으로 보인다.
+_MOVED = r'\[제\d+조(?:의\d+)?(?:에서|[은는])[^\[\]\n]*이동(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]+'
+_MOVED_NOTE = re.compile(rf'^[^\S\n]*{_MOVED}[^\S\n]*(?:\n|\Z)|[^\S\n]*{_MOVED}', re.MULTILINE)
 
 
 def split_articles_by_number(content: str) -> List[Dict[str, str]]:
@@ -34,20 +35,24 @@ def split_articles_by_number(content: str) -> List[Dict[str, str]]:
         조별로 분리된 딕셔너리 리스트 (article_number, article_number_numeric, article_title, content 포함)
     """
     articles = []
-    headers = list(ARTICLE_HEADER.finditer(content))
-    for index, match in enumerate(headers):
-        article_num = match.group(1)
-        sub_num = match.group(2)  # "의" 다음 숫자 또는 None
-        label = match.group(3).strip()
-        if not label:  # 제목 없는 `[제3조]` 는 삭제된 조다. 앞 조를 끝내기만 하고 행을 만들지 않는다
+    seen = set()
+    headers = list(ARTICLE_BOUNDARY.finditer(content))
+    for index, header in enumerate(headers):
+        label = _ARTICLE_LABEL.fullmatch(header.group(1))
+        if not label:
+            logger.warning(f"조 번호나 제목을 읽지 못해 이 조를 저장하지 않습니다: {header.group(1)[:80]}")
             continue
-        topic = _ARTICLE_TOPIC.fullmatch(label)
-        if not topic:
-            logger.warning(f"조 제목을 읽지 못해 이 조를 저장하지 않습니다: {match.group(0).strip()[:80]}")
+        article_num, sub_num = label.group(1), label.group(2)  # sub_num: "의" 다음 숫자 또는 None
+        article_topic = label.group(3) or label.group(4)
+        if not article_topic:  # 삭제된 조는 앞 조를 끝내기만 하고 행을 만들지 않는다
             continue
-        article_topic = topic.group(1) or topic.group(2)
+        # 저장은 문서와 조 번호로 행을 찾는다. 같은 번호가 또 오면 뒤의 것이 앞의 조를 끄므로 앞의 것만 둔다.
+        if (article_num, sub_num) in seen:
+            logger.warning(f"같은 번호의 조가 또 있어 뒤의 것을 저장하지 않습니다: {header.group(1)[:80]}")
+            continue
+        seen.add((article_num, sub_num))
         end = headers[index + 1].start() if index + 1 < len(headers) else len(content)
-        article_content = _MOVED_NOTE.sub('', content[match.end():end]).strip()
+        article_content = _MOVED_NOTE.sub('', content[header.end():end]).strip()
 
         if sub_num:
             article_number = f"{article_num}.{sub_num}"

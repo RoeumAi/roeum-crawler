@@ -74,8 +74,26 @@ class SplitArticlesTest(unittest.TestCase):
         got = self.each(f"[제10조(준용)]\n{body}")
         self.assertEqual([(a["article_number"], a["content"]) for a in got], [("10", body)])
 
+    def test_spaces_inside_article_number_are_read(self):
+        got = self.each("[제5 조(정의)]\n가\n\n[제5조 의2(특례)]\n나")
+        self.assertEqual([(a["article_title"], a["content"]) for a in got], [("제5조(정의)", "가"), ("제5조의2(특례)", "나")])
+
+    def test_moved_note_sharing_a_line_is_not_stored(self):
+        got = self.each("[제2조(정의)]\n본문\n[본조신설 2018. 7. 30.] [제3조에서 이동 <2018. 7. 30.>]\n[시행일: 2027. 1. 1.]")
+        self.assertEqual(got[0]["content"], "본문\n[본조신설 2018. 7. 30.]\n[시행일: 2027. 1. 1.]")
+        for note in ("[제3조에서 이동 <2026. 7. 1.>]]", "[제3조에서 이동, 종전 제2조는 [별표]로 이동]"):
+            with self.subTest(note):
+                self.assertEqual(self.each(f"[제2조(정의)]\n본문\n{note}")[0]["content"], "본문")
+
+    def test_repeated_article_number_keeps_the_first(self):
+        # 저장은 문서와 조 번호로 행을 찾는다. 둘 다 넘기면 뒤의 행이 앞의 조를 끈다.
+        for second in ("제1조(시행일)", "제1조 (시행일)"):
+            with self.subTest(second), self.assertLogs("scripts.core.lawgokr_document_saver", "WARNING"):
+                got = self.each(f"[제1조(목적)]\n본칙\n\n[{second}]\n부칙")
+                self.assertEqual([(a["article_number"], a["content"]) for a in got], [("1", "본칙")])
+
     def test_unknown_title_shape_is_dropped_with_a_warning_not_merged(self):
-        for label in ("제5조 삭제", "제5조(목적) 삭제"):
+        for label in ("제5조 삭제", "제5조(목적) 삭제", "제4-2조(특례)", "제2장 보칙"):
             with self.subTest(label), self.assertLogs("scripts.core.lawgokr_document_saver", "WARNING") as logs:
                 got = self.each(f"[제4조(적용)]\n적용\n\n[{label}]\n본문\n\n[제6조(다음)]\n다음")
                 self.assertEqual([(a["article_number"], a["content"]) for a in got], [("4", "적용"), ("6", "다음")])
@@ -96,10 +114,6 @@ class SplitArticlesTest(unittest.TestCase):
     def test_untitled_deleted_article_ends_the_previous_one_without_a_row(self):
         got = self.each("[제2조(정의)]\n정의\n\n[제3조]\n제3조 삭제 <2020. 1. 1.>\n\n[제3조의2]\n삭제\n\n[제4조(적용)]\n적용")
         self.assertEqual([(a["article_number"], a["content"]) for a in got], [("2", "정의"), ("4", "적용")])
-
-    def test_duplicate_numbers_are_both_returned_in_order(self):
-        got = self.each("[제1조(목적)]\n본칙\n\n[제1조(시행일)]\n부칙")
-        self.assertEqual([(a["article_number"], a["content"]) for a in got], [("1", "본칙"), ("1", "부칙")])
 
     def test_trailing_label_is_merged_into_last_article(self):
         got = self.each("[제1조(목적)]\n본칙\n\n부칙\n이 법은 공포한 날부터 시행한다.")

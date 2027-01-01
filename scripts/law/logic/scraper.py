@@ -371,6 +371,10 @@ def save_to_mongodb(unified_doc: Dict, dept_code: Optional[str] = None) -> str:
             logger=logger,
             min_total=stored_total_articles(repo.collection, base_doc_id) if annex_failed else 0,
         )
+        if action and articles[0]["article_number"] is not None:
+            retired = repo.retire_whole_rows(base_doc_id)
+            if retired:
+                logger.info(f"🧹 {base_doc_id}: 통째로 저장했던 옛 행 {retired}개 끔")
         if action and former_titles == []:  # 옛 이름이 없다고 확인되면 같은 법령·같은 제목 행의 남은 값을 지운다(저장이 끝난 경우만)
             try:
                 repo.collection.update_many({"metadata.law_id": stable_law_id, "title": unified_doc.get("title", ""),

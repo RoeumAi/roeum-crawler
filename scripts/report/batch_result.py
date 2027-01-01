@@ -152,6 +152,10 @@ def build_batch_result(
                          for count in (result.get("former_unknown") or {}).values())
     if former_unknown:
         summary += f" · 옛 이름 미확인 {former_unknown:,}"
+    articles_skipped = sum(int(count) for result in scrapers.values()
+                           for count in (result.get("articles_skipped") or {}).values())
+    if articles_skipped:
+        summary += f" · 저장 안 한 조 {articles_skipped:,}"
     summary += f" · 시도 {attempts}회 · {duration_minutes}분"
 
     return {

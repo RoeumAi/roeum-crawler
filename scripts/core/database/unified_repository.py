@@ -313,6 +313,13 @@ class UnifiedDocumentRepository:
             {'$set': {'metadata.is_active': False, 'metadata.is_searchable': False}})
         return result.modified_count
 
+    def retire_whole_rows(self, doc_id: str) -> int:
+        """조문으로 나누지 못해 통째로 저장했던 활성 행(article_number 없음)을 끈다. 그 문서를 조문으로 나눠 저장한 뒤에만 부른다."""
+        result = self.collection.update_many(
+            {'doc_id': doc_id, 'article_number': None, 'metadata.is_active': {'$ne': False}},
+            {'$set': {'metadata.is_active': False, 'metadata.is_searchable': False}})
+        return result.modified_count
+
     def upsert_with_change_detection(self, new_doc: Dict) -> Tuple[str, Dict]:
         """
         변경 감지 기능이 포함된 upsert

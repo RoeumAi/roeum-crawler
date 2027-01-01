@@ -190,6 +190,19 @@ class RetireRowsOutsideTest(unittest.TestCase):
                          [r["chunk_id"] for r in rows if r["metadata"]["is_active"]])
 
 
+class RetireWholeRowsTest(unittest.TestCase):
+    def test_only_rows_without_article_number_are_retired(self):
+        db = FakeDB()
+        rows = db["law"].docs
+        rows += [{"doc_id": "d", "article_number": None, "chunk_id": "whole", "metadata": {"is_active": True}},
+                 {"doc_id": "d", "article_number": "1", "chunk_id": "a1", "metadata": {"is_active": True}},
+                 {"doc_id": "other", "article_number": None, "chunk_id": "x", "metadata": {"is_active": True}}]
+        repo = UnifiedDocumentRepository.__new__(UnifiedDocumentRepository)
+        repo.collection = db["law"]
+        self.assertEqual(1, repo.retire_whole_rows("d"))
+        self.assertEqual(["a1", "x"], [r["chunk_id"] for r in rows if r["metadata"]["is_active"]])
+
+
 class AttachmentBodyToolTest(unittest.TestCase):
     def db(self):
         db = FakeDB()

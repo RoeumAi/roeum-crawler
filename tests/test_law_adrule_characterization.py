@@ -11,10 +11,14 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from unittest.mock import AsyncMock, Mock, patch
 
+import crawl
 from scripts.adrule.logic import scraper as adrule_scraper
+from scripts.core import run_report
 from scripts.core.lawgokr_markup import SUBTITLE_LOCATOR, TITLE_LOCATOR
 from scripts.adrule.logic.scraper import CURRENT_ADRULE
 from scripts.law.logic import scraper as law_scraper
+from scripts.notify import daily_summary
+from scripts.report import batch_result
 
 TODAY = datetime.now().strftime("%Y-%m-%d")
 URL = "https://example.invalid/doc"
@@ -84,6 +88,23 @@ class SplitArticlesTest(unittest.TestCase):
         for note in ("[제3조에서 이동 <2026. 7. 1.>]]", "[제3조에서 이동, 종전 제2조는 [별표]로 이동]"):
             with self.subTest(note):
                 self.assertEqual(self.each(f"[제2조(정의)]\n본문\n{note}")[0]["content"], "본문")
+
+    def test_body_brackets_about_other_articles_are_kept(self):
+        for body in ("1. 크레인[제5조에서 정한 이동식 크레인은 제외한다]을 말한다.", "[제38조는 이동통신 설비에도 적용한다]",
+                     "[제5조에서 이동하는 경우를 포함한다]"):
+            with self.subTest(body):
+                self.assertEqual(self.each(f"[제2조(정의)]\n{body}")[0]["content"], body)
+
+    def test_skipped_articles_are_counted_for_the_daily_summary(self):
+        report = run_report.start_run_report("law")
+        law_scraper.split_articles_by_number("[제1조(목적)]\n가\n\n[제1조(시행일)]\n나\n\n[제2조（정의）]\n다\n\n[제3조]\n삭제")
+        result = crawl.annex_result(report)
+        self.assertEqual(result, {"articles_skipped": {"repeated": 1, "unreadable": 1}})
+        self.assertEqual(daily_summary.article_skipped_lines({"law": result}),
+                         ["⚠️ 법령 저장하지 않은 조 2개(번호가 겹침 1 · 조 머리를 못 읽음 1)"])
+        built, _ = batch_result.build_batch_result({"law": result}, missing_attempt=False, last_crawl_exit_code=0,
+                                                   refresh_exit_code=0, attempts=1, duration_minutes=1)
+        self.assertIn("저장 안 한 조 2", built["summary"])
 
     def test_repeated_article_number_keeps_the_first(self):
         # 저장은 문서와 조 번호로 행을 찾는다. 둘 다 넘기면 뒤의 행이 앞의 조를 끈다.
@@ -303,6 +324,7 @@ class FakeRepo:
         self.mark_raises = mark_raises
         self.saved = []
         self.marks = []
+        self.whole_rows_retired = []
         self.collection = Mock()
         self.collection.find_one.return_value = None
         self.collection.find.return_value = []   # 이 판에 저장된 별표 없음
@@ -317,6 +339,10 @@ class FakeRepo:
 
     def retire_annex_search_parts(self, parent_chunk_id, active_chunk_ids):
         self.retired = (parent_chunk_id, active_chunk_ids)
+
+    def retire_whole_rows(self, doc_id):
+        self.whole_rows_retired.append(doc_id)
+        return 0
 
     def mark_save_complete(self, source_url, complete):
         if self.mark_raises:
@@ -412,6 +438,14 @@ class LawSaveLoopTest(unittest.TestCase):
         self.assertNotIn("dept_code", repo.saved[0]["metadata"])
         self.assertNotIn("law_id", repo.saved[0]["metadata"])
         self.assertFalse(repo.saved[0]["metadata"]["is_upcoming"])
+
+    def test_old_whole_document_row_is_retired_only_after_articles_are_saved(self):
+        cases = [("조문으로 저장", FakeRepo(), TEXT, ["law-1"]), ("저장 실패", FakeRepo(fail_on=[1]), TEXT, []),
+                 ("나누지 못함", FakeRepo(), "조문 구조가 없는 글", [])]
+        for name, repo, content, retired in cases:
+            with self.subTest(name):
+                run_law_save(repo, doc=law_doc(content=content))
+                self.assertEqual(repo.whole_rows_retired, retired)
 
     def test_title_based_law_id_when_api_has_none(self):
         repo = FakeRepo()

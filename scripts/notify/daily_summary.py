@@ -103,6 +103,22 @@ def former_title_lines(scrapers: dict) -> list[str]:
     return lines
 
 
+ARTICLE_SKIPPED_LABELS = {"unreadable": "조 머리를 못 읽음", "repeated": "번호가 겹침"}
+
+
+def article_skipped_lines(scrapers: dict) -> list[str]:
+    """조문으로 나누다 저장하지 않은 조의 줄. 어느 조인지는 실행 로그의 경고에 있다."""
+    lines = []
+    for key, result in scrapers.items():
+        reasons = {k: int(v) for k, v in (result.get("articles_skipped") or {}).items() if int(v)}
+        if not reasons:
+            continue
+        name = SCRAPERS[key].display_name if key in SCRAPERS else key
+        parts = " · ".join(f"{ARTICLE_SKIPPED_LABELS.get(k, k)} {v:,}" for k, v in sorted(reasons.items()))
+        lines.append(f"⚠️ {name} 저장하지 않은 조 {sum(reasons.values()):,}개({parts})")
+    return lines
+
+
 def annex_lines(scrapers: dict) -> list[str]:
     """법령·행정규칙 별표 줄. 대조했으면 빠진 것이 없어도 보여 대조가 돌았는지 알 수 있게 한다."""
     lines = []
@@ -326,7 +342,7 @@ def build_message(
         when += f" · {cause} {attempts - 1}회 재시도"
     lines = [when, ""]
     lines += [line for _, _, line, _, _ in rows]
-    annex = annex_lines(scrapers) + former_title_lines(scrapers)
+    annex = annex_lines(scrapers) + former_title_lines(scrapers) + article_skipped_lines(scrapers)
     if annex:
         lines += ["", *annex]
     relation_text, _ = relation_line(relation)

@@ -407,6 +407,8 @@ def annex_result(run_report) -> dict:
     result = {"annex": dict(run_report.annex_counts)} if run_report.annex_counts else {}
     if run_report.former_unknown:  # 별표 건수와 섞지 않는 별도 칸
         result["former_unknown"] = dict(run_report.former_unknown)
+    if run_report.articles_skipped:
+        result["articles_skipped"] = dict(run_report.articles_skipped)
     if run_report.annex_failures:
         result["annex_failed_targets"] = list(run_report.annex_failures)
     return result

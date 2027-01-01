@@ -439,13 +439,22 @@ class LawSaveLoopTest(unittest.TestCase):
         self.assertNotIn("law_id", repo.saved[0]["metadata"])
         self.assertFalse(repo.saved[0]["metadata"]["is_upcoming"])
 
-    def test_old_whole_document_row_is_retired_only_after_articles_are_saved(self):
-        cases = [("조문으로 저장", FakeRepo(), TEXT, ["law-1"]), ("저장 실패", FakeRepo(fail_on=[1]), TEXT, []),
-                 ("나누지 못함", FakeRepo(), "조문 구조가 없는 글", [])]
-        for name, repo, content, retired in cases:
+    def test_old_whole_document_row_is_retired_once_articles_are_saved(self):
+        cases = [("조문으로 저장", {}, TEXT, 0, ["law-1"]), ("조문 저장 실패", {"fail_on": [1]}, TEXT, 0, []),
+                 ("별표만 실패", {}, TEXT, 1, ["law-1"]), ("나누지 못함", {}, "조문 구조가 없는 글", 0, [])]
+        for name, options, content, annex_failed, retired in cases:
             with self.subTest(name):
-                run_law_save(repo, doc=law_doc(content=content))
+                repo = FakeRepo(**options)
+                run_law_save(repo, doc=law_doc(content=content), annex=([], annex_failed))
                 self.assertEqual(repo.whole_rows_retired, retired)
+
+    def test_failed_retirement_marks_the_document_incomplete(self):
+        for run in (run_law_save, run_adrule_save):
+            with self.subTest(run.__name__):
+                repo = FakeRepo()
+                repo.retire_whole_rows = Mock(side_effect=RuntimeError("down"))
+                result, _ = run(repo)
+                self.assertEqual((result, repo.marks), ("", [(URL, False)]))
 
     def test_title_based_law_id_when_api_has_none(self):
         repo = FakeRepo()

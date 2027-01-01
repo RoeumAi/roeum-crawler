@@ -314,9 +314,10 @@ class UnifiedDocumentRepository:
         return result.modified_count
 
     def retire_whole_rows(self, doc_id: str) -> int:
-        """조문으로 나누지 못해 통째로 저장했던 활성 행(article_number 없음)을 끈다. 그 문서를 조문으로 나눠 저장한 뒤에만 부른다."""
+        """조문으로 나누지 못해 통째로 저장했던 활성 행을 끈다. 법령은 조 번호가 없고, 행정규칙은 번호 1에 제목이 없다. 그 문서를 조문으로 나눠 저장한 뒤에만 부른다."""
         result = self.collection.update_many(
-            {'doc_id': doc_id, 'article_number': None, 'metadata.is_active': {'$ne': False}},
+            {'doc_id': doc_id, 'metadata.is_active': {'$ne': False},
+             '$or': [{'article_number': None}, {'article_number': '1', 'article_title': None}]},
             {'$set': {'metadata.is_active': False, 'metadata.is_searchable': False}})
         return result.modified_count
 

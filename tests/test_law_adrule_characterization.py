@@ -55,6 +55,33 @@ class SplitArticlesTest(unittest.TestCase):
         self.assertEqual(self.each("조문 표기가 없는 본문"), [])
         self.assertEqual(self.each(""), [])
 
+    def test_brackets_inside_body_do_not_cut_the_article(self):
+        # 남녀고용평등법 제22조의2: "연간 최장 10일[제3호에 따라 …" 뒤가 통째로 버려졌다(work#211)
+        body = ("④ 기간은 다음과 같다.\n2. 가족돌봄휴가 기간은 연간 최장 10일[제3호에 따라 연장되는 경우 20일]로 한다.\n"
+                "[제71조제12항의 규정에 의한 경우를 포함한다]\n⑤ 다음 항")
+        got = self.each(f"[제22조의2(지원)]\n{body}\n\n[제23조(다음)]\n다음 조")
+        self.assertEqual([(a["article_number"], a["content"]) for a in got], [("22.2", body), ("23", "다음 조")])
+
+    def test_moved_article_note_stays_with_its_article(self):
+        body = "본문\n[본조신설 2018. 7. 30.]\n[제3조에서 이동, 종전 제2조는 제3조로 이동 <2018. 7. 30.>]\n[시행일: 2027. 1. 1.] 제2조"
+        got = self.each(f"[제2조(정의)]\n{body}\n\n[제3조(다음)]\n다음 조")
+        self.assertEqual([a["content"] for a in got], [body, "다음 조"])
+
+    def test_title_with_space_or_square_brackets_is_an_article(self):
+        got = self.each("[제6조(앞)]\n앞 조\n\n[제7조 (신고의 처리)]\n가\n\n[제3조의2 (연수신청 자격)]\n나\n\n"
+                        "[제50조[분사무소(分事務所) 설치의 등기]]\n다\n\n[제51조(정의(약칭))]\n라")
+        self.assertEqual([(a["article_number"], a["article_title"], a["content"]) for a in got], [
+            ("6", "제6조(앞)", "앞 조"),
+            ("7", "제7조(신고의 처리)", "가"),
+            ("3.2", "제3조의2(연수신청 자격)", "나"),
+            ("50", "제50조(분사무소(分事務所) 설치의 등기)", "다"),
+            ("51", "제51조(정의(약칭))", "라"),
+        ])
+
+    def test_untitled_deleted_article_ends_the_previous_one_without_a_row(self):
+        got = self.each("[제2조(정의)]\n정의\n\n[제3조]\n제3조 삭제 <2020. 1. 1.>\n\n[제3조의2]\n삭제\n\n[제4조(적용)]\n적용")
+        self.assertEqual([(a["article_number"], a["content"]) for a in got], [("2", "정의"), ("4", "적용")])
+
     def test_duplicate_numbers_are_both_returned_in_order(self):
         got = self.each("[제1조(목적)]\n본칙\n\n[제1조(시행일)]\n부칙")
         self.assertEqual([(a["article_number"], a["content"]) for a in got], [("1", "본칙"), ("1", "부칙")])

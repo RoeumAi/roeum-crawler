@@ -11,8 +11,10 @@ import os
 import re
 from typing import Callable, Dict, List
 
-# [제X조(제목)]\n내용 — 번호(1번 그룹), 의N(2번, 옵션), 제목(3번), 내용(4번). 다음 [제N 이 나오기 전까지가 내용.
-ARTICLE_PATTERN = r'\[제(\d+)(?:조(?:의(\d+))?)\(([^\)]+)\)\]\n((?:(?!\[제\d+).)*)'
+# 조 머리 줄: 스크래퍼가 조마다 붙이는 `[제N조…]` 한 줄. 줄 전체가 이 모양일 때만 조의 시작으로 본다.
+# 본문 속 대괄호(`10일[제3호에 따라 …`, `[제2조에서 이동 …]`)를 시작으로 보면 그 뒤 글을 잃는다(work#211).
+# 제목은 `제7조(제목)`·`제7조 (제목)`·`제50조[제목]` 세 꼴. 제목 없는 `[제3조]`(삭제된 조)는 앞 조를 끝내기만 하고 행이 되지 않는다.
+ARTICLE_HEADER = re.compile(r'^\[제(\d+)조(?:의(\d+))?(?:[ \t]*(?:\((.+)\)|\[(.+)\]))?\][ \t]*$', re.MULTILINE)
 
 
 def split_articles_by_number(content: str) -> List[Dict[str, str]]:
@@ -26,11 +28,15 @@ def split_articles_by_number(content: str) -> List[Dict[str, str]]:
         조별로 분리된 딕셔너리 리스트 (article_number, article_number_numeric, article_title, content 포함)
     """
     articles = []
-    for match in re.finditer(ARTICLE_PATTERN, content, re.DOTALL):
+    headers = list(ARTICLE_HEADER.finditer(content))
+    for index, match in enumerate(headers):
         article_num = match.group(1)
         sub_num = match.group(2)  # "의" 다음 숫자 또는 None
-        article_topic = match.group(3)
-        article_content = match.group(4).strip()
+        article_topic = match.group(3) or match.group(4)
+        if not article_topic:
+            continue
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(content)
+        article_content = content[match.end():end].strip()
 
         if sub_num:
             article_number = f"{article_num}.{sub_num}"
